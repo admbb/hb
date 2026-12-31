@@ -1022,7 +1022,20 @@ impl Expr {
                 let m = (x + u) / 2.;
                 let h = f(m);
                 let error = (h - (y + v) / 2.).abs() * sy;
-                if error <= 0.38 {
+                let steep_jump = d >= 8
+                    && ((y.is_finite()
+                        && v.is_finite()
+                        && y * v < 0.
+                        && (y - v).abs() * sy > 800.)
+                        || (y.is_finite()
+                            && v.is_finite()
+                            && (y - v).abs() * sy > 180.
+                            && (u - x).abs() * sx < 0.35));
+                if steep_jump {
+                    if !out.is_empty() && out.last().unwrap().is_finite() {
+                        out.extend([f64::NAN; 2]);
+                    }
+                } else if error <= 0.38 && !(d < 6 && (y - v).abs() * sy > 64.) {
                     if out.is_empty() || out.last().unwrap().is_nan() {
                         out.extend([x, y])
                     }

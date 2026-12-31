@@ -1005,3 +1005,187 @@ fn axis_intersections() {
     assert!(p("Intersect(xAxis, yAxis)").contains("\"point\",0,0"));
     assert!(p("Intersect(xAxis, xAxis)").contains("\"ok\":false"));
 }
+
+#[test]
+fn m10_construction_layer_ref_counts_and_delete_guard() {
+    // 0: circle c1 (construction), 1: circle c2 (construction)
+    // 2: intersection P(0, 1) (construction point -> promoted anchor!)
+    // 3: segment S(2) (formal)
+    // 4: intersection Q(0, 1) (construction point, unused)
+    let parents = vec![vec![], vec![], vec![0, 1], vec![2, 2], vec![0, 1]];
+    let is_constr = vec![true, true, true, false, true];
+    let is_point = vec![false, false, true, false, true];
+
+    let refs = scene::compute_formal_ref_counts(&parents, &is_constr);
+    // Parent 2 is deduplicated within formal node 3, so count is 1.
+    assert_eq!(refs, vec![0, 0, 1, 0, 0]);
+
+    // Deleting construction circle 0 affects promoted anchor 2 and formal segment 3 (not unused 4).
+    assert_eq!(
+        scene::delete_guard_affected(&parents, &is_constr, &is_point, 0),
+        vec![2, 3]
+    );
+    // Deleting formal node 3 never triggers guard.
+    assert!(scene::delete_guard_affected(&parents, &is_constr, &is_point, 3).is_empty());
+    // Deleting unused construction point 4 triggers no guard.
+    assert!(scene::delete_guard_affected(&parents, &is_constr, &is_point, 4).is_empty());
+}
+
+#[test]
+fn m10_director_state_diff_and_auto_split() {
+    let focus = vec![vec![0, 1], vec![2], vec![3]];
+    let muted = vec![vec![], vec![], vec![]];
+    let dismiss = vec![vec![], vec![], vec![0]];
+
+    // At beat 0: 0,1 focused, 2,3 hidden
+    assert_eq!(
+        scene::resolve_director_states(4, &focus, &muted, &dismiss, true, 0),
+        vec![1, 1, 0, 0]
+    );
+    // At beat 1 (auto_dimming): 0,1 muted (2), 2 focused (1), 3 hidden (0)
+    assert_eq!(
+        scene::resolve_director_states(4, &focus, &muted, &dismiss, true, 1),
+        vec![2, 2, 1, 0]
+    );
+    // At beat 2 (dismiss 0): 0 hidden (0), 1,2 muted (2), 3 focused (1)
+    assert_eq!(
+        scene::resolve_director_states(4, &focus, &muted, &dismiss, true, 2),
+        vec![0, 2, 2, 1]
+    );
+
+    // Auto-split DAG: 0=A (formal), 1=B (formal), 2=c1 (constr), 3=c2 (constr), 4=C (formal), 5=poly (formal)
+    let parents = vec![vec![], vec![], vec![0, 1], vec![0, 1], vec![2, 3], vec![0, 1, 4]];
+    let is_constr = vec![false, false, true, true, false, false];
+    let beats = scene::auto_split_beats(&parents, &is_constr);
+    assert_eq!(beats[2], -1);
+    assert_eq!(beats[3], -1);
+    assert_eq!(beats[0], 0);
+    assert_eq!(beats[1], 0);
+    assert!(beats[4] > beats[0]);
+    assert!(beats[5] > beats[4]);
+}
+
+#[test]
+fn m11_conic_continuity_and_viewport_clipping() {
+    // 1. Rotating line across vertical (80° -> 100°) through an ellipse: zero swap!
+    let mut w = World::default();
+    assert!(w.define(3, "ellipse", &[0., 1., 2.], 3));
+    let mut prev: Option<((f64, f64), (f64, f64))> = None;
+    for deg in [80i32, 85, 89, 90, 91, 95, 100] {
+        let rad = (deg as f64).to_radians();
+        let data = vec![
+            1., 1., 0.,
+            1., -3., 0., 0.,        // 0: F1
+            1., 3., 0., 0.,         // 1: F2
+            1., 0., 4., 0.,         // 2: P -> ellipse a=5, b=4
+            12., 0., 0., 0.,        // 3: ellipse
+            1., 0., 0., 0.,         // 4: O(0,0)
+            1., rad.cos(), rad.sin(), 0., // 5: Q
+            3., 4., 5., 0.,         // 6: rotating line OQ
+            8., 3., 6., 0.,         // 7: intersection branch 0
+            8., 3., 6., 1.,         // 8: intersection branch 1
+        ];
+        w.batch(&data);
+        let r0 = w.value(7).row();
+        let r1 = w.value(8).row();
+        assert_eq!(r0[0], 0., "deg={deg}");
+        assert_eq!(r1[0], 0., "deg={deg}");
+        let p0 = (r0[1], r0[2]);
+        let p1 = (r1[1], r1[2]);
+        if let Some((pp0, pp1)) = prev {
+            let d0 = (p0.0 - pp0.0).hypot(p0.1 - pp0.1);
+            let d1 = (p1.0 - pp1.0).hypot(p1.1 - pp1.1);
+            assert!(d0 < 0.8 && d1 < 0.8, "swap detected at deg={deg}: d0={d0}, d1={d1}");
+        }
+        prev = Some((p0, p1));
+    }
+
+    // 2. Contact points dragging exterior point smoothly across y-axis around a circle
+    let mut w2 = World::default();
+    assert!(w2.define(4, "contactPoint", &[3., 2., -1.], 2));
+    assert!(w2.define(5, "contactPoint", &[3., 2., 1.], 2));
+    let mut prev_t: Option<((f64, f64), (f64, f64))> = None;
+    for deg in [75i32, 82, 89, 90, 91, 98, 105] {
+        let rad = (deg as f64).to_radians();
+        let data = vec![
+            1., 1., 0.,
+            1., 0., 0., 0.,                      // 0: center
+            1., 2., 0., 0.,                      // 1: r=2
+            4., 0., 1., 0.,                      // 2: circle
+            1., 4. * rad.cos(), 4. * rad.sin(), 0., // 3: exterior pt
+            12., 0., 0., 0.,                     // 4: contactPoint -1
+            12., 0., 0., 0.,                     // 5: contactPoint +1
+        ];
+        w2.batch(&data);
+        let r0 = w2.value(4).row();
+        let r1 = w2.value(5).row();
+        assert_eq!(r0[0], 0.);
+        assert_eq!(r1[0], 0.);
+        let p0 = (r0[1], r0[2]);
+        let p1 = (r1[1], r1[2]);
+        if let Some((pp0, pp1)) = prev_t {
+            let d0 = (p0.0 - pp0.0).hypot(p0.1 - pp0.1);
+            let d1 = (p1.0 - pp1.0).hypot(p1.1 - pp1.1);
+            assert!(d0 < 0.8 && d1 < 0.8, "contact swap at deg={deg}: d0={d0}, d1={d1}");
+        }
+        prev_t = Some((p0, p1));
+    }
+
+    // 3. Hyperbola viewport-exact clipping
+    let mut w3 = World::default();
+    assert!(w3.define(3, "hyperbola", &[0., 1., 2.], 3));
+    w3.batch(&[
+        1., 1., 0.,
+        1., -3., 0., 0.,
+        1., 3., 0., 0.,
+        1., 2., 0., 0.,
+        12., 0., 0., 0.,
+    ]);
+    let pts = w3.path_in_box(3, &[-5., 5., 5., -5.], 50.);
+    assert!(!pts.is_empty());
+    let mut nan_breaks = 0usize;
+    let mut prev_pt: Option<(f64, f64)> = None;
+    for pair in pts.chunks_exact(2) {
+        let (x, y) = (pair[0], pair[1]);
+        if !x.is_finite() || !y.is_finite() {
+            nan_breaks += 1;
+            prev_pt = None;
+            continue;
+        }
+        assert!(x >= -5.5 && x <= 5.5 && y >= -5.5 && y <= 5.5, "out of box: ({x}, {y})");
+        if let Some((px, py)) = prev_pt {
+            assert!((x - px).hypot(y - py) < 2.0, "stray cross-branch chord: ({px},{py}) -> ({x},{y})");
+        }
+        prev_pt = Some((x, y));
+    }
+    assert!(nan_breaks >= 1, "expected NaN break between hyperbola branches");
+}
+
+#[test]
+fn m11_exact_symbolic_and_discontinuities() {
+    let mut w = World::default();
+    assert_eq!(w.format_exact(9. * std::f64::consts::PI - 4.), "9π - 4");
+    assert_eq!(w.format_exact(4. * 5f64.sqrt() / 3.), "4√5/3");
+    assert_eq!(w.format_exact(3f64.sqrt() / 2.), "√3/2");
+    assert_eq!(w.format_exact(10. / 3.), "10/3");
+    assert_eq!(w.format_exact((1. + 5f64.sqrt()) / 2.), "(1 + √5)/2");
+    assert_eq!(w.format_exact(std::f64::consts::PI / 3.), "π/3");
+    assert_eq!(w.format_exact(2. * 2f64.ln()), "2ln(2)");
+    assert_eq!(w.format_exact(1.23456789123), "");
+    assert_eq!(w.format_exact_point(10. / 3., 4. * 5f64.sqrt() / 3.), "(10/3, 4√5/3)");
+
+    assert!(w.compile(0, "1/(x-1)") >= 0);
+    assert!(w.compile(1, "If(x<0,-1,2)") >= 0);
+    let d0 = w.discontinuities(0, -4., 4.);
+    assert!(d0.len() >= 4, "expected asymptote for 1/(x-1), got {d0:?}");
+    assert!((d0[0] - 1.0).abs() < 1e-3, "got {}", d0[0]);
+    assert_eq!(d0[3], 0.0);
+    let plotted = w.plot(0, &[-4., 4., 4., -4.], 50., false);
+    assert!(plotted.iter().any(|v| v.is_nan()), "expected NaN break at asymptote");
+
+    let d1 = w.discontinuities(1, -4., 4.);
+    assert!(d1.len() >= 4, "expected jump for If(x<0,-1,2), got {d1:?}");
+    assert!((d1[0] - 0.0).abs() < 1e-3, "got {}", d1[0]);
+    assert_eq!(d1[3], 1.0);
+    assert!((d1[1] + 1.0).abs() < 1e-2 && (d1[2] - 2.0).abs() < 1e-2);
+}

@@ -199,6 +199,116 @@ impl World {
         };
         Self::scan(l, r, f, |z| !extreme || self.extreme(i, z))
     }
+    pub fn discontinuities(&self, i: usize, l: f64, r: f64) -> Vec<f64> {
+        let Some(expr) = self.expr(i) else {
+            return vec![];
+        };
+        if expr.kind != 0 || !(l.is_finite() && r.is_finite() && r > l) {
+            return vec![];
+        }
+        let n = 512usize;
+        let dx = (r - l) / n as f64;
+        let mut out: Vec<f64> = Vec::new();
+        let mut found_x: Vec<f64> = Vec::new();
+        let mut push_disc = |x: f64, yl: f64, yr: f64, kind: f64| {
+            if found_x.iter().any(|&px| (px - x).abs() < 1e-4) || found_x.len() >= 32 {
+                return;
+            }
+            found_x.push(x);
+            out.extend([x, yl, yr, kind]);
+        };
+        for j in 0..n {
+            let mut a = l + dx * j as f64;
+            let mut b = a + dx;
+            let ya = self.eval(i, a);
+            let yb = self.eval(i, b);
+            // 1. Vertical asymptote candidate (large sign change or exact pole hit)
+            let asym_cand = (ya.is_finite()
+                && yb.is_finite()
+                && ya * yb < 0.
+                && (ya.abs().min(yb.abs()) > 8. || (yb - ya).abs() > 80.))
+                || (ya.is_finite() != yb.is_finite());
+            if asym_cand {
+                let xm = if ya.is_finite() && yb.is_finite() {
+                    let sign_a = ya.signum();
+                    for _ in 0..32 {
+                        let m = 0.5 * (a + b);
+                        let ym = self.eval(i, m);
+                        if !ym.is_finite() {
+                            a = m;
+                            b = m;
+                            break;
+                        }
+                        if ym.signum() == sign_a {
+                            a = m;
+                        } else {
+                            b = m;
+                        }
+                        if b - a < 1e-7 {
+                            break;
+                        }
+                    }
+                    0.5 * (a + b)
+                } else if !ya.is_finite() {
+                    a
+                } else {
+                    b
+                };
+                let eps = 1e-4 * (1. + xm.abs());
+                let yl = self.eval(i, xm - eps);
+                let yr = self.eval(i, xm + eps);
+                if (!yl.is_finite() || yl.abs() > 20.) && (!yr.is_finite() || yr.abs() > 20.) {
+                    push_disc(xm, NAN, NAN, 0.0);
+                    continue;
+                }
+            }
+            // 2. Finite jump discontinuity candidate (e.g., piecewise If)
+            if ya.is_finite() && yb.is_finite() && (yb - ya).abs() > 0.2 {
+                let mut ja = a;
+                let mut jb = b;
+                let mut yja = ya;
+                let mut yjb = yb;
+                for _ in 0..28 {
+                    let m = 0.5 * (ja + jb);
+                    let ym = self.eval(i, m);
+                    if !ym.is_finite() {
+                        ja = jb;
+                        break;
+                    }
+                    if (ym - yja).abs() > (yjb - ym).abs() {
+                        jb = m;
+                        yjb = ym;
+                    } else {
+                        ja = m;
+                        yja = ym;
+                    }
+                    if jb - ja < 1e-6 {
+                        break;
+                    }
+                }
+                let xm = 0.5 * (ja + jb);
+                let jump = (yjb - yja).abs();
+                if jb - ja < 1e-5 && jump > 0.2 {
+                    let eps = 2e-4 * (1. + xm.abs());
+                    let l1 = self.eval(i, xm - eps);
+                    let l2 = self.eval(i, xm - 2. * eps);
+                    let r1 = self.eval(i, xm + eps);
+                    let r2 = self.eval(i, xm + 2. * eps);
+                    if l1.is_finite()
+                        && l2.is_finite()
+                        && r1.is_finite()
+                        && r2.is_finite()
+                        && (r1 - l1).abs() > 0.2
+                        && (l1 - l2).abs() < 0.05 * (r1 - l1).abs()
+                        && (r2 - r1).abs() < 0.05 * (r1 - l1).abs()
+                    {
+                        push_disc(xm, l1, r1, 1.0);
+                    }
+                }
+            }
+        }
+        out
+    }
     pub fn axis_crossings(&self, curve_idx: usize, axis: usize, lo: f64, hi: f64) -> Vec<f64> {
         let Some(expr) = self.expr(curve_idx) else {
             return vec![];

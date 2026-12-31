@@ -203,6 +203,33 @@ import UniformTypeIdentifiers
     private var angleDeg = false
     private var canUndo = false
     private var canRedo = false
+    // m10: sketch/construction layer & director mode
+    private var drawLayer = "formal"
+    private var constructionVis = "visible"
+    private var directorEnabled = false
+    private var directorAutoDimming = true
+    private var directorBeat = 0
+    private var directorBeats: [[String: Any]] = []
+    // m11: exact symbolic values & synchronized derivative dual viewport
+    private var exactLabels = false
+    private var dualView = false
+    private var dualViewCurve = 0
+    private var derivCursorX: Double?
+
+    private let directorBar = UIStackView()
+    private let directorPrevBtn = SFDesignTokens.button()
+    private let directorTitleLabel = UILabel()
+    private let directorNextBtn = SFDesignTokens.button()
+    private let directorDimBtn = SFDesignTokens.button()
+    private let directorCloseBtn = SFDesignTokens.button()
+
+    private let derivPanel = UIView()
+    private let derivHeader = UIStackView()
+    private let derivCurveBtn = SFDesignTokens.button()
+    private let derivTitleLabel = UILabel()
+    private let derivReadoutLabel = UILabel()
+    private let derivCloseBtn = SFDesignTokens.button()
+    private let derivSurface = DerivPlotSurface()
 
     private var panelWidth: CGFloat = 294
     private var initialWidth: CGFloat = 294
@@ -633,7 +660,119 @@ import UniformTypeIdentifiers
       plot.isAccessibilityElement = true
       plot.accessibilityIdentifier = "plot"
       plot.accessibilityLabel = "数学画板"
+      plot.onRenderSync = { [weak self] in self?.syncDerivSurface() }
       view.addSubview(plot)
+
+      // m10: Floating Director Mode Bar
+      makePill(directorBar)
+      directorBar.spacing = 6
+      directorBar.alignment = .center
+      directorBar.isHidden = true
+      directorPrevBtn.setImage(UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
+      directorPrevBtn.tintColor = ink
+      directorPrevBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
+      directorPrevBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+      directorPrevBtn.accessibilityLabel = "上一步"
+      directorPrevBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "director_step", "delta": -1]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .touchUpInside)
+      directorTitleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+      directorTitleLabel.textColor = ink
+      directorTitleLabel.numberOfLines = 1
+      directorTitleLabel.lineBreakMode = .byTruncatingTail
+      directorNextBtn.setImage(UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
+      directorNextBtn.tintColor = ink
+      directorNextBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
+      directorNextBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+      directorNextBtn.accessibilityLabel = "下一步"
+      directorNextBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "director_step", "delta": 1]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .touchUpInside)
+      var dimCfg = UIButton.Configuration.plain()
+      dimCfg.title = "淡化"
+      dimCfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8)
+      dimCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { inc in
+        var out = inc
+        out.font = .systemFont(ofSize: 11.5, weight: .medium)
+        return out
+      }
+      directorDimBtn.configuration = dimCfg
+      directorDimBtn.layer.cornerRadius = 11
+      directorDimBtn.clipsToBounds = true
+      directorDimBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "director_set", "autoDimming": !self.directorAutoDimming]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .touchUpInside)
+      directorCloseBtn.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .bold)), for: .normal)
+      directorCloseBtn.tintColor = ink2
+      directorCloseBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
+      directorCloseBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+      directorCloseBtn.accessibilityLabel = "退出导演模式"
+      directorCloseBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "director_set", "enabled": false]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .touchUpInside)
+      for v in [directorPrevBtn, directorTitleLabel, directorNextBtn, directorDimBtn, directorCloseBtn] {
+        directorBar.addArrangedSubview(v)
+      }
+      view.addSubview(directorBar)
+
+      // m11: Synchronized Derivative Dual Viewport
+      derivPanel.backgroundColor = cardBg
+      derivPanel.layer.cornerRadius = 18
+      derivPanel.layer.cornerCurve = .continuous
+      derivPanel.layer.borderColor = hairline.cgColor
+      derivPanel.layer.borderWidth = 0.8
+      derivPanel.layer.shadowColor = UIColor.black.cgColor
+      derivPanel.layer.shadowOpacity = 0.08
+      derivPanel.layer.shadowRadius = 14
+      derivPanel.layer.shadowOffset = CGSize(width: 0, height: 4)
+      derivPanel.clipsToBounds = true
+      derivPanel.isHidden = true
+
+      derivHeader.axis = .horizontal
+      derivHeader.alignment = .center
+      derivHeader.spacing = 8
+      derivHeader.isLayoutMarginsRelativeArrangement = true
+      derivHeader.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 8)
+      derivHeader.backgroundColor = subtleBg
+      derivCurveBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+      derivCurveBtn.setTitleColor(UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: 1), for: .normal)
+      derivCurveBtn.showsMenuAsPrimaryAction = true
+      derivCurveBtn.setTitle("f1′(x)", for: .normal)
+      derivTitleLabel.font = .italicSystemFont(ofSize: 12.5)
+      derivTitleLabel.textColor = ink
+      derivTitleLabel.lineBreakMode = .byTruncatingTail
+      derivTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      derivReadoutLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+      derivReadoutLabel.textColor = ink2
+      derivReadoutLabel.setContentHuggingPriority(.required, for: .horizontal)
+      derivCloseBtn.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .bold)), for: .normal)
+      derivCloseBtn.tintColor = ink2
+      derivCloseBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
+      derivCloseBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+      derivCloseBtn.accessibilityLabel = "关闭导数双视口"
+      derivCloseBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "set_m11_options", "dualView": false]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .touchUpInside)
+      derivHeader.addArrangedSubview(derivCurveBtn)
+      derivHeader.addArrangedSubview(derivTitleLabel)
+      derivHeader.addArrangedSubview(UIView())
+      derivHeader.addArrangedSubview(derivReadoutLabel)
+      derivHeader.addArrangedSubview(derivCloseBtn)
+      derivPanel.addSubview(derivHeader)
+
+      derivSurface.session = session
+      derivSurface.onCursorChanged = { [weak self] wx in
+        guard let self else { return }
+        self.derivCursorX = wx
+        self.updateDerivReadout()
+      }
+      derivPanel.addSubview(derivSurface)
+      view.addSubview(derivPanel)
 
       // 1. Top-Left Collapsible Brand Pill (expands / collapses to 48×48 glass circle)
       makePill(topLeft)
@@ -1189,7 +1328,75 @@ import UniformTypeIdentifiers
         children: MathCatalog.geometryDemos.map { demo in
           UIAction(title: "\(demo.title)  ·  \(demo.tag)") { [weak self] _ in self?.loadDemo(demo) }
         })
-      return UIMenu(children: fileActions + [calcMenu, geoMenu])
+      // m10: Sketch / Construction layer submenu
+      let layerMenu = UIMenu(
+        title: "草图构造层",
+        image: UIImage(systemName: "square.3.layers.3d"),
+        children: [
+          UIAction(
+            title: drawLayer == "construction" ? "正在绘制草图（点此切回正式层）" : "切换到草图构造层绘制",
+            state: drawLayer == "construction" ? .on : .off
+          ) { [weak self] _ in
+            guard let self else { return }
+            let next = self.drawLayer == "construction" ? "formal" : "construction"
+            if self.exec(["action": "set_draw_layer", "layer": next]) != nil {
+              self.updateMenu(); self.plot.refresh()
+              self.setHint(next == "construction" ? "当前绘制：草图构造层" : "当前绘制：正式层")
+            }
+          },
+          UIMenu(
+            title: "草图可见性",
+            children: [("visible", "显示"), ("ghost", "淡化"), ("hidden", "隐藏")].map { val, title in
+              UIAction(title: title, state: constructionVis == val ? .on : .off) { [weak self] _ in
+                guard let self, self.exec(["action": "set_construction_vis", "vis": val]) != nil else { return }
+                self.updateMenu(); self.plot.refresh()
+              }
+            }),
+        ])
+      // m10: Director mode submenu
+      var dirItems: [UIAction] = [
+        UIAction(title: "自动拆分并启动分步推演", image: UIImage(systemName: "play.rectangle")) { [weak self] _ in
+          guard let self else { return }
+          if self.exec(["action": "director_auto_split"]) != nil {
+            self.updateMenu(); self.plot.refresh()
+            self.setHint(self.directorEnabled ? "导演模式已启动" : "暂无可拆分的正式对象")
+          }
+        },
+      ]
+      if !directorBeats.isEmpty {
+        dirItems.append(UIAction(title: directorEnabled ? "暂停退出导演模式" : "恢复导演模式") { [weak self] _ in
+          guard let self else { return }
+          if self.exec(["action": "director_set", "enabled": !self.directorEnabled]) != nil {
+            self.updateMenu(); self.plot.refresh()
+          }
+        })
+        dirItems.append(UIAction(title: "清除分步脚本", attributes: .destructive) { [weak self] _ in
+          guard let self else { return }
+          if self.exec(["action": "director_clear"]) != nil {
+            self.updateMenu(); self.plot.refresh()
+          }
+        })
+      }
+      let directorMenu = UIMenu(title: "分步推演（导演模式）", image: UIImage(systemName: "rectangle.stack.person.crop"), children: dirItems)
+      // m11: Symbolic & Dual Viewport toggles
+      let m11Menu = UIMenu(
+        title: "解析与符号",
+        image: UIImage(systemName: "function"),
+        children: [
+          UIAction(title: "精确符号值", state: exactLabels ? .on : .off) { [weak self] _ in
+            guard let self else { return }
+            if self.exec(["action": "set_m11_options", "exactLabels": !self.exactLabels]) != nil {
+              self.updateMenu(); self.plot.refresh()
+            }
+          },
+          UIAction(title: "导数同步双视口", state: dualView ? .on : .off) { [weak self] _ in
+            guard let self else { return }
+            if self.exec(["action": "set_m11_options", "dualView": !self.dualView]) != nil {
+              self.updateMenu(); self.plot.refresh()
+            }
+          },
+        ])
+      return UIMenu(children: fileActions + [layerMenu, directorMenu, m11Menu, calcMenu, geoMenu])
     }
 
     private func loadDemo(_ demo: MathDemoTemplate) {
@@ -1589,7 +1796,20 @@ import UniformTypeIdentifiers
         x: bounds.minX, y: bounds.minY,
         width: bounds.width - ((compact || hideDock) ? 0 : width),
         height: bounds.height)
-      if plot.frame != canvas { plot.frame = canvas }
+      let showDual = dualView && !focusMode && !(compact && !collapsed) && !curvesState.isEmpty
+      derivPanel.isHidden = !showDual
+      let derivH: CGFloat = showDual ? min(230, max(150, canvas.height * 0.28)) : 0
+      let plotCanvas = showDual
+        ? CGRect(x: canvas.minX, y: canvas.minY, width: canvas.width, height: max(180, canvas.height - derivH - 64))
+        : canvas
+      if plot.frame != plotCanvas { plot.frame = plotCanvas }
+      if showDual {
+        let dp = CGRect(x: canvas.minX + 10, y: plotCanvas.maxY + 6, width: max(120, canvas.width - 20), height: derivH - 6)
+        derivPanel.frame = dp
+        derivHeader.frame = CGRect(x: 0, y: 0, width: dp.width, height: 34)
+        derivSurface.frame = CGRect(x: 0, y: 34, width: dp.width, height: max(40, dp.height - 34))
+        syncDerivSurface()
+      }
       fitDocument()
       dock.isHidden = hideDock
       dockHandle.isHidden = hideDock || compact
@@ -1677,13 +1897,24 @@ import UniformTypeIdentifiers
         foot.frame = CGRect(x: canvas.maxX - footW - 12, y: canvas.maxY - 56, width: footW, height: 44)
       }
 
-      // Dark toolStatusBar centered above viewportHud
+      // m10: Floating Director Mode Bar
+      let showDirector = directorEnabled && !directorBeats.isEmpty && !hideHud
+      directorBar.isHidden = !showDirector
+      if showDirector {
+        let fitW = directorBar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width
+        let dw = min(max(220, fitW), canvas.width - 24)
+        let dy = showSmart ? (smartScroll.frame.maxY + 8) : (canvas.minY + 64)
+        directorBar.frame = CGRect(x: canvas.midX - dw / 2, y: dy, width: dw, height: 38)
+      }
+
+      // Dark toolStatusBar centered above viewportHud (or above derivPanel when open)
       let showStatus = !hideHud && shouldShowStatusBar()
       statusBar.isHidden = !showStatus
       if showStatus {
         let fitW = statusBar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width
         let sw = min(max(180, fitW), canvas.width - 24)
-        statusBar.frame = CGRect(x: canvas.midX - sw / 2, y: foot.frame.minY - 46, width: sw, height: 36)
+        let anchorTop = showDual ? derivPanel.frame.minY : foot.frame.minY
+        statusBar.frame = CGRect(x: canvas.midX - sw / 2, y: anchorTop - 44, width: sw, height: 36)
       }
     }
 
@@ -2177,6 +2408,94 @@ import UniformTypeIdentifiers
       redoTopBtn.isEnabled = canRedo
       redoTopBtn.alpha = canRedo ? 1 : 0.35
       plot.axesVisible = showAxes
+      brandLogoBtn.menu = buildBrandMenu()
+      updateDirectorBar()
+      syncDerivSurface()
+    }
+
+    private func updateDirectorBar() {
+      guard directorEnabled, !directorBeats.isEmpty else {
+        directorBar.isHidden = true
+        return
+      }
+      let idx = min(max(0, directorBeat), directorBeats.count - 1)
+      let beat = directorBeats[idx]
+      let title = beat["title"] as? String ?? "第 \(idx + 1) 步"
+      let callout = beat["callout"] as? String ?? ""
+      directorTitleLabel.text = callout.isEmpty
+        ? "\(idx + 1)/\(directorBeats.count) · \(title)"
+        : "\(idx + 1)/\(directorBeats.count) · \(title) · \(callout)"
+      directorPrevBtn.isEnabled = idx > 0
+      directorPrevBtn.alpha = idx > 0 ? 1 : 0.35
+      directorNextBtn.isEnabled = idx + 1 < directorBeats.count
+      directorNextBtn.alpha = idx + 1 < directorBeats.count ? 1 : 0.35
+      mark(directorDimBtn, directorAutoDimming)
+    }
+
+    private func syncDerivSurface() {
+      guard dualView, !curvesState.isEmpty else { return }
+      let ci = min(max(0, dualViewCurve), curvesState.count - 1)
+      derivSurface.curveIndex = UInt32(ci)
+      derivSurface.centerX = plot.centerWorld.x
+      derivSurface.zoom = plot.zoom
+      derivSurface.paperTheme = plot.paperTheme
+      let c = curvesState[ci]
+      let sym = c["symbolicDerivative"] as? String ?? ""
+      derivCurveBtn.setTitle("f\(ci + 1)′(x)", for: .normal)
+      derivCurveBtn.menu = UIMenu(children: curvesState.enumerated().map { idx, item in
+        let raw = item["raw"] as? String ?? "f\(idx + 1)"
+        return UIAction(title: "f\(idx + 1)′(x) · \(raw)", state: idx == ci ? .on : .off) { [weak self] _ in
+          guard let self, self.exec(["action": "set_m11_options", "dualViewCurve": idx]) != nil else { return }
+          self.updateMenu()
+        }
+      })
+      derivTitleLabel.text = sym.isEmpty ? "导函数" : "= \(sym)"
+      updateDerivReadout()
+      derivSurface.render()
+    }
+
+    private func updateDerivReadout() {
+      guard !curvesState.isEmpty, let wx = derivCursorX else {
+        derivReadoutLabel.text = "滑动查看 f′(x)"
+        return
+      }
+      let ci = min(max(0, dualViewCurve), curvesState.count - 1)
+      let eps = max(1e-5, 1e-4 / max(plot.zoom, 1) * 60)
+      let y1 = sf_math_eval(session.id, UInt32(ci), wx + eps)
+      let y0 = sf_math_eval(session.id, UInt32(ci), wx - eps)
+      if y1.isFinite && y0.isFinite {
+        let dy = (y1 - y0) / (2 * eps)
+        derivReadoutLabel.text = String(format: "x=%.2f  f′=%.2f", wx, dy)
+      } else {
+        derivReadoutLabel.text = String(format: "x=%.2f  无定义", wx)
+      }
+    }
+
+    private func deleteWithGuard(_ key: String) {
+      guard let res = session.exec(["action": "delete", "key": key]) else { return }
+      if res["ok"] as? Bool == true {
+        if selectedKey == key { selectedKey = nil }
+        updateMenu(); plot.refresh()
+        setHint("已删除 · 可撤销")
+        return
+      }
+      if res["guarded"] as? Bool == true {
+        let affected = res["affected"] as? [String] ?? []
+        let alert = UIAlertController(
+          title: "删除保护",
+          message: "该草图对象被 \(affected.count) 个正式对象引用（\(affected.prefix(4).joined(separator: ", "))）。确认删除将同时级联移除这些正式对象。",
+          preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "确认级联删除", style: .destructive) { [weak self] _ in
+          guard let self, self.exec(["action": "delete", "key": key, "force": true]) != nil else { return }
+          if self.selectedKey == key { self.selectedKey = nil }
+          self.updateMenu(); self.plot.refresh()
+          self.setHint("已级联删除 · 可撤销")
+        })
+        present(alert, animated: true)
+        return
+      }
+      if let msg = res["error"] as? String { setHint(msg) }
     }
 
     private func updateMenu() {
@@ -2190,6 +2509,18 @@ import UniformTypeIdentifiers
       canUndo = st["canUndo"] as? Bool ?? false
       canRedo = st["canRedo"] as? Bool ?? false
       selectedKey = st["selected"] as? String
+      drawLayer = st["drawLayer"] as? String ?? "formal"
+      constructionVis = st["constructionVis"] as? String ?? "visible"
+      exactLabels = st["exactLabels"] as? Bool ?? false
+      dualView = st["dualView"] as? Bool ?? false
+      dualViewCurve = st["dualViewCurve"] as? Int ?? 0
+      if let dir = st["director"] as? [String: Any] {
+        directorEnabled = dir["enabled"] as? Bool ?? false
+        directorAutoDimming = dir["autoDimming"] as? Bool ?? true
+        directorBeat = dir["beat"] as? Int ?? 0
+        directorBeats = dir["beats"] as? [[String: Any]] ?? []
+      }
+      view.setNeedsLayout()
 
       if let sRows = st["sliders"] as? [[Any]], !sliding {
         parameters = sRows.compactMap { row in
@@ -2487,10 +2818,7 @@ import UniformTypeIdentifiers
       smartBar.addArrangedSubview(labelBtn)
       smartBar.addArrangedSubview(smartBtn("重命名") { owner in owner.promptRename(key, current: item["name"] as? String ?? "") })
       smartBar.addArrangedSubview(smartBtn("删除", danger: true) { owner in
-        if owner.exec(["action": "delete", "key": key]) != nil {
-          owner.selectedKey = nil
-          owner.updateMenu(); owner.plot.refresh()
-        }
+        owner.deleteWithGuard(key)
       })
       let close = sfControl("", "xmark", 24) { owner in
         _ = owner.exec(["action": "select"])
@@ -2602,20 +2930,39 @@ import UniformTypeIdentifiers
 
       if isCurve {
         let raw = item["raw"] as? String ?? ""
+        let isConstr = (item["layer"] as? String) == "construction"
         cell.titleLabel.text = raw.replacingOccurrences(of: "^2", with: "²").replacingOccurrences(of: "^3", with: "³").replacingOccurrences(of: "*", with: "·")
         cell.titleLabel.accessibilityLabel = raw
         cell.titleLabel.font = UIFont(name: "Georgia-Italic", size: 15.5) ?? .italicSystemFont(ofSize: 15.5)
-        cell.titleLabel.textColor = hidden ? ink3 : ink
-        cell.eqLabel.isHidden = true
+        cell.titleLabel.textColor = (hidden || isConstr) ? ink3 : ink
+        let symD = item["symbolicDerivative"] as? String ?? ""
+        var subParts: [String] = []
+        if isConstr { subParts.append("草图") }
+        if !symD.isEmpty && exactLabels { subParts.append("f′ = \(symD)") }
+        let sub = subParts.joined(separator: " · ")
+        cell.eqLabel.text = sub
+        cell.eqLabel.isHidden = sub.isEmpty
       } else {
         let disp = item["display"] as? String ?? ""
         let eq = item["equation"] as? String ?? ""
+        let isConstr = (item["layer"] as? String) == "construction"
+        let refCount = item["formalRefCount"] as? Int ?? 0
+        let exactPt = item["exactPoint"] as? String ?? ""
+        let exactM = item["exactMetric"] as? String ?? ""
         cell.titleLabel.text = disp
         cell.titleLabel.accessibilityLabel = disp
         cell.titleLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
-        cell.titleLabel.textColor = hidden ? ink3 : ink
-        cell.eqLabel.text = eq
-        cell.eqLabel.isHidden = eq.isEmpty
+        cell.titleLabel.textColor = (hidden || isConstr) ? ink3 : ink
+        var subParts: [String] = []
+        if !eq.isEmpty { subParts.append(eq) }
+        if exactLabels && !exactPt.isEmpty { subParts.append("= \(exactPt)") }
+        else if exactLabels && !exactM.isEmpty { subParts.append("= \(exactM)") }
+        if isConstr {
+          subParts.append(refCount > 0 ? "草图 · 引用 \(refCount)" : "草图")
+        }
+        let sub = subParts.joined(separator: " · ")
+        cell.eqLabel.text = sub
+        cell.eqLabel.isHidden = sub.isEmpty
       }
 
       cell.kebabButton.accessibilityLabel = isCurve ? "函数选项 \(i + 1)" : "对象选项 \(i - curvesState.count + 1)"
@@ -2681,9 +3028,17 @@ import UniformTypeIdentifiers
             }
           })
         }))
-      menuItems.append(UIAction(title: "删除", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
-        guard let self, self.exec(["action": "delete", "key": key]) != nil else { return }
+      let objLayer = item["layer"] as? String ?? "formal"
+      menuItems.append(UIAction(
+        title: objLayer == "construction" ? "晋升到正式层" : "移至草图构造层",
+        image: UIImage(systemName: objLayer == "construction" ? "arrow.up.square" : "square.dashed")
+      ) { [weak self] _ in
+        let next = objLayer == "construction" ? "formal" : "construction"
+        guard let self, self.exec(["action": "set_object_layer", "key": key, "layer": next]) != nil else { return }
         self.updateMenu(); self.plot.refresh()
+      })
+      menuItems.append(UIAction(title: "删除", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+        self?.deleteWithGuard(key)
       })
       cell.kebabButton.menu = UIMenu(children: menuItems)
       return cell
@@ -2838,6 +3193,19 @@ import UniformTypeIdentifiers
         plot.refresh()
       }
     }
+
+    #if DEBUG
+    func applyDebugM11(exact: Bool, dualView: Bool) {
+      if exec(["action": "set_m11_options", "exactLabels": exact, "dualView": dualView]) != nil {
+        if isViewLoaded { updateMenu(); plot.refresh() }
+      }
+    }
+    func startDebugDirector() {
+      if exec(["action": "director_auto_split"]) != nil {
+        if isViewLoaded { updateMenu(); plot.refresh() }
+      }
+    }
+    #endif
 
     // MARK: - Save / Reopen / Card Import / Export
     @objc private func save() {
@@ -3240,10 +3608,7 @@ import UniformTypeIdentifiers
         }
         if selectedTool == "remove" {
           if let hit = hitTest(filter: "any", at: p, radius: radius), let key = hit["key"] as? String {
-            if exec(["action": "delete", "key": key]) != nil {
-              updateMenu()
-              setHint("已删除 · 可撤销")
-            }
+            deleteWithGuard(key)
           } else {
             setHint("未点中对象")
           }

@@ -74,6 +74,148 @@ impl Path {
             _ => 1.,
         }
     }
+    fn denom_poles(&self) -> Vec<f64> {
+        let (a_c, b_c, c_c) = match *self {
+            Focus(_, _, _, k, h) => (1., k, h),
+            Five(m, _) => (m[0][0], m[0][1], m[0][2]),
+            _ => return vec![],
+        };
+        let amp = b_c.hypot(c_c);
+        if amp <= 1e-12 || a_c.abs() > amp + 1e-12 {
+            return vec![];
+        }
+        let phi = c_c.atan2(b_c);
+        let alpha = (-a_c / amp).clamp(-1., 1.).acos();
+        let mut poles = vec![(phi + alpha).rem_euclid(TAU), (phi - alpha).rem_euclid(TAU)];
+        poles.sort_by(f64::total_cmp);
+        poles.dedup_by(|x, y| (*x - *y).abs() < 1e-9 || (TAU - (*x - *y).abs()) < 1e-9);
+        poles
+    }
+    pub fn sample_in_box(&self, box_rect: &[f64], scale: f64) -> Vec<f64> {
+        if !matches!(self, Focus(..) | Five(..)) || box_rect.len() != 4 || scale <= 0. {
+            return self.sample();
+        }
+        let (l, t_top, r, b_bot) = (box_rect[0], box_rect[1], box_rect[2], box_rect[3]);
+        if !(r > l && t_top > b_bot && (l + t_top + r + b_bot).is_finite()) {
+            return self.sample();
+        }
+        let pad = 6. / scale;
+        let (xl, yt, xr, yb) = (l - pad, t_top + pad, r + pad, b_bot - pad);
+        let span = (xr - xl).hypot(yt - yb);
+        let (cx, cy) = ((xl + xr) * 0.5, (yb + yt) * 0.5);
+        let near_box = |p: P| p.valid() && (p.0 - cx).hypot(p.1 - cy) <= 4. * span;
+        let poles = self.denom_poles();
+        let eps = 1e-5;
+        let intervals: Vec<(f64, f64, bool)> = match poles.len() {
+            0 => vec![(0., TAU, false)],
+            1 => vec![(poles[0] + eps, poles[0] + TAU - eps, true)],
+            _ => vec![
+                (poles[0] + eps, poles[1] - eps, true),
+                (poles[1] + eps, poles[0] + TAU - eps, true),
+            ],
+        };
+        let mut out: Vec<f64> = Vec::new();
+        let mut last_emitted: Option<P> = None;
+        let chain_tol = 1e-3 / scale.max(1.);
+        let mut budget = 14000usize;
+        for (ia, ib, open) in intervals {
+            if ib <= ia + 1e-9 {
+                continue;
+            }
+            if !out.is_empty() && out.last().is_some_and(|v| v.is_finite()) {
+                out.extend([f64::NAN, f64::NAN]);
+                last_emitted = None;
+            }
+            let n_seed = 48usize;
+            let map_u = |u: f64| -> f64 {
+                if open {
+                    // Cluster seeds near both pole endpoints so asymptotes reach viewport edges smoothly
+                    let s = 0.5 * (1. - (PI * u).cos());
+                    ia + (ib - ia) * s
+                } else {
+                    ia + (ib - ia) * u
+                }
+            };
+            let mut stack: Vec<(f64, P, f64, P, u8)> = Vec::new();
+            for j in (0..n_seed).rev() {
+                let t0 = map_u(j as f64 / n_seed as f64);
+                let t1 = map_u((j + 1) as f64 / n_seed as f64);
+                let p0 = self.at(t0);
+                let p1 = self.at(t1);
+                stack.push((t0, p0, t1, p1, 0));
+            }
+            while let Some((t0, p0, t1, p1, depth)) = stack.pop() {
+                if budget == 0 || out.len() >= 16370 {
+                    return out;
+                }
+                budget -= 1;
+                let tm = 0.5 * (t0 + t1);
+                let pm = self.at(tm);
+                let all_out = |cond: fn(P) -> bool| p0.valid() && pm.valid() && p1.valid() && cond(p0) && cond(pm) && cond(p1);
+                if depth >= 3 {
+                    let out_l = p0.valid() && pm.valid() && p1.valid() && p0.0 < xl && pm.0 < xl && p1.0 < xl;
+                    let out_r = p0.valid() && pm.valid() && p1.valid() && p0.0 > xr && pm.0 > xr && p1.0 > xr;
+                    let out_b = p0.valid() && pm.valid() && p1.valid() && p0.1 < yb && pm.1 < yb && p1.1 < yb;
+                    let out_t = p0.valid() && pm.valid() && p1.valid() && p0.1 > yt && pm.1 > yt && p1.1 > yt;
+                    let _ = all_out;
+                    if out_l || out_r || out_b || out_t {
+                        last_emitted = None;
+                        continue;
+                    }
+                }
+                let chord = p1 - p0;
+                let clen = chord.len();
+                let mid_err = if pm.valid() && p0.valid() && p1.valid() {
+                    if clen > 1e-12 {
+                        ((pm - p0).normal().dot(chord)).abs() / clen * scale
+                    } else {
+                        (pm - p0).len() * scale
+                    }
+                } else {
+                    f64::INFINITY
+                };
+                let d0 = self.denom(t0);
+                let d1 = self.denom(t1);
+                let dm = self.denom(tm);
+                let crosses_pole = (d0 * dm <= 0.) || (dm * d1 <= 0.) || !p0.valid() || !p1.valid() || !pm.valid();
+                let any_near = near_box(p0) || near_box(pm) || near_box(p1);
+                let need_sub = depth < 14
+                    && (crosses_pole
+                        || (any_near && (mid_err > 0.45 || clen * scale > 28.))
+                        || depth < 5);
+                if need_sub {
+                    if crosses_pole && depth >= 11 {
+                        last_emitted = None;
+                        continue;
+                    }
+                    stack.push((tm, pm, t1, p1, depth + 1));
+                    stack.push((t0, p0, tm, pm, depth + 1));
+                    continue;
+                }
+                if crosses_pole || !p0.valid() || !p1.valid() {
+                    last_emitted = None;
+                    continue;
+                }
+                if let Some((ca, cb)) = clip_segment_to_box(p0, p1, xl, yt, xr, yb) {
+                    if let Some(prev) = last_emitted {
+                        if (ca - prev).len() > chain_tol {
+                            out.extend([f64::NAN, f64::NAN, ca.0, ca.1]);
+                        }
+                    } else {
+                        if !out.is_empty() && out.last().is_some_and(|v| v.is_finite()) {
+                            out.extend([f64::NAN, f64::NAN]);
+                        }
+                        out.extend([ca.0, ca.1]);
+                    }
+                    out.extend([cb.0, cb.1]);
+                    last_emitted = Some(cb);
+                } else {
+                    last_emitted = None;
+                }
+            }
+        }
+        out
+    }
     pub fn sample(&self) -> Vec<f64> {
         let mut v = vec![];
         match self {
@@ -193,6 +335,49 @@ fn coefficient_line(n: P, k: f64) -> Shape {
     line(foot - d * 2., foot - d, false)
 }
 
+fn clip_segment_to_box(p0: P, p1: P, l: f64, t_top: f64, r: f64, b_bot: f64) -> Option<(P, P)> {
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let mut u0 = 0.0f64;
+    let mut u1 = 1.0f64;
+    for (p, q) in [
+        (-dx, p0.0 - l),
+        (dx, r - p0.0),
+        (-dy, p0.1 - b_bot),
+        (dy, t_top - p0.1),
+    ] {
+        if p.abs() < 1e-15 {
+            if q < 0. {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0. {
+                if t > u1 {
+                    return None;
+                }
+                if t > u0 {
+                    u0 = t;
+                }
+            } else {
+                if t < u0 {
+                    return None;
+                }
+                if t < u1 {
+                    u1 = t;
+                }
+            }
+        }
+    }
+    if u0 > u1 {
+        return None;
+    }
+    Some((
+        P(p0.0 + u0 * dx, p0.1 + u0 * dy),
+        P(p0.0 + u1 * dx, p0.1 + u1 * dy),
+    ))
+}
+
 pub fn nearest(f: impl Fn(f64) -> P, p: P, l: f64, r: f64, n: usize) -> (f64, P) {
     let mut t = l;
     let mut best = f64::INFINITY;
@@ -243,6 +428,11 @@ impl World {
     }
     pub fn path(&self, i: usize) -> Vec<f64> {
         self.paths.get(i).map_or_else(Vec::new, Path::sample)
+    }
+    pub fn path_in_box(&self, i: usize, b: &[f64], scale: f64) -> Vec<f64> {
+        self.paths
+            .get(i)
+            .map_or_else(Vec::new, |p| p.sample_in_box(b, scale))
     }
     pub fn limit(&self, i: usize) -> f64 {
         self.paths.get(i).map_or(1., Path::limit)

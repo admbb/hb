@@ -331,6 +331,16 @@ fn simplify_once(t: Tree) -> Tree {
                     other => neg(other),
                 };
             }
+            if args.len() == 1 {
+                match (name.as_str(), &args[0]) {
+                    ("sin" | "tan", x) if is_num(x, 0.) => return num(0.),
+                    ("cos" | "exp", x) if is_num(x, 0.) => return num(1.),
+                    ("ln", x) if is_num(x, 1.) => return num(0.),
+                    ("sqrt", x) if is_num(x, 0.) => return num(0.),
+                    ("sqrt", x) if is_num(x, 1.) => return num(1.),
+                    _ => {}
+                }
+            }
             Tree::Call(name, args)
         }
         Tree::Op(op, a, b) => {
@@ -470,6 +480,38 @@ fn simplify_once(t: Tree) -> Tree {
                             return div(num(*k), (**den_t).clone());
                         }
                     }
+                    // sqrt(x) * sqrt(x) -> x
+                    if let (Tree::Call(n1, a1), Tree::Call(n2, a2)) = (&l, &r) {
+                        if n1 == "sqrt"
+                            && n2 == "sqrt"
+                            && a1.len() == 1
+                            && a2.len() == 1
+                            && structurally_equal(&a1[0], &a2[0])
+                        {
+                            return a1[0].clone();
+                        }
+                    }
+                    // x^a * x^b -> x^(a+b) for numeric exponents
+                    match (&l, &r) {
+                        (Tree::Op(b'^', b1, e1), Tree::Op(b'^', b2, e2))
+                            if structurally_equal(b1, b2) =>
+                        {
+                            if let (Tree::Num(n1), Tree::Num(n2)) = (e1.as_ref(), e2.as_ref()) {
+                                return pow((**b1).clone(), num(n1 + n2));
+                            }
+                        }
+                        (Tree::Op(b'^', b1, e1), other) if structurally_equal(b1, other) => {
+                            if let Tree::Num(n1) = e1.as_ref() {
+                                return pow((**b1).clone(), num(n1 + 1.));
+                            }
+                        }
+                        (other, Tree::Op(b'^', b2, e2)) if structurally_equal(b2, other) => {
+                            if let Tree::Num(n2) = e2.as_ref() {
+                                return pow((**b2).clone(), num(n2 + 1.));
+                            }
+                        }
+                        _ => {}
+                    }
                     mul(l, r)
                 }
                 b'/' => {
@@ -489,6 +531,29 @@ fn simplify_once(t: Tree) -> Tree {
                     }
                     if is_num(&r, -1.) {
                         return neg(l);
+                    }
+                    // (k * a) / k -> a
+                    if let (Tree::Op(b'*', f1, f2), Tree::Num(d)) = (&l, &r) {
+                        if d.abs() > 1e-12 {
+                            if let Tree::Num(k) = f1.as_ref() {
+                                if (k - d).abs() < 1e-12 {
+                                    return (**f2).clone();
+                                }
+                            }
+                            if let Tree::Num(k) = f2.as_ref() {
+                                if (k - d).abs() < 1e-12 {
+                                    return (**f1).clone();
+                                }
+                            }
+                        }
+                    }
+                    // a / (b / c) -> (a * c) / b
+                    if let Tree::Op(b'/', bn, bd) = r {
+                        return div(mul(l, *bd), *bn);
+                    }
+                    // (a / b) / c -> a / (b * c)
+                    if let Tree::Op(b'/', an, ad) = l {
+                        return div(*an, mul(*ad, r));
                     }
                     div(l, r)
                 }
@@ -769,4 +834,169 @@ pub(super) fn format_conic_eq(path: &Path) -> String {
         }
         _ => String::new(),
     }
+}
+
+fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+fn fmt_coeff_sym(p: i64, q: i64, sym: &str) -> String {
+    let g = gcd_i64(p, q);
+    let (pn, qn) = (p / g, q / g);
+    let neg = pn < 0;
+    let mag = pn.abs();
+    let head = if sym.is_empty() {
+        format!("{mag}")
+    } else if mag == 1 {
+        sym.to_owned()
+    } else {
+        format!("{mag}{sym}")
+    };
+    let sign = if neg { "-" } else { "" };
+    if qn == 1 {
+        format!("{sign}{head}")
+    } else {
+        format!("{sign}{head}/{qn}")
+    }
+}
+
+fn match_rational(v: f64, max_q: i64, max_p: i64, tol: f64) -> Option<(i64, i64)> {
+    for q in 1..=max_q {
+        let p = (v * q as f64).round() as i64;
+        if p.abs() > max_p {
+            continue;
+        }
+        if (v - p as f64 / q as f64).abs() <= tol && gcd_i64(p, q) == 1 {
+            return Some((p, q));
+        }
+    }
+    None
+}
+
+pub(super) fn format_exact(v: f64) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    if v.abs() < 1e-10 {
+        return "0".into();
+    }
+    let tol = 1e-8 * (1. + v.abs());
+
+    // 1. Integer
+    if v.abs() <= 1e9 && (v - v.round()).abs() < 1e-9 {
+        return format!("{}", v.round() as i64);
+    }
+    // 2. Simple rational p/q
+    if let Some((p, q)) = match_rational(v, 60, 600, tol) {
+        if q >= 2 {
+            return fmt_coeff_sym(p, q, "");
+        }
+    }
+    // 3. Rational multiple of π
+    if let Some((p, q)) = match_rational(v / PI, 24, 120, tol / PI) {
+        if p != 0 {
+            return fmt_coeff_sym(p, q, "π");
+        }
+    }
+    // 4. Single quadratic radical (p√d)/q
+    for &d in &[2i64, 3, 5, 6, 7, 10, 11, 13, 14, 15] {
+        let sd = (d as f64).sqrt();
+        if let Some((p, q)) = match_rational(v / sd, 24, 60, tol / sd) {
+            if p != 0 {
+                return fmt_coeff_sym(p, q, &format!("√{d}"));
+            }
+        }
+    }
+    // 5. Rational linear combination with π: (p/q)π + (r/s)
+    for q in 1..=12i64 {
+        for p_abs in 1..=36i64 {
+            for sign in [1i64, -1] {
+                let p = sign * p_abs;
+                if gcd_i64(p, q) != 1 {
+                    continue;
+                }
+                let rem = v - (p as f64 / q as f64) * PI;
+                if let Some((r, s)) = match_rational(rem, 12, 60, tol) {
+                    if r != 0 {
+                        let pi_part = fmt_coeff_sym(p, q, "π");
+                        let c_part = fmt_coeff_sym(r.abs(), s, "");
+                        return if r > 0 {
+                            format!("{pi_part} + {c_part}")
+                        } else {
+                            format!("{pi_part} - {c_part}")
+                        };
+                    }
+                }
+            }
+        }
+    }
+    // 6. Rational linear combination with quadratic radical: (a + b√d)/q
+    for &d in &[2i64, 3, 5, 6, 7] {
+        let sd = (d as f64).sqrt();
+        for q in 1..=12i64 {
+            for b_abs in 1..=12i64 {
+                for sign in [1i64, -1] {
+                    let b = sign * b_abs;
+                    let a_f = v * q as f64 - b as f64 * sd;
+                    let a = a_f.round() as i64;
+                    if a == 0 || a.abs() > 24 {
+                        continue;
+                    }
+                    if (v - (a as f64 + b as f64 * sd) / q as f64).abs() <= tol {
+                        let g = gcd_i64(gcd_i64(a, b), q);
+                        let (an, bn, qn) = (a / g, b / g, q / g);
+                        let b_mag = if bn.abs() == 1 {
+                            format!("√{d}")
+                        } else {
+                            format!("{}√{d}", bn.abs())
+                        };
+                        let num_s = if bn > 0 {
+                            format!("{an} + {b_mag}")
+                        } else {
+                            format!("{an} - {b_mag}")
+                        };
+                        return if qn == 1 {
+                            num_s
+                        } else {
+                            format!("({num_s})/{qn}")
+                        };
+                    }
+                }
+            }
+        }
+    }
+    // 7. Rational multiple of e or ln(k)
+    let e_val = std::f64::consts::E;
+    if let Some((p, q)) = match_rational(v / e_val, 12, 24, tol / e_val) {
+        if p != 0 {
+            return fmt_coeff_sym(p, q, "e");
+        }
+    }
+    for &k in &[2i64, 3, 5, 10] {
+        let lk = (k as f64).ln();
+        if let Some((p, q)) = match_rational(v / lk, 12, 24, tol / lk) {
+            if p != 0 {
+                return fmt_coeff_sym(p, q, &format!("ln({k})"));
+            }
+        }
+    }
+    String::new()
+}
+
+pub(super) fn format_exact_point(x: f64, y: f64) -> String {
+    let ex = format_exact(x);
+    let ey = format_exact(y);
+    if ex.is_empty() && ey.is_empty() {
+        return String::new();
+    }
+    let sx = if ex.is_empty() { fmt_num(x) } else { ex };
+    let sy = if ey.is_empty() { fmt_num(y) } else { ey };
+    format!("({sx}, {sy})")
 }

@@ -326,6 +326,7 @@
     var zoom = 62.0
     var preview: CGPoint?
     var dragging = false
+    var onRenderSync: (() -> Void)?
     private var dragTarget: CGPoint?
 
     func previewDrag(to point: CGPoint) {
@@ -393,6 +394,7 @@
       else { throw NSError(domain: "Metal", code: 1) }
       gpu.device = device
       gpu.pixelFormat = .bgra8Unorm
+      gpu.isOpaque = true
       queue = commands
 
       let sd = MTLRenderPipelineDescriptor()
@@ -403,6 +405,8 @@
       sc.isBlendingEnabled = true
       sc.sourceRGBBlendFactor = .one
       sc.destinationRGBBlendFactor = .oneMinusSourceAlpha
+      sc.sourceAlphaBlendFactor = .one
+      sc.destinationAlphaBlendFactor = .oneMinusSourceAlpha
       strokePipeline = try device.makeRenderPipelineState(descriptor: sd)
 
       let fd = MTLRenderPipelineDescriptor()
@@ -413,6 +417,8 @@
       fc.isBlendingEnabled = true
       fc.sourceRGBBlendFactor = .one
       fc.destinationRGBBlendFactor = .oneMinusSourceAlpha
+      fc.sourceAlphaBlendFactor = .one
+      fc.destinationAlphaBlendFactor = .oneMinusSourceAlpha
       fillPipeline = try device.makeRenderPipelineState(descriptor: fd)
 
       for _ in 0..<3 {
@@ -627,5 +633,145 @@
       cmd.commit()
       updateTicks()
       updateObjectLabels()
+      onRenderSync?()
+    }
+  }
+
+  /// Synchronized Metal view for the derivative dual viewport (m11).
+  final class DerivPlotSurface: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+    private var gpu: CAMetalLayer { layer as! CAMetalLayer }
+    private var queue: MTLCommandQueue?
+    private var strokePipeline: MTLRenderPipelineState?
+    private var strokeBuffers: [MTLBuffer] = []
+    private var pending: [MTLCommandBuffer?] = [nil, nil, nil]
+    private var frameIndex = 0
+    private var lastBounds = CGRect.null
+    private var cursorX: Double?
+
+    weak var session: MathSession?
+    var curveIndex: UInt32 = 0
+    var centerX: Double = 0
+    var centerY: Double = 0
+    var zoom: Double = 48
+    var paperTheme: MathPaperTheme = .pureWhite
+    var onCursorChanged: ((Double?) -> Void)?
+
+    override init(frame: CGRect) {
+      super.init(frame: frame)
+      isOpaque = true
+      backgroundColor = paperTheme.bgColor
+      gpu.contentsScale = window?.screen.scale ?? 2
+      isMultipleTouchEnabled = false
+      let pan = UIPanGestureRecognizer(target: self, action: #selector(handleScrub(_:)))
+      addGestureRecognizer(pan)
+      let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+      addGestureRecognizer(tap)
+      setupMetal()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func setupMetal() {
+      guard let device = MTLCreateSystemDefaultDevice(),
+        let library = device.makeDefaultLibrary(),
+        let commands = device.makeCommandQueue()
+      else { return }
+      gpu.device = device
+      gpu.pixelFormat = .bgra8Unorm
+      gpu.isOpaque = true
+      queue = commands
+      let sd = MTLRenderPipelineDescriptor()
+      sd.vertexFunction = library.makeFunction(name: "mathVertex")
+      sd.fragmentFunction = library.makeFunction(name: "mathFragment")
+      let sc = sd.colorAttachments[0]!
+      sc.pixelFormat = gpu.pixelFormat
+      sc.isBlendingEnabled = true
+      sc.sourceRGBBlendFactor = .one
+      sc.destinationRGBBlendFactor = .oneMinusSourceAlpha
+      sc.sourceAlphaBlendFactor = .one
+      sc.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+      strokePipeline = try? device.makeRenderPipelineState(descriptor: sd)
+      for _ in 0..<3 {
+        if let sb = device.makeBuffer(length: 262_144, options: .storageModeShared) {
+          strokeBuffers.append(sb)
+        }
+      }
+    }
+
+    @objc private func handleTap(_ g: UITapGestureRecognizer) {
+      let sx = g.location(in: self).x
+      let wx = centerX + (Double(sx) - Double(bounds.width) * 0.5) / max(zoom, 1)
+      cursorX = wx
+      onCursorChanged?(wx)
+      render()
+    }
+
+    @objc private func handleScrub(_ g: UIPanGestureRecognizer) {
+      switch g.state {
+      case .began, .changed:
+        let sx = g.location(in: self).x
+        let wx = centerX + (Double(sx) - Double(bounds.width) * 0.5) / max(zoom, 1)
+        cursorX = wx
+        onCursorChanged?(wx)
+        render()
+      default:
+        break
+      }
+    }
+
+    func setCursorX(_ x: Double?) {
+      cursorX = x
+      render()
+    }
+
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      guard bounds.size != lastBounds.size, bounds.width > 0, bounds.height > 0 else { return }
+      lastBounds = bounds
+      let scale = window?.screen.scale ?? 2
+      gpu.contentsScale = scale
+      gpu.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+      render()
+    }
+
+    func render() {
+      guard !isHidden, bounds.width >= 2, bounds.height >= 2,
+        let session, let queue, let strokePipeline, strokeBuffers.count == 3
+      else { return }
+      let i = frameIndex % 3
+      if let old = pending[i], old.status != .completed, old.status != .error {
+        old.waitUntilCompleted()
+      }
+      frameIndex += 1
+      let cap = UInt32(strokeBuffers[i].length / MemoryLayout<SFMathStroke>.stride)
+      let rawPtr = strokeBuffers[i].contents()
+      let count = sf_math_deriv_frame(
+        session.id, curveIndex,
+        Double(bounds.width), Double(bounds.height),
+        centerX, centerY, zoom,
+        cursorX ?? .nan,
+        rawPtr, cap)
+      guard count >= 0, let frame = gpu.nextDrawable(), let cmd = queue.makeCommandBuffer() else {
+        return
+      }
+      let pass = MTLRenderPassDescriptor()
+      pass.colorAttachments[0].texture = frame.texture
+      pass.colorAttachments[0].loadAction = .clear
+      pass.colorAttachments[0].clearColor = paperTheme.clearColor
+      pass.colorAttachments[0].storeAction = .store
+      guard let e = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+      var size = SIMD2<Float>(Float(bounds.width), Float(bounds.height))
+      if count > 0 {
+        e.setRenderPipelineState(strokePipeline)
+        e.setVertexBuffer(strokeBuffers[i], offset: 0, index: 0)
+        e.setVertexBytes(&size, length: 8, index: 1)
+        e.drawPrimitives(
+          type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: Int(count))
+      }
+      e.endEncoding()
+      pending[i] = cmd
+      cmd.present(frame)
+      cmd.commit()
     }
   }

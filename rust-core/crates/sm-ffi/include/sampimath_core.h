@@ -33,6 +33,8 @@ double sf_math_eval(uint64_t handle, uint32_t slot, double x);
 int32_t sf_math_view(uint64_t handle, double out_box[4]);
 int32_t sf_math_frame(uint64_t handle, double width, double height, double cx, double cy,
     double zoom, double hx, double hy, double radius, void *records, uint32_t capacity);
+int32_t sf_math_deriv_frame(uint64_t handle, uint32_t curve_index, double width, double height,
+    double cx, double cy, double zoom, double cursor_x, void *records, uint32_t capacity);
 SFBytesResult sf_math_exec(uint64_t handle, uint64_t revision, const uint8_t *json_ptr, uint32_t json_len);
 SFBytesResult sf_math_state(uint64_t handle, double left, double top, double right, double bottom);
 int32_t sf_math_fills(uint64_t handle, double width, double height, double cx, double cy,

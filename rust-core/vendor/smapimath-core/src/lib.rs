@@ -166,6 +166,7 @@ pub struct World {
     scalar_nodes: Vec<bool>,
     node_exprs: Vec<Vec<Expr>>,
     angle_deg: bool,
+    continuity_tracking: bool,
     specs: Vec<Spec>,
     paths: Vec<Path>,
     metrics: Vec<f64>,
@@ -188,6 +189,7 @@ impl Default for World {
             scalar_nodes: Vec::new(),
             node_exprs: Vec::new(),
             angle_deg: false,
+            continuity_tracking: true,
             specs: Vec::new(),
             paths: Vec::new(),
             metrics: Vec::new(),
@@ -258,6 +260,18 @@ impl World {
     }
     pub fn angle_unit(&self) -> bool {
         self.angle_deg
+    }
+    pub fn set_continuity_tracking(&mut self, on: bool) {
+        self.continuity_tracking = on;
+    }
+    pub fn continuity_tracking(&self) -> bool {
+        self.continuity_tracking
+    }
+    pub fn format_exact(&self, v: f64) -> String {
+        symbolic::format_exact(v)
+    }
+    pub fn format_exact_point(&self, x: f64, y: f64) -> String {
+        symbolic::format_exact_point(x, y)
     }
     pub fn symbolic_derivative(&self, i: usize, order: usize) -> String {
         let Some(expr) = self.expr(i) else {
@@ -553,7 +567,7 @@ impl World {
             self.projection(i, -1., x, y)
         }
     }
-    fn cross(&self, i: usize, j: usize, branch: usize) -> Shape {
+    fn all_crossings(&self, i: usize, j: usize) -> Vec<P> {
         let a = self.value(i);
         let b = self.value(j);
         let empty = Path::Empty;
@@ -561,20 +575,22 @@ impl World {
         let pb = self.paths.get(j).unwrap_or(&empty);
         let is_ext = |p: &Path| matches!(p, Path::Arc(..) | Path::Focus(..) | Path::Five(..));
         if !is_ext(pa) && !is_ext(pb) {
-            if branch >= 2 {
-                return NONE;
-            }
-            let q = intersect(a, b, branch != 0);
-            if let Pt(p) = q {
-                if !self.bounded(i, p) || !self.bounded(j, p) {
-                    return NONE;
+            let mut out = Vec::new();
+            for br in [false, true] {
+                if let Pt(p) = intersect(a, b, br) {
+                    if self.bounded(i, p)
+                        && self.bounded(j, p)
+                        && out.iter().all(|prev: &P| (*prev - p).len() > 1e-7)
+                    {
+                        out.push(p);
+                    }
                 }
             }
-            return q;
+            return out;
         }
         let qa = conic::conic_matrix(a, pa);
         let qb = conic::conic_matrix(b, pb);
-        let pts: Vec<P> = match (a, b, qa, qb) {
+        match (a, b, qa, qb) {
             (Line(p, d, s), _, _, Some(q)) => conic::intersect_line_conic(p, d, &q)
                 .into_iter()
                 .filter(|&pt| {
@@ -597,8 +613,177 @@ impl World {
                 .into_iter()
                 .filter(|&pt| conic::path_contains(pa, pt) && conic::path_contains(pb, pt))
                 .collect(),
-            _ => return NONE,
+            _ => vec![],
+        }
+    }
+    fn all_contact_points(&self, pt_idx: usize, conic_idx: usize) -> Vec<P> {
+        let Pt(u) = self.value(pt_idx) else {
+            return vec![];
         };
+        if let Circle(c, r) = self.value(conic_idx) {
+            let d = u - c;
+            let dd = d.dot(d);
+            if dd < 1e-14 {
+                return vec![];
+            }
+            let s = r * r / dd;
+            if s > 1. + 1e-10 {
+                return vec![];
+            }
+            let foot = c + d * s;
+            if (1. - s).abs() < 1e-10 {
+                return vec![foot];
+            }
+            let off = d.normal() * (s * (1. - s)).max(0.).sqrt();
+            return vec![foot - off, foot + off];
+        }
+        let empty = Path::Empty;
+        if let Some(q) = conic::conic_matrix(
+            self.value(conic_idx),
+            self.paths.get(conic_idx).unwrap_or(&empty),
+        ) {
+            conic::tangent_points(u, &q)
+        } else {
+            vec![]
+        }
+    }
+    fn assign_continuous_branches(
+        candidates: &[P],
+        siblings: &[(usize, usize, Option<P>)],
+    ) -> Vec<(usize, Shape)> {
+        let canonical = |sibs: &[(usize, usize, Option<P>)]| -> Vec<(usize, Shape)> {
+            sibs.iter()
+                .map(|&(ni, br, _)| (ni, candidates.get(br).copied().map_or(NONE, point)))
+                .collect()
+        };
+        if candidates.len() < 2
+            || siblings.is_empty()
+            || siblings.iter().all(|s| s.2.is_none())
+            || siblings.len() > 4
+            || candidates.len() > 4
+        {
+            return canonical(siblings);
+        }
+        let canon_cost: f64 = siblings
+            .iter()
+            .map(|&(_, br, prev)| match (prev, candidates.get(br)) {
+                (Some(p), Some(&c)) => (p - c).len(),
+                (Some(_), None) => 1e6,
+                _ => 0.,
+            })
+            .sum();
+        let m = siblings.len();
+        let k = candidates.len();
+        let mut used = [false; 4];
+        let mut cur = [usize::MAX; 4];
+        let mut best_cost = f64::INFINITY;
+        let mut best_assign = [usize::MAX; 4];
+        #[allow(clippy::too_many_arguments)]
+        fn search(
+            idx: usize,
+            m: usize,
+            k: usize,
+            cost: f64,
+            candidates: &[P],
+            siblings: &[(usize, usize, Option<P>)],
+            used: &mut [bool; 4],
+            cur: &mut [usize; 4],
+            best_cost: &mut f64,
+            best_assign: &mut [usize; 4],
+        ) {
+            if cost >= *best_cost {
+                return;
+            }
+            if idx == m {
+                *best_cost = cost;
+                *best_assign = *cur;
+                return;
+            }
+            let prev = siblings[idx].2;
+            for c_idx in 0..k {
+                if used[c_idx] {
+                    continue;
+                }
+                let step = prev.map_or(0., |p| (p - candidates[c_idx]).len());
+                used[c_idx] = true;
+                cur[idx] = c_idx;
+                search(
+                    idx + 1,
+                    m,
+                    k,
+                    cost + step,
+                    candidates,
+                    siblings,
+                    used,
+                    cur,
+                    best_cost,
+                    best_assign,
+                );
+                used[c_idx] = false;
+            }
+            // Allow leaving a sibling unassigned if there are fewer candidates than siblings
+            if m > k {
+                cur[idx] = usize::MAX;
+                let step = if prev.is_some() { 1e6 } else { 0. };
+                search(
+                    idx + 1,
+                    m,
+                    k,
+                    cost + step,
+                    candidates,
+                    siblings,
+                    used,
+                    cur,
+                    best_cost,
+                    best_assign,
+                );
+            }
+        }
+        search(
+            0,
+            m,
+            k,
+            0.,
+            candidates,
+            siblings,
+            &mut used,
+            &mut cur,
+            &mut best_cost,
+            &mut best_assign,
+        );
+        if best_cost < 0.72 * canon_cost {
+            siblings
+                .iter()
+                .enumerate()
+                .map(|(idx, &(ni, _, _))| {
+                    let ci = best_assign[idx];
+                    (ni, if ci < k { point(candidates[ci]) } else { NONE })
+                })
+                .collect()
+        } else {
+            canonical(siblings)
+        }
+    }
+    fn cross(&self, i: usize, j: usize, branch: usize) -> Shape {
+        let a = self.value(i);
+        let b = self.value(j);
+        let empty = Path::Empty;
+        let pa = self.paths.get(i).unwrap_or(&empty);
+        let pb = self.paths.get(j).unwrap_or(&empty);
+        let is_ext = |p: &Path| matches!(p, Path::Arc(..) | Path::Focus(..) | Path::Five(..));
+        if !is_ext(pa) && !is_ext(pb) {
+            if branch >= 2 {
+                return NONE;
+            }
+            let q = intersect(a, b, branch != 0);
+            if let Pt(p) = q {
+                if !self.bounded(i, p) || !self.bounded(j, p) {
+                    return NONE;
+                }
+            }
+            return q;
+        }
+        let pts = self.all_crossings(i, j);
         pts.get(branch).copied().map_or(NONE, point)
     }
     pub fn metric(&self, i: usize) -> f64 {
@@ -664,6 +849,18 @@ impl World {
         };
         self.changed.clear();
         let n = rows.len();
+        let had_prev = self.inputs.len() == n;
+        let prev_values = if had_prev {
+            self.values.clone()
+        } else {
+            Vec::new()
+        };
+        let all_rows: Vec<[f64; 4]> = rows
+            .clone()
+            .map(|r| r.try_into().unwrap())
+            .collect();
+        let mut cross_cache: Vec<(usize, Shape)> = Vec::new();
+        let mut contact_cache: Vec<(usize, Shape)> = Vec::new();
         let mut dirty = vec![false; n];
         self.values.resize(n, NONE);
         self.paths.resize(n, Path::Empty);
@@ -740,7 +937,41 @@ impl World {
                         Line(foot + u.normal() * 2., u.normal() * (-1.), false)
                     }
                 }
-                (8, _, _) => self.cross(a, b, z.round().max(0.) as usize),
+                (8, _, _) => {
+                    if let Some(&(_, cached)) = cross_cache.iter().find(|(idx, _)| *idx == i) {
+                        cached
+                    } else if self.continuity_tracking && had_prev {
+                        let cands = self.all_crossings(a, b);
+                        let sibs: Vec<(usize, usize, Option<P>)> = all_rows
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, sr)| {
+                                sr[0] == 8.
+                                    && ((sr[1] as usize == a && sr[2] as usize == b)
+                                        || (sr[1] as usize == b && sr[2] as usize == a))
+                            })
+                            .map(|(si, sr)| {
+                                let br = sr[3].round().max(0.) as usize;
+                                let prev = prev_values.get(si).and_then(|s| match s {
+                                    Pt(p) => Some(*p),
+                                    _ => None,
+                                });
+                                (si, br, prev)
+                            })
+                            .collect();
+                        let assigned = Self::assign_continuous_branches(&cands, &sibs);
+                        let mut mine = NONE;
+                        for (si, sh) in assigned {
+                            if si == i {
+                                mine = sh;
+                            }
+                            cross_cache.push((si, sh));
+                        }
+                        mine
+                    } else {
+                        self.cross(a, b, z.round().max(0.) as usize)
+                    }
+                }
                 (9, _, _) => self.on(a, y, z),
                 (10, _, _) => {
                     let geo = self.geo_env();
@@ -749,7 +980,59 @@ impl World {
                     })
                 }
                 (11, Pt(p), _) => circle(p, y),
-                (12, _, _) => self.extended(i),
+                (12, _, _) => {
+                    let is_contact = self.specs.get(i).is_some_and(|s| s.kind == "contactPoint");
+                    if is_contact && self.continuity_tracking && had_prev {
+                        if let Some(&(_, cached)) = contact_cache.iter().find(|(idx, _)| *idx == i)
+                        {
+                            self.metrics[i] = f64::NAN;
+                            self.paths[i] = Path::Empty;
+                            cached
+                        } else {
+                            let (u_idx, c_idx) = {
+                                let s = &self.specs[i];
+                                (
+                                    s.refs.first().copied().unwrap_or(0.) as usize,
+                                    s.refs.get(1).copied().unwrap_or(0.) as usize,
+                                )
+                            };
+                            let cands = self.all_contact_points(u_idx, c_idx);
+                            let sibs: Vec<(usize, usize, Option<P>)> = self
+                                .specs
+                                .iter()
+                                .enumerate()
+                                .filter(|(si, sp)| {
+                                    *si < n
+                                        && sp.kind == "contactPoint"
+                                        && sp.refs.first().copied().unwrap_or(-1.) as usize == u_idx
+                                        && sp.refs.get(1).copied().unwrap_or(-1.) as usize == c_idx
+                                })
+                                .map(|(si, sp)| {
+                                    let z_val = sp.refs.get(2).copied().unwrap_or(0.);
+                                    let br = if z_val < 0. { 0 } else { 1 };
+                                    let prev = prev_values.get(si).and_then(|s| match s {
+                                        Pt(p) => Some(*p),
+                                        _ => None,
+                                    });
+                                    (si, br, prev)
+                                })
+                                .collect();
+                            let assigned = Self::assign_continuous_branches(&cands, &sibs);
+                            let mut mine = NONE;
+                            for (si, sh) in assigned {
+                                if si == i {
+                                    mine = sh;
+                                }
+                                contact_cache.push((si, sh));
+                            }
+                            self.metrics[i] = f64::NAN;
+                            self.paths[i] = Path::Empty;
+                            mine
+                        }
+                    } else {
+                        self.extended(i)
+                    }
+                }
                 _ => NONE,
             };
             if let Line(_, d, _) = v {

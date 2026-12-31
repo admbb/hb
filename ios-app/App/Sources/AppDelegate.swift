@@ -37,6 +37,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     {
       _ = board.openCardModel(data.base64EncodedString())
     }
+    let env = ProcessInfo.processInfo.environment
+    if env["MATH_EXACT"] == "1" || env["MATH_DUAL_VIEW"] == "1" {
+      board.applyDebugM11(exact: env["MATH_EXACT"] == "1", dualView: env["MATH_DUAL_VIEW"] == "1")
+    }
+    if env["MATH_DIRECTOR"] == "1" {
+      board.startDebugDirector()
+    }
     #endif
 
     if let url = connectionOptions.urlContexts.first?.url {

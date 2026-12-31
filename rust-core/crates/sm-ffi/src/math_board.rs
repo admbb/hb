@@ -3,10 +3,13 @@ use crate::json::{parse, JsonValue as J};
 use smapimath_core::{
     board::{
         is_arc_kind, is_chain_kind, is_circle_kind, is_conic_kind, is_finite_line_kind,
-        is_fit_kind, is_line_kind, is_point_kind, is_poly_kind, node_pattern, Board, Document,
-        Node, Pick, Style, Target,
+        is_fit_kind, is_line_kind, is_point_kind, is_poly_kind, node_pattern, parent_count, Board,
+        Document, Node, Pick, Style, Target,
     },
     command::parse_command,
+    scene::{
+        auto_split_beats, compute_formal_ref_counts, delete_guard_affected, resolve_director_states,
+    },
 };
 use std::{
     cell::RefCell,
@@ -32,6 +35,16 @@ struct DraftPreview {
     stroke: Vec<[f64; 2]>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct DirectorBeat {
+    id: String,
+    title: String,
+    callout: String,
+    focus: Vec<String>,
+    muted: Vec<String>,
+    dismiss: Vec<String>,
+}
+
 struct Session {
     board: Board,
     rev: u64,
@@ -42,6 +55,19 @@ struct Session {
     selected: Option<String>,
     draft: Option<DraftPreview>,
     table_overlay: Option<(Vec<[f64; 2]>, [f32; 3])>,
+    // m10: sketch/construction layer + director mode
+    layers: BTreeMap<String, String>,
+    draw_layer: String,
+    construction_vis: String,
+    director_enabled: bool,
+    director_auto_dimming: bool,
+    director_beat: usize,
+    director_beats: Vec<DirectorBeat>,
+    // m11: analytic & symbolic options
+    exact_labels: bool,
+    dual_view: bool,
+    dual_view_curve: usize,
+    continuity_tracking: bool,
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -108,6 +134,17 @@ pub extern "C" fn sf_math_create() -> u64 {
                 selected: None,
                 draft: None,
                 table_overlay: None,
+                layers: BTreeMap::new(),
+                draw_layer: "formal".into(),
+                construction_vis: "visible".into(),
+                director_enabled: false,
+                director_auto_dimming: true,
+                director_beat: 0,
+                director_beats: Vec::new(),
+                exact_labels: false,
+                dual_view: false,
+                dual_view_curve: 0,
+                continuity_tracking: true,
             },
         )
     });
@@ -302,6 +339,10 @@ fn decode(text: &str) -> Option<(Document, [f64; 4])> {
                 | "labelModes"
                 | "labelOffsets"
                 | "eqForms"
+                | "layers"
+                | "constructionVis"
+                | "director"
+                | "exactLabels"
                 | "params"
                 | "format"
         ) && base.get(k) != Some(v)
@@ -577,6 +618,50 @@ fn encode(s: &Session) -> Option<Vec<u8>> {
             ])),
         );
     }
+    if !s.layers.is_empty() {
+        map.insert(
+            "layers".into(),
+            J::Object(
+                s.layers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), J::String(v.clone())))
+                    .collect(),
+            ),
+        );
+    }
+    if s.construction_vis != "visible" {
+        map.insert(
+            "constructionVis".into(),
+            J::String(s.construction_vis.clone()),
+        );
+    }
+    if !s.director_beats.is_empty() {
+        let beats_json = s
+            .director_beats
+            .iter()
+            .map(|b| {
+                J::Object(BTreeMap::from([
+                    ("id".into(), J::String(b.id.clone())),
+                    ("title".into(), J::String(b.title.clone())),
+                    ("callout".into(), J::String(b.callout.clone())),
+                    ("focus".into(), list(&b.focus)),
+                    ("muted".into(), list(&b.muted)),
+                    ("dismiss".into(), list(&b.dismiss)),
+                ]))
+            })
+            .collect();
+        map.insert(
+            "director".into(),
+            J::Object(BTreeMap::from([
+                ("autoDimming".into(), J::Bool(s.director_auto_dimming)),
+                ("lockViewport".into(), J::Bool(false)),
+                ("beats".into(), J::Array(beats_json)),
+            ])),
+        );
+    }
+    if s.exact_labels {
+        map.insert("exactLabels".into(), J::Bool(true));
+    }
     map.insert("curves".into(), list(&d.curves));
     map.insert(
         "box".into(),
@@ -615,6 +700,22 @@ pub extern "C" fn sf_math_analysis(h: u64, slot: u32) -> SFBytesResult {
         if !derivative.is_empty() {
             lines.push(format!("f′(x) = {derivative}"));
         }
+        let disc = b.world().discontinuities(k, s.view[0], s.view[2]);
+        if !disc.is_empty() {
+            let formatted: Vec<String> = disc
+                .iter()
+                .take(8)
+                .map(|&d| {
+                    let ex = b.world().format_exact(d);
+                    if ex.is_empty() {
+                        fmt_num(d)
+                    } else {
+                        ex
+                    }
+                })
+                .collect();
+            lines.push(format!("间断点  x = {}", formatted.join(", ")));
+        }
         for (i, nd) in b.document().nodes.iter().enumerate() {
             if !matches!(
                 nd.kind.as_str(),
@@ -635,8 +736,22 @@ pub extern "C" fn sf_math_analysis(h: u64, slot: u32) -> SFBytesResult {
                 continue;
             }
             match nd.kind.as_str() {
-                "root" => lines.push(format!("零点  x ≈ {x:.6}")),
-                "extreme" => lines.push(format!("极值点  ({x:.6}, {y:.6})")),
+                "root" => {
+                    let ex = b.world().format_exact(x);
+                    if ex.is_empty() {
+                        lines.push(format!("零点  x ≈ {x:.6}"))
+                    } else {
+                        lines.push(format!("零点  x = {ex} (≈ {x:.6})"))
+                    }
+                }
+                "extreme" => {
+                    let ep = b.world().format_exact_point(x, y);
+                    if ep.is_empty() {
+                        lines.push(format!("极值点  ({x:.6}, {y:.6})"))
+                    } else {
+                        lines.push(format!("极值点  {ep} (≈ {x:.4}, {y:.4})"))
+                    }
+                }
                 "tangent" => {
                     let m = b.world().metric(i);
                     let c = y - m * x;
@@ -842,6 +957,11 @@ pub unsafe extern "C" fn sf_math_apply(
                 }
                 s.board = fresh;
                 s.view = view;
+                s.selected = None;
+                s.draft = None;
+                s.table_overlay = None;
+                s.draw_layer = "formal".into();
+                apply_session_meta(s, text);
                 s.fixed_view = true;
                 s.selected = None;
                 s.draft = None;
@@ -1131,6 +1251,7 @@ pub unsafe extern "C" fn sf_math_exec(
                 | "value_table"
                 | "clear_table_overlay"
                 | "export_tikz"
+                | "delete_guard"
         );
         if !read_only && s.rev != rev {
             return err_vec("画板状态已变化，请重试");
@@ -1144,6 +1265,8 @@ pub unsafe extern "C" fn sf_math_exec(
             .and_then(J::as_f64)
             .unwrap_or(0.2)
             .max(1e-6);
+        let prev_nodes_len = s.board.document().nodes.len();
+        let prev_curves_len = s.board.document().curves.len();
         let mut mutated = false;
         let res: Result<BTreeMap<String, J>, String> = match action {
             "command" => {
@@ -1479,14 +1602,63 @@ pub unsafe extern "C" fn sf_math_exec(
                 s.selected = req.get("key").and_then(J::as_str).map(str::to_owned);
                 Ok(BTreeMap::new())
             }
+            "delete_guard" => {
+                let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                let Some(Target::Node(idx)) = parse_target_key(key) else {
+                    return ok_vec(BTreeMap::from([
+                        ("guarded".into(), J::Bool(false)),
+                        ("affected".into(), J::Array(vec![])),
+                        ("refCount".into(), J::Number(0.)),
+                        ("revision".into(), J::Number(s.rev as f64)),
+                    ]));
+                };
+                let (parents, is_constr, is_pt) = build_node_graph(s);
+                let refs = compute_formal_ref_counts(&parents, &is_constr);
+                let affected = delete_guard_affected(&parents, &is_constr, &is_pt, idx);
+                let keys: Vec<J> = affected.into_iter().map(|i| J::String(format!("n{i}"))).collect();
+                Ok(BTreeMap::from([
+                    ("guarded".into(), J::Bool(!keys.is_empty())),
+                    ("affected".into(), J::Array(keys)),
+                    (
+                        "refCount".into(),
+                        J::Number(refs.get(idx).copied().unwrap_or(0) as f64),
+                    ),
+                ]))
+            }
             "delete" => {
                 let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                let force = req.get("force").and_then(J::as_bool).unwrap_or(false);
                 let Some(target) = parse_target_key(key) else {
                     return err_vec("对象无效");
                 };
+                if !force {
+                    if let Target::Node(idx) = target {
+                        let (parents, is_constr, is_pt) = build_node_graph(s);
+                        let affected = delete_guard_affected(&parents, &is_constr, &is_pt, idx);
+                        if !affected.is_empty() {
+                            let keys: Vec<J> = affected
+                                .into_iter()
+                                .map(|i| J::String(format!("n{i}")))
+                                .collect();
+                            return json_vec(J::Object(BTreeMap::from([
+                                ("ok".into(), J::Bool(false)),
+                                ("guarded".into(), J::Bool(true)),
+                                ("affected".into(), J::Array(keys)),
+                                (
+                                    "error".into(),
+                                    J::String("该草图对象被正式对象引用，确认后将级联删除".into()),
+                                ),
+                            ])));
+                        }
+                    }
+                }
+                let old_doc = s.board.document();
+                let old_n_ids = old_doc.ids.clone();
+                let old_f_ids = old_doc.functions.clone();
                 s.board
                     .delete_object(target)
                     .map(|_| {
+                        remap_session_metadata(s, &old_n_ids, &old_f_ids);
                         mutated = true;
                         s.selected = None;
                         BTreeMap::new()
@@ -1618,9 +1790,253 @@ pub unsafe extern "C" fn sf_math_exec(
                     s.selected = None;
                     s.draft = None;
                     s.table_overlay = None;
+                    s.layers.clear();
+                    s.draw_layer = "formal".into();
+                    s.construction_vis = "visible".into();
+                    s.director_enabled = false;
+                    s.director_beat = 0;
+                    s.director_beats.clear();
+                    s.dual_view_curve = 0;
                     BTreeMap::new()
                 })
                 .map_err(|_| "无法清空画板".into()),
+            "set_draw_layer" => {
+                let layer = req.get("layer").and_then(J::as_str).unwrap_or("formal");
+                if !matches!(layer, "formal" | "construction") {
+                    return err_vec("图层无效");
+                }
+                s.draw_layer = layer.into();
+                if layer == "construction" && s.construction_vis == "hidden" {
+                    s.construction_vis = "visible".into();
+                } else if layer == "formal"
+                    && !s.layers.is_empty()
+                    && s.construction_vis == "visible"
+                {
+                    s.construction_vis = "ghost".into();
+                }
+                mutated = true;
+                Ok(BTreeMap::from([
+                    ("drawLayer".into(), J::String(s.draw_layer.clone())),
+                    (
+                        "constructionVis".into(),
+                        J::String(s.construction_vis.clone()),
+                    ),
+                ]))
+            }
+            "set_construction_vis" => {
+                let vis = req.get("vis").and_then(J::as_str).unwrap_or("visible");
+                if !matches!(vis, "visible" | "ghost" | "hidden") {
+                    return err_vec("可见性无效");
+                }
+                s.construction_vis = vis.into();
+                mutated = true;
+                Ok(BTreeMap::from([(
+                    "constructionVis".into(),
+                    J::String(s.construction_vis.clone()),
+                )]))
+            }
+            "set_object_layer" => {
+                let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                let layer = req.get("layer").and_then(J::as_str).unwrap_or("formal");
+                if parse_target_key(key).is_none() || !matches!(layer, "formal" | "construction") {
+                    return err_vec("对象或图层无效");
+                }
+                if layer == "construction" {
+                    s.layers.insert(key.into(), "construction".into());
+                } else {
+                    s.layers.remove(key);
+                }
+                mutated = true;
+                Ok(BTreeMap::from([
+                    ("key".into(), J::String(key.into())),
+                    ("layer".into(), J::String(layer.into())),
+                ]))
+            }
+            "director_auto_split" => {
+                let (parents, is_constr, _) = build_node_graph(s);
+                let doc = s.board.document();
+                let assigned = auto_split_beats(&parents, &is_constr);
+                let mut max_beat = -1i32;
+                for &b in &assigned {
+                    max_beat = max_beat.max(b);
+                }
+                let mut beats = Vec::new();
+                if max_beat >= 0 {
+                    for b in 0..=max_beat {
+                        let mut focus = Vec::new();
+                        let mut names = Vec::new();
+                        for (i, &bi) in assigned.iter().enumerate() {
+                            if bi == b {
+                                focus.push(format!("n{i}"));
+                                names.push(node_display_name(doc, i));
+                            }
+                        }
+                        if b == 0 {
+                            for ci in 0..doc.curves.len() {
+                                if !is_construction_key(&s.layers, "f", ci) {
+                                    focus.push(format!("f{ci}"));
+                                    names.push(curve_display_name(doc, s.board.world(), ci));
+                                }
+                            }
+                        }
+                        let preview = if names.len() > 4 {
+                            format!("{} 等 {} 项", names[..4].join("、"), names.len())
+                        } else {
+                            names.join("、")
+                        };
+                        beats.push(DirectorBeat {
+                            id: format!("beat-{}", b + 1),
+                            title: format!("第 {} 步", b + 1),
+                            callout: if preview.is_empty() {
+                                "观察当前构造步骤".into()
+                            } else {
+                                format!("展示：{preview}")
+                            },
+                            focus,
+                            muted: Vec::new(),
+                            dismiss: Vec::new(),
+                        });
+                    }
+                } else if !doc.curves.is_empty() {
+                    let focus: Vec<String> = (0..doc.curves.len())
+                        .filter(|&ci| !is_construction_key(&s.layers, "f", ci))
+                        .map(|ci| format!("f{ci}"))
+                        .collect();
+                    if !focus.is_empty() {
+                        beats.push(DirectorBeat {
+                            id: "beat-1".into(),
+                            title: "第 1 步".into(),
+                            callout: "展示全部函数图像".into(),
+                            focus,
+                            muted: Vec::new(),
+                            dismiss: Vec::new(),
+                        });
+                    }
+                }
+                s.director_beats = beats;
+                s.director_beat = 0;
+                s.director_enabled = !s.director_beats.is_empty();
+                mutated = true;
+                Ok(BTreeMap::from([
+                    ("enabled".into(), J::Bool(s.director_enabled)),
+                    ("beatCount".into(), J::Number(s.director_beats.len() as f64)),
+                ]))
+            }
+            "director_set" => {
+                if let Some(en) = req.get("enabled").and_then(J::as_bool) {
+                    s.director_enabled = en && !s.director_beats.is_empty();
+                }
+                if let Some(ad) = req.get("autoDimming").and_then(J::as_bool) {
+                    s.director_auto_dimming = ad;
+                }
+                if let Some(bi) = req.get("beat").and_then(J::as_i64) {
+                    if !s.director_beats.is_empty() {
+                        s.director_beat = (bi.max(0) as usize).min(s.director_beats.len() - 1);
+                    } else {
+                        s.director_beat = 0;
+                    }
+                }
+                mutated = true;
+                Ok(BTreeMap::from([
+                    ("enabled".into(), J::Bool(s.director_enabled)),
+                    ("beat".into(), J::Number(s.director_beat as f64)),
+                ]))
+            }
+            "director_step" => {
+                let delta = req.get("delta").and_then(J::as_i64).unwrap_or(1);
+                if !s.director_beats.is_empty() {
+                    let next = (s.director_beat as i64 + delta)
+                        .clamp(0, s.director_beats.len() as i64 - 1);
+                    s.director_beat = next as usize;
+                    s.director_enabled = true;
+                }
+                mutated = true;
+                Ok(BTreeMap::from([(
+                    "beat".into(),
+                    J::Number(s.director_beat as f64),
+                )]))
+            }
+            "director_add_beat" => {
+                let title = req
+                    .get("title")
+                    .and_then(J::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let callout = req
+                    .get("callout")
+                    .and_then(J::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let focus: Vec<String> = req
+                    .get("focus")
+                    .and_then(J::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(J::as_str)
+                            .filter(|k| parse_target_key(k).is_some())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let next_idx = s.director_beats.len() + 1;
+                s.director_beats.push(DirectorBeat {
+                    id: format!("beat-{next_idx}"),
+                    title: if title.is_empty() {
+                        format!("第 {next_idx} 步")
+                    } else {
+                        title
+                    },
+                    callout,
+                    focus,
+                    muted: Vec::new(),
+                    dismiss: Vec::new(),
+                });
+                s.director_beat = s.director_beats.len() - 1;
+                s.director_enabled = true;
+                mutated = true;
+                Ok(BTreeMap::from([(
+                    "beatCount".into(),
+                    J::Number(s.director_beats.len() as f64),
+                )]))
+            }
+            "director_clear" => {
+                s.director_beats.clear();
+                s.director_beat = 0;
+                s.director_enabled = false;
+                mutated = true;
+                Ok(BTreeMap::new())
+            }
+            "set_m11_options" => {
+                if let Some(v) = req.get("exactLabels").and_then(J::as_bool) {
+                    s.exact_labels = v;
+                }
+                if let Some(v) = req.get("dualView").and_then(J::as_bool) {
+                    s.dual_view = v;
+                }
+                if let Some(v) = req.get("dualViewCurve").and_then(J::as_i64) {
+                    let count = s.board.document().curves.len();
+                    s.dual_view_curve = if count == 0 {
+                        0
+                    } else {
+                        (v.max(0) as usize).min(count - 1)
+                    };
+                }
+                if let Some(v) = req.get("continuityTracking").and_then(J::as_bool) {
+                    s.continuity_tracking = v;
+                }
+                mutated = true;
+                Ok(BTreeMap::from([
+                    ("exactLabels".into(), J::Bool(s.exact_labels)),
+                    ("dualView".into(), J::Bool(s.dual_view)),
+                    ("dualViewCurve".into(), J::Number(s.dual_view_curve as f64)),
+                    (
+                        "continuityTracking".into(),
+                        J::Bool(s.continuity_tracking),
+                    ),
+                ]))
+            }
             "fit_all" => {
                 let aspect = req.get("aspect").and_then(J::as_f64).unwrap_or(1.5);
                 let b = s.board.fit_bounds(view, aspect);
@@ -1688,6 +2104,20 @@ pub unsafe extern "C" fn sf_math_exec(
         match res {
             Ok(mut map) => {
                 if mutated {
+                    if s.draw_layer == "construction"
+                        && !matches!(
+                            action,
+                            "delete" | "clear" | "set_draw_layer" | "set_object_layer"
+                        )
+                    {
+                        let d = s.board.document();
+                        for i in prev_nodes_len..d.nodes.len() {
+                            s.layers.insert(format!("n{i}"), "construction".into());
+                        }
+                        for i in prev_curves_len..d.curves.len() {
+                            s.layers.insert(format!("f{i}"), "construction".into());
+                        }
+                    }
                     s.trail.clear();
                     s.rev += 1;
                 }
@@ -1807,6 +2237,210 @@ fn describe_node(s: &Session, i: usize, nd: &Node) -> (String, String, bool, boo
     (display, eq, editable, can_toggle_eq)
 }
 
+fn is_construction_key(layers: &BTreeMap<String, String>, prefix: &str, idx: usize) -> bool {
+    layers
+        .get(&format!("{prefix}{idx}"))
+        .is_some_and(|v| v == "construction")
+}
+
+fn build_node_graph(s: &Session) -> (Vec<Vec<usize>>, Vec<bool>, Vec<bool>) {
+    let doc = s.board.document();
+    let n = doc.nodes.len();
+    let mut parents = Vec::with_capacity(n);
+    let mut is_constr = Vec::with_capacity(n);
+    let mut is_pt = Vec::with_capacity(n);
+    for (i, nd) in doc.nodes.iter().enumerate() {
+        let pcount = parent_count(&nd.kind);
+        let ps: Vec<usize> = nd
+            .nums
+            .iter()
+            .take(pcount)
+            .filter_map(|&v| {
+                if v.is_finite() && v >= 0. && v.fract() == 0. && (v as usize) < n {
+                    Some(v as usize)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        parents.push(ps);
+        is_constr.push(is_construction_key(&s.layers, "n", i));
+        is_pt.push(is_point_kind(&nd.kind));
+    }
+    (parents, is_constr, is_pt)
+}
+
+fn remap_session_metadata(s: &mut Session, old_n_ids: &[String], old_f_ids: &[String]) {
+    let doc = s.board.document();
+    let mut key_map: BTreeMap<String, String> = BTreeMap::new();
+    let new_n_pos: BTreeMap<&str, usize> = doc
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    for (old_i, id) in old_n_ids.iter().enumerate() {
+        if let Some(&new_i) = new_n_pos.get(id.as_str()) {
+            key_map.insert(format!("n{old_i}"), format!("n{new_i}"));
+        }
+    }
+    let new_f_pos: BTreeMap<&str, usize> = doc
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    for (old_i, id) in old_f_ids.iter().enumerate() {
+        if let Some(&new_i) = new_f_pos.get(id.as_str()) {
+            key_map.insert(format!("f{old_i}"), format!("f{new_i}"));
+        }
+    }
+    let old_layers = std::mem::take(&mut s.layers);
+    for (k, v) in old_layers {
+        if let Some(nk) = key_map.get(&k) {
+            s.layers.insert(nk.clone(), v);
+        }
+    }
+    for beat in &mut s.director_beats {
+        beat.focus = beat
+            .focus
+            .iter()
+            .filter_map(|k| key_map.get(k).cloned())
+            .collect();
+        beat.muted = beat
+            .muted
+            .iter()
+            .filter_map(|k| key_map.get(k).cloned())
+            .collect();
+        beat.dismiss = beat
+            .dismiss
+            .iter()
+            .filter_map(|k| key_map.get(k).cloned())
+            .collect();
+    }
+}
+
+fn director_states_map(s: &Session) -> BTreeMap<String, u8> {
+    let mut out = BTreeMap::new();
+    if !s.director_enabled || s.director_beats.is_empty() {
+        return out;
+    }
+    let doc = s.board.document();
+    let mut keys = Vec::with_capacity(doc.nodes.len() + doc.curves.len());
+    let mut key_to_idx = BTreeMap::new();
+    for i in 0..doc.nodes.len() {
+        let k = format!("n{i}");
+        key_to_idx.insert(k.clone(), keys.len());
+        keys.push(k);
+    }
+    for i in 0..doc.curves.len() {
+        let k = format!("f{i}");
+        key_to_idx.insert(k.clone(), keys.len());
+        keys.push(k);
+    }
+    let map_list = |xs: &[String]| -> Vec<usize> {
+        xs.iter()
+            .filter_map(|k| key_to_idx.get(k).copied())
+            .collect()
+    };
+    let focus: Vec<Vec<usize>> = s.director_beats.iter().map(|b| map_list(&b.focus)).collect();
+    let muted: Vec<Vec<usize>> = s.director_beats.iter().map(|b| map_list(&b.muted)).collect();
+    let dismiss: Vec<Vec<usize>> = s
+        .director_beats
+        .iter()
+        .map(|b| map_list(&b.dismiss))
+        .collect();
+    let resolved = resolve_director_states(
+        keys.len(),
+        &focus,
+        &muted,
+        &dismiss,
+        s.director_auto_dimming,
+        s.director_beat,
+    );
+    for (k, st) in keys.into_iter().zip(resolved) {
+        out.insert(k, st);
+    }
+    out
+}
+
+fn blend_with_white(color: [f32; 3], amount: f32) -> [f32; 3] {
+    let a = amount.clamp(0.0, 1.0);
+    [
+        color[0] * a + (1.0 - a),
+        color[1] * a + (1.0 - a),
+        color[2] * a + (1.0 - a),
+    ]
+}
+
+fn apply_session_meta(s: &mut Session, text: &str) {
+    s.layers.clear();
+    s.construction_vis = "visible".into();
+    s.director_beats.clear();
+    s.director_beat = 0;
+    s.director_enabled = false;
+    s.director_auto_dimming = true;
+    s.exact_labels = false;
+    let Ok(j) = parse(text) else { return };
+    if let Some(obj) = j.get("layers").and_then(J::as_object) {
+        for (k, v) in obj {
+            if parse_target_key(k).is_some() && v.as_str() == Some("construction") {
+                s.layers.insert(k.clone(), "construction".into());
+            }
+        }
+    }
+    if let Some(vis) = j.get("constructionVis").and_then(J::as_str) {
+        if matches!(vis, "visible" | "ghost" | "hidden") {
+            s.construction_vis = vis.into();
+        }
+    }
+    if let Some(d) = j.get("director").and_then(J::as_object) {
+        if let Some(ad) = d.get("autoDimming").and_then(J::as_bool) {
+            s.director_auto_dimming = ad;
+        }
+        if let Some(arr) = d.get("beats").and_then(J::as_array) {
+            for item in arr {
+                let Some(bo) = item.as_object() else { continue };
+                let read_keys = |name: &str| -> Vec<String> {
+                    bo.get(name)
+                        .and_then(J::as_array)
+                        .map(|xs| {
+                            xs.iter()
+                                .filter_map(J::as_str)
+                                .filter(|k| parse_target_key(k).is_some())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                s.director_beats.push(DirectorBeat {
+                    id: bo
+                        .get("id")
+                        .and_then(J::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    title: bo
+                        .get("title")
+                        .and_then(J::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    callout: bo
+                        .get("callout")
+                        .and_then(J::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    focus: read_keys("focus"),
+                    muted: read_keys("muted"),
+                    dismiss: read_keys("dismiss"),
+                });
+            }
+        }
+    }
+    if let Some(ex) = j.get("exactLabels").and_then(J::as_bool) {
+        s.exact_labels = ex;
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn sf_math_state(
     h: u64,
@@ -1818,6 +2452,9 @@ pub extern "C" fn sf_math_state(
     owned_bytes(access(h, |s| {
         let doc = s.board.document();
         let w = s.board.world();
+        let (parents, is_constr, _) = build_node_graph(s);
+        let formal_refs = compute_formal_ref_counts(&parents, &is_constr);
+        let dir_states = director_states_map(s);
         let curves: Vec<J> = doc
             .curves
             .iter()
@@ -1828,6 +2465,19 @@ pub extern "C" fn sf_math_state(
                 let ck = w.metadata(i).first().copied().unwrap_or(0.) as i32;
                 let color = rgb_to_hex(curve_color(doc, i));
                 let lm = doc.label_modes.get(&key).copied().unwrap_or(0);
+                let layer = if is_construction_key(&s.layers, "f", i) {
+                    "construction"
+                } else {
+                    "formal"
+                };
+                let dstate = dir_states.get(&key).copied().unwrap_or(1);
+                let sym_deriv = w.symbolic_derivative(i, 1);
+                let disc: Vec<J> = w
+                    .discontinuities(i, s.view[0], s.view[2])
+                    .into_iter()
+                    .take(16)
+                    .map(J::Number)
+                    .collect();
                 J::Object(BTreeMap::from([
                     ("id".into(), J::String(key)),
                     ("index".into(), J::Number(i as f64)),
@@ -1852,6 +2502,10 @@ pub extern "C" fn sf_math_state(
                     ),
                     ("labelMode".into(), J::Number(lm as f64)),
                     ("strict".into(), J::Bool(ck == 4 && w.curve_strict(i))),
+                    ("layer".into(), J::String(layer.into())),
+                    ("directorState".into(), J::Number(dstate as f64)),
+                    ("symbolicDerivative".into(), J::String(sym_deriv)),
+                    ("discontinuities".into(), J::Array(disc)),
                 ]))
             })
             .collect();
@@ -1887,6 +2541,33 @@ pub extern "C" fn sf_math_state(
                     1
                 } else {
                     0
+                };
+                let layer = if is_construction_key(&s.layers, "n", i) {
+                    "construction"
+                } else {
+                    "formal"
+                };
+                let dstate = dir_states.get(&key).copied().unwrap_or(1);
+                let frefs = formal_refs.get(i).copied().unwrap_or(0);
+                let exact_x = if row[0] == 0. && row[1].is_finite() {
+                    w.format_exact(row[1])
+                } else {
+                    String::new()
+                };
+                let exact_y = if row[0] == 0. && row[2].is_finite() {
+                    w.format_exact(row[2])
+                } else {
+                    String::new()
+                };
+                let exact_pt = if is_point_kind(&nd.kind) && row[0] == 0. {
+                    w.format_exact_point(row[1], row[2])
+                } else {
+                    String::new()
+                };
+                let exact_metric = if w.metric(i).is_finite() {
+                    w.format_exact(w.metric(i))
+                } else {
+                    String::new()
                 };
                 J::Object(BTreeMap::from([
                     ("id".into(), J::String(key)),
@@ -1936,6 +2617,13 @@ pub extern "C" fn sf_math_state(
                         ),
                     ),
                     ("isDriver".into(), J::Bool(is_circle_driver)),
+                    ("layer".into(), J::String(layer.into())),
+                    ("formalRefCount".into(), J::Number(frefs as f64)),
+                    ("directorState".into(), J::Number(dstate as f64)),
+                    ("exactX".into(), J::String(exact_x)),
+                    ("exactY".into(), J::String(exact_y)),
+                    ("exactPoint".into(), J::String(exact_pt)),
+                    ("exactMetric".into(), J::String(exact_metric)),
                     ("nums".into(), nums),
                     ("exprs".into(), exprs),
                     (
@@ -2005,6 +2693,56 @@ pub extern "C" fn sf_math_state(
             ("curves".into(), J::Array(curves)),
             ("nodes".into(), J::Array(nodes)),
             ("sliders".into(), J::Array(sliders)),
+            ("drawLayer".into(), J::String(s.draw_layer.clone())),
+            (
+                "constructionVis".into(),
+                J::String(s.construction_vis.clone()),
+            ),
+            ("exactLabels".into(), J::Bool(s.exact_labels)),
+            ("dualView".into(), J::Bool(s.dual_view)),
+            ("dualViewCurve".into(), J::Number(s.dual_view_curve as f64)),
+            ("continuityTracking".into(), J::Bool(s.continuity_tracking)),
+            (
+                "director".into(),
+                J::Object(BTreeMap::from([
+                    ("enabled".into(), J::Bool(s.director_enabled)),
+                    ("autoDimming".into(), J::Bool(s.director_auto_dimming)),
+                    ("beat".into(), J::Number(s.director_beat as f64)),
+                    (
+                        "beats".into(),
+                        J::Array(
+                            s.director_beats
+                                .iter()
+                                .map(|b| {
+                                    J::Object(BTreeMap::from([
+                                        ("id".into(), J::String(b.id.clone())),
+                                        ("title".into(), J::String(b.title.clone())),
+                                        ("callout".into(), J::String(b.callout.clone())),
+                                        (
+                                            "focus".into(),
+                                            J::Array(
+                                                b.focus.iter().cloned().map(J::String).collect(),
+                                            ),
+                                        ),
+                                        (
+                                            "muted".into(),
+                                            J::Array(
+                                                b.muted.iter().cloned().map(J::String).collect(),
+                                            ),
+                                        ),
+                                        (
+                                            "dismiss".into(),
+                                            J::Array(
+                                                b.dismiss.iter().cloned().map(J::String).collect(),
+                                            ),
+                                        ),
+                                    ]))
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])),
+            ),
         ])))
     }))
 }
@@ -2366,6 +3104,8 @@ pub unsafe extern "C" fn sf_math_frame(
         let orange = [0.96, 0.45, 0.07];
         let halo = [0.58, 0.77, 0.99];
         let sel_key = s.selected.as_deref();
+        let dir_states = director_states_map(s);
+        let constr_vis = s.construction_vis.as_str();
 
         // Curves (all 5 kinds: explicit, parametric, polar, implicit, inequality boundaries)
         for i in 0..doc.curves.len() {
@@ -2373,10 +3113,18 @@ pub unsafe extern "C" fn sf_math_frame(
                 continue;
             }
             let key = format!("f{i}");
+            let is_constr = is_construction_key(&s.layers, "f", i);
+            if is_constr && constr_vis == "hidden" {
+                continue;
+            }
+            let dstate = dir_states.get(&key).copied().unwrap_or(1);
+            if s.director_enabled && dstate == 0 {
+                continue;
+            }
             let st = doc.styles.get(&key);
             let ck = b.world().metadata(i).first().copied().unwrap_or(0.) as i32;
-            let radius = st.map_or(1.25, |x| x.width as f32 * 0.5);
-            let dash = st.map_or(
+            let mut radius = st.map_or(1.25, |x| x.width as f32 * 0.5);
+            let mut dash = st.map_or(
                 if ck == 4 && b.world().curve_strict(i) {
                     1
                 } else {
@@ -2384,7 +3132,7 @@ pub unsafe extern "C" fn sf_math_frame(
                 },
                 |x| x.dash,
             );
-            let color = if preview.is_some_and(|(n, _)| match n[0] as i32 {
+            let mut color = if preview.is_some_and(|(n, _)| match n[0] as i32 {
                 10 => n[1] == i as f64,
                 12 => n[1] == i as f64 || n[2] == i as f64,
                 13 => n[2] == i as f64,
@@ -2394,6 +3142,19 @@ pub unsafe extern "C" fn sf_math_frame(
             } else {
                 curve_color(doc, i)
             };
+            if is_constr {
+                if constr_vis == "ghost" {
+                    color = blend_with_white(color, 0.28);
+                    radius = (radius * 0.85).max(0.75);
+                } else {
+                    color = blend_with_white(color, 0.72);
+                }
+                if dash == 0 {
+                    dash = 1;
+                }
+            } else if s.director_enabled && dstate == 2 {
+                color = blend_with_white(color, 0.30);
+            }
             let samples = b.world().plot(i, &bounds, z * 2., false);
             if sel_key == Some(key.as_str()) {
                 emit_dashed_polyline(&samples, false, dash, z, bounds, |x, y, u, v| {
@@ -2440,18 +3201,28 @@ pub unsafe extern "C" fn sf_math_frame(
                     continue;
                 }
                 let key = format!("n{i}");
+                let is_constr = is_construction_key(&s.layers, "n", i);
+                if is_constr && constr_vis == "hidden" {
+                    continue;
+                }
+                let dstate = dir_states.get(&key).copied().unwrap_or(1);
+                if s.director_enabled && dstate == 0 {
+                    continue;
+                }
                 let st = doc.styles.get(&key);
                 let is_selected = sel_key == Some(key.as_str());
                 let width_rad = st.map_or(if k == "locus" { 1.1 } else { 1.0 }, |x| {
                     x.width as f32 * 0.5
                 });
-                let default_dash = if matches!(k, "deriv" | "conicAsymptote" | "conicDirectrix") {
+                let default_dash = if is_constr
+                    || matches!(k, "deriv" | "conicAsymptote" | "conicDirectrix")
+                {
                     1
                 } else {
                     0
                 };
                 let dash = st.map_or(default_dash, |x| x.dash);
-                let color = if preview.is_some_and(|(m, _)| match m[0] as i32 {
+                let mut color = if preview.is_some_and(|(m, _)| match m[0] as i32 {
                     9 | 13 => m[1] == i as f64,
                     8 => m[1] == i as f64 || m[2] == i as f64,
                     _ => false,
@@ -2460,6 +3231,15 @@ pub unsafe extern "C" fn sf_math_frame(
                 } else {
                     node_color(doc, i, nd)
                 };
+                if is_constr {
+                    color = if constr_vis == "ghost" {
+                        blend_with_white(color, 0.28)
+                    } else {
+                        blend_with_white(color, 0.72)
+                    };
+                } else if s.director_enabled && dstate == 2 {
+                    color = blend_with_white(color, 0.30);
+                }
                 if is_pt {
                     let pr = st.map_or(
                         match k {
@@ -2614,7 +3394,11 @@ pub unsafe extern "C" fn sf_math_frame(
                         || is_conic_kind(k)
                         || k == "angle" =>
                     {
-                        let raw_path = b.world().path(i);
+                        let raw_path = if is_conic_kind(k) {
+                            b.world().path_in_box(i, &bounds, z * 2.)
+                        } else {
+                            b.world().path(i)
+                        };
                         let is_sector = matches!(k, "sector" | "circumcirclesector" | "angle")
                             && !(k == "angle" && (b.world().metric(i) - 90.).abs() < 1e-3);
                         let mut poly =
@@ -2662,6 +3446,135 @@ pub unsafe extern "C" fn sf_math_frame(
             s.view = [l, t, right, bot];
         }
         count as i32
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sf_math_deriv_frame(
+    h: u64,
+    curve_index: u32,
+    w: f64,
+    height: f64,
+    cx: f64,
+    cy: f64,
+    z: f64,
+    cursor_x: f64,
+    p: *mut Stroke,
+    cap: u32,
+) -> i32 {
+    if !(1.0..=16384.).contains(&w)
+        || !(1.0..=16384.).contains(&height)
+        || !(1.0..=1e6).contains(&z)
+        || ![cx, cy].iter().all(|v| v.is_finite() && v.abs() <= 1e7)
+        || cap > 2_000_000
+        || p.is_null()
+        || !p.is_aligned()
+    {
+        return -1;
+    }
+    access(h, |s| {
+        let doc = s.board.document();
+        let ci = curve_index as usize;
+        if ci >= doc.curves.len() {
+            return 0;
+        }
+        let (l, t, right, bot) = (
+            cx - w / (2. * z),
+            cy + height / (2. * z),
+            cx + w / (2. * z),
+            cy - height / (2. * z),
+        );
+        let bounds = [l, t, right, bot];
+        let mut count = 0usize;
+        let mut emit = |x: f64, y: f64, u: f64, v: f64, radius: f32, color: [f32; 3]| {
+            let (sx, sy, su, sv) = (
+                (x - cx) * z + w * 0.5,
+                (cy - y) * z + height * 0.5,
+                (u - cx) * z + w * 0.5,
+                (cy - v) * z + height * 0.5,
+            );
+            if ![sx, sy, su, sv].iter().all(|a| a.is_finite()) {
+                return;
+            }
+            let (mut a, mut bb) = (0.0_f64, 1.0_f64);
+            for (d, start, end) in [
+                (su - sx, -10. - sx, w + 10. - sx),
+                (sv - sy, -10. - sy, height + 10. - sy),
+            ] {
+                if d == 0. {
+                    if start > 0. || end < 0. {
+                        return;
+                    }
+                } else {
+                    let (i, j) = (start / d, end / d);
+                    a = a.max(i.min(j));
+                    bb = bb.min(i.max(j));
+                }
+            }
+            if a > bb {
+                return;
+            }
+            let end = [
+                sx + a * (su - sx),
+                sy + a * (sv - sy),
+                sx + bb * (su - sx),
+                sy + bb * (sv - sy),
+            ];
+            if end.iter().any(|v| !v.is_finite() || v.abs() > 2e4) {
+                return;
+            }
+            if count < cap as usize {
+                p.add(count).write(Stroke {
+                    endpoints: end.map(|x| x as f32),
+                    style: [color[0], color[1], color[2], radius],
+                });
+            }
+            count += 1;
+        };
+        let step = sf_math_grid_step(z);
+        let grid = [0.92, 0.94, 0.97];
+        let axis = [0.55, 0.61, 0.69];
+        for i in (l / step).ceil() as i64..=(right / step).floor() as i64 {
+            let x = i as f64 * step;
+            emit(x, t, x, bot, 0.35, grid);
+        }
+        for i in (bot / step).ceil() as i64..=(t / step).floor() as i64 {
+            let y = i as f64 * step;
+            emit(l, y, right, y, 0.35, grid);
+        }
+        emit(0., t, 0., bot, 0.6, axis);
+        emit(l, 0., right, 0., 0.6, axis);
+        // Exact discontinuity asymptotes
+        for dx in s.board.world().discontinuities(ci, l, right) {
+            emit_dashed_polyline(&[dx, bot, dx, t], false, 1, z, bounds, |a, b, c, d| {
+                emit(a, b, c, d, 0.75, [0.94, 0.27, 0.27]);
+            });
+        }
+        let color = [0.49, 0.23, 0.93]; // violet f'(x)
+        let samples = s.board.world().plot(ci, &bounds, z * 2., true);
+        emit_dashed_polyline(&samples, false, 0, z, bounds, |a, b, c, d| {
+            emit(a, b, c, d, 1.35, color);
+        });
+        if cursor_x.is_finite() && cursor_x >= l && cursor_x <= right {
+            emit_dashed_polyline(
+                &[cursor_x, bot, cursor_x, t],
+                false,
+                1,
+                z,
+                bounds,
+                |a, b, c, d| emit(a, b, c, d, 0.75, [0.96, 0.45, 0.07]),
+            );
+            let dy = s.board.world().derivative(ci, cursor_x);
+            if dy.is_finite() && dy >= bot && dy <= t {
+                emit(cursor_x, dy, cursor_x, dy, 4.8, [0.96, 0.45, 0.07]);
+                emit(cursor_x, dy, cursor_x, dy, 2.5, [1.; 3]);
+            }
+        }
+        if count > cap as usize {
+            -(count as i32)
+        } else {
+            count as i32
+        }
     })
 }
 
@@ -3072,6 +3985,13 @@ pub extern "C" fn sf_math_labels(
             {
                 continue;
             }
+            if is_construction_key(&s.layers, "n", i) && s.construction_vis == "hidden" {
+                continue;
+            }
+            let dstate = director_states_map(s).get(&format!("n{i}")).copied().unwrap_or(1);
+            if s.director_enabled && dstate == 0 {
+                continue;
+            }
             let [status, x, y, u, v] = b.value(i);
             if status != 0. {
                 continue;
@@ -3114,7 +4034,16 @@ pub extern "C" fn sf_math_labels(
             }
             let name = node_display_name(doc, i);
             let val = if is_point_kind(k) {
-                format!("({}, {})", fmt_num(x), fmt_num(y))
+                if s.exact_labels {
+                    let ep = world.format_exact_point(x, y);
+                    if !ep.is_empty() {
+                        ep
+                    } else {
+                        format!("({}, {})", fmt_num(x), fmt_num(y))
+                    }
+                } else {
+                    format!("({}, {})", fmt_num(x), fmt_num(y))
+                }
             } else if k == "angle" {
                 format!("{}°", fmt_num(metric))
             } else if k == "segment" {
@@ -3239,6 +4168,7 @@ pub extern "C" fn sf_math_grid_step(z: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::sf_bytes_free;
     use super::*;
 
     fn exec_json(h: u64, payload: &str) -> J {
@@ -3346,6 +4276,17 @@ mod tests {
                 selected: None,
                 draft: None,
                 table_overlay: None,
+                layers: Default::default(),
+                draw_layer: "formal".into(),
+                construction_vis: "visible".into(),
+                director_enabled: false,
+                director_auto_dimming: true,
+                director_beat: 0,
+                director_beats: Vec::new(),
+                exact_labels: false,
+                dual_view: false,
+                dual_view_curve: 0,
+                continuity_tracking: true,
             };
             assert_eq!(
                 parse(std::str::from_utf8(&encode(&s).unwrap()).unwrap()),
@@ -3383,6 +4324,17 @@ mod tests {
             selected: None,
             draft: None,
             table_overlay: None,
+            layers: Default::default(),
+            draw_layer: "formal".into(),
+            construction_vis: "visible".into(),
+            director_enabled: false,
+            director_auto_dimming: true,
+            director_beat: 0,
+            director_beats: Vec::new(),
+            exact_labels: false,
+            dual_view: false,
+            dual_view_curve: 0,
+            continuity_tracking: true,
         })
         .unwrap();
         assert_eq!(
@@ -3802,6 +4754,94 @@ mod tests {
             exec_json(h, r#"{"action":"rename","key":"n0","name":"P0"}"#).get("ok"),
             Some(&J::Bool(true))
         );
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn m10_layers_delete_guard_and_director() {
+        let h = sf_math_create();
+        let ok = |p: &str| {
+            let r = exec_json(h, p);
+            assert_eq!(r.get("ok"), Some(&J::Bool(true)), "{p} -> {}", r.to_json_string());
+            r
+        };
+        // Draw two sketch points and a sketch line
+        ok(r#"{"action":"set_draw_layer","layer":"construction"}"#);
+        ok(r#"{"action":"tool","tool":"point","picks":[{"kind":"world","x":0,"y":0}],"radius":0.1}"#);
+        ok(r#"{"action":"tool","tool":"point","picks":[{"kind":"world","x":2,"y":0}],"radius":0.1}"#);
+        ok(r#"{"action":"tool","tool":"midpoint","picks":[{"kind":"node","index":0},{"kind":"node","index":1}],"radius":0.1}"#);
+        // Switch back to formal layer -> construction becomes ghost
+        let sw = ok(r#"{"action":"set_draw_layer","layer":"formal"}"#);
+        assert_eq!(sw.get("constructionVis"), Some(&J::String("ghost".into())));
+        // Promote midpoint n2 and build a formal segment depending on n0 -> n2
+        ok(r#"{"action":"set_object_layer","key":"n2","layer":"formal"}"#);
+        // Attempt deleting sketch point n0 -> guarded because formal n2 depends on it!
+        let guard = exec_json(h, r#"{"action":"delete","key":"n0"}"#);
+        assert_eq!(guard.get("ok"), Some(&J::Bool(false)));
+        assert_eq!(guard.get("guarded"), Some(&J::Bool(true)));
+        let affected = guard.get("affected").and_then(J::as_array).unwrap();
+        assert!(affected.iter().any(|v| v.as_str() == Some("n2")));
+        // Auto-split director beats
+        let split = ok(r#"{"action":"director_auto_split"}"#);
+        assert_eq!(split.get("enabled"), Some(&J::Bool(true)));
+        assert!(split.get("beatCount").and_then(J::as_f64).unwrap_or(0.) >= 1.);
+        // Persist and reload layers + director metadata
+        let saved = sf_math_save(h);
+        assert!(saved.len > 0);
+        let bytes = unsafe { std::slice::from_raw_parts(saved.ptr, saved.len).to_vec() };
+        unsafe { sf_bytes_free(saved) };
+        let saved_str = std::str::from_utf8(&bytes).unwrap();
+        assert!(saved_str.contains("\"layers\""));
+        assert!(saved_str.contains("\"director\""));
+        let h2 = sf_math_create();
+        let rc = unsafe { sf_math_apply(h2, 1, 11, -1, 0., 0., 0., 0., 0.1, bytes.as_ptr(), bytes.len() as u32) };
+        assert_eq!(rc, 1);
+        let st = access(h2, |s| (s.layers.len(), s.director_beats.len()));
+        assert_eq!(st.0, 2);
+        assert!(st.1 >= 1);
+        sf_math_destroy(h2);
+        // Force delete cascades cleanly
+        ok(r#"{"action":"delete","key":"n0","force":true}"#);
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn m11_symbolic_exact_discontinuities_and_deriv_frame() {
+        let h = sf_math_create();
+        let r = exec_json(h, r#"{"action":"command","text":"y=1/(x-1)"}"#);
+        assert_eq!(r.get("ok"), Some(&J::Bool(true)));
+        // Enable exact labels + dual view
+        let opts = exec_json(
+            h,
+            r#"{"action":"set_m11_options","exactLabels":true,"dualView":true,"dualViewCurve":0}"#,
+        );
+        assert_eq!(opts.get("ok"), Some(&J::Bool(true)));
+        // Analysis should include discontinuity at x = 1
+        let an = sf_math_analysis(h, 0);
+        let text = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(an.ptr, an.len))
+                .unwrap()
+                .to_owned()
+        };
+        unsafe { sf_bytes_free(an) };
+        assert!(text.contains("间断点") && text.contains("1"), "{text}");
+        // State exposes symbolic derivative & discontinuity array
+        let st_raw = sf_math_state(h, -6., 4., 6., -4.);
+        let st_str = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(st_raw.ptr, st_raw.len))
+                .unwrap()
+                .to_owned()
+        };
+        unsafe { sf_bytes_free(st_raw) };
+        let st = parse(&st_str).unwrap();
+        assert_eq!(st.get("dualView"), Some(&J::Bool(true)));
+        let c0 = &st.get("curves").and_then(J::as_array).unwrap()[0];
+        let disc = c0.get("discontinuities").and_then(J::as_array).unwrap();
+        assert!(!disc.is_empty());
+        // Synchronized derivative dual-view frame emits strokes including cursor crosshair & discontinuity
+        let mut buf = vec![Stroke::default(); 8192];
+        let n = unsafe { sf_math_deriv_frame(h, 0, 480., 180., 0., 0., 40., 2.0, buf.as_mut_ptr(), buf.len() as u32) };
+        assert!(n > 10, "expected derivative frame strokes, got {n}");
         sf_math_destroy(h);
     }
 

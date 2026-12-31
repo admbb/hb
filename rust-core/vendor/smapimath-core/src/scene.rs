@@ -113,3 +113,161 @@ pub fn cascade_delete(
     }
     Ok(kept)
 }
+
+pub fn compute_formal_ref_counts(
+    node_parents: &[Vec<usize>],
+    is_construction: &[bool],
+) -> Vec<u32> {
+    let n = node_parents.len();
+    if is_construction.len() != n {
+        return vec![0; n];
+    }
+    let mut counts = vec![0u32; n];
+    for i in 0..n {
+        if is_construction[i] {
+            continue;
+        }
+        let mut unique_parents = node_parents[i].clone();
+        unique_parents.sort_unstable();
+        unique_parents.dedup();
+        for p in unique_parents {
+            if p < n {
+                counts[p] = counts[p].saturating_add(1);
+            }
+        }
+    }
+    counts
+}
+
+pub fn delete_guard_affected(
+    node_parents: &[Vec<usize>],
+    is_construction: &[bool],
+    is_point: &[bool],
+    target: usize,
+) -> Vec<usize> {
+    let n = node_parents.len();
+    if target >= n
+        || is_construction.len() != n
+        || is_point.len() != n
+        || !is_construction[target]
+    {
+        return Vec::new();
+    }
+    let ref_counts = compute_formal_ref_counts(node_parents, is_construction);
+    let mut dead = vec![false; n];
+    dead[target] = true;
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if !dead[i] && node_parents[i].iter().any(|&p| p < n && dead[p]) {
+                dead[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (0..n)
+        .filter(|&d| {
+            d != target
+                && dead[d]
+                && (!is_construction[d] || (is_point[d] && ref_counts[d] > 0))
+        })
+        .collect()
+}
+
+pub fn resolve_director_states(
+    item_count: usize,
+    beat_focus: &[Vec<usize>],
+    beat_muted: &[Vec<usize>],
+    beat_dismiss: &[Vec<usize>],
+    auto_dimming: bool,
+    target_beat: usize,
+) -> Vec<u8> {
+    if beat_focus.is_empty() {
+        return vec![1u8; item_count];
+    }
+    let end = target_beat.min(beat_focus.len() - 1);
+    let mut states = vec![0u8; item_count];
+    for b in 0..=end {
+        if auto_dimming && b > 0 {
+            for s in &mut states {
+                if *s == 1 {
+                    *s = 2;
+                }
+            }
+        }
+        if let Some(muted) = beat_muted.get(b) {
+            for &id in muted {
+                if id < item_count {
+                    states[id] = 2;
+                }
+            }
+        }
+        for &id in &beat_focus[b] {
+            if id < item_count {
+                states[id] = 1;
+            }
+        }
+        if let Some(dismiss) = beat_dismiss.get(b) {
+            for &id in dismiss {
+                if id < item_count {
+                    states[id] = 0;
+                }
+            }
+        }
+    }
+    states
+}
+
+pub fn auto_split_beats(node_parents: &[Vec<usize>], is_construction: &[bool]) -> Vec<i32> {
+    let n = node_parents.len();
+    if n == 0 || is_construction.len() != n {
+        return vec![-1; n];
+    }
+    let mut depth = vec![0usize; n];
+    for _ in 0..n {
+        let mut changed = false;
+        for i in 0..n {
+            let mut next = 0usize;
+            for &p in &node_parents[i] {
+                if p < n && p != i {
+                    next = next.max(depth[p] + 1);
+                }
+            }
+            if next > depth[i] {
+                depth[i] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut formal_depths: Vec<usize> = (0..n)
+        .filter(|&i| !is_construction[i])
+        .map(|i| depth[i])
+        .collect();
+    formal_depths.sort_unstable();
+    formal_depths.dedup();
+    let max_beats = 5usize;
+    let total_levels = formal_depths.len();
+    let mut out = vec![-1i32; n];
+    if total_levels == 0 {
+        return out;
+    }
+    for i in 0..n {
+        if is_construction[i] {
+            continue;
+        }
+        let pos = formal_depths.binary_search(&depth[i]).unwrap_or(0);
+        let beat = if total_levels <= max_beats {
+            pos
+        } else {
+            (pos * max_beats) / total_levels
+        };
+        out[i] = beat as i32;
+    }
+    out
+}
