@@ -251,6 +251,7 @@ import UniformTypeIdentifiers
     private var exactLabels = false
     private var dualView = false
     private var dualViewCurve = 0
+    private var continuityTracking = true
     private var derivCursorX: Double?
 
     private let directorBar = UIStackView()
@@ -2427,9 +2428,17 @@ import UniformTypeIdentifiers
         guard let self, self.exec(["action": "set_m11_options", "exactLabels": on]) != nil else { return }
         self.updateMenu(); self.plot.refresh()
       })
+      layersStack.addArrangedSubview(switchRow(title: "连续性防跳变追踪", isOn: continuityTracking) { [weak self] on in
+        guard let self, self.exec(["action": "set_m11_options", "continuityTracking": on]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      })
 
       layersStack.addArrangedSubview(hairlineView())
       layersStack.addArrangedSubview(sectionLabel("导演模式分步脚本"))
+      layersStack.addArrangedSubview(switchRow(title: "自动淡化历史步骤", isOn: directorAutoDimming) { [weak self] on in
+        guard let self, self.exec(["action": "director_set", "autoDimming": on]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      })
       let autoBtn = SFDesignTokens.button()
       autoBtn.setTitle(directorBeats.isEmpty ? "自动拆分并启动分步推演" : "重新拆分步骤", for: .normal)
       autoBtn.setTitleColor(.white, for: .normal)
@@ -2453,18 +2462,44 @@ import UniformTypeIdentifiers
         })
       }
       if !directorBeats.isEmpty {
+        let dirActionRow = UIStackView()
+        dirActionRow.axis = .horizontal
+        dirActionRow.spacing = 8
+        dirActionRow.distribution = .fillEqually
+
+        let addBeatBtn = SFDesignTokens.button()
+        addBeatBtn.setTitle("添加当前对象", for: .normal)
+        addBeatBtn.setTitleColor(accent, for: .normal)
+        addBeatBtn.backgroundColor = accentSoft
+        addBeatBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+        addBeatBtn.layer.cornerRadius = 10
+        addBeatBtn.layer.cornerCurve = .continuous
+        addBeatBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        addBeatBtn.addAction(UIAction { [weak self] _ in
+          guard let self else { return }
+          let focus: [String]
+          if let sel = self.selectedKey { focus = [sel] }
+          else { focus = self.curvesState.compactMap { $0["id"] as? String } }
+          guard self.exec(["action": "director_add_beat", "focus": focus]) != nil else { return }
+          self.updateMenu(); self.plot.refresh()
+        }, for: .touchUpInside)
+
         let exitBtn = SFDesignTokens.button()
         exitBtn.setTitle(directorEnabled ? "退出导演模式" : "恢复导演模式", for: .normal)
         exitBtn.setTitleColor(accent, for: .normal)
         exitBtn.backgroundColor = accentSoft
-        exitBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        exitBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
         exitBtn.layer.cornerRadius = 10
+        exitBtn.layer.cornerCurve = .continuous
         exitBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
         exitBtn.addAction(UIAction { [weak self] _ in
           guard let self, self.exec(["action": "director_set", "enabled": !self.directorEnabled]) != nil else { return }
           self.updateMenu(); self.plot.refresh()
         }, for: .touchUpInside)
-        layersStack.addArrangedSubview(exitBtn)
+
+        dirActionRow.addArrangedSubview(addBeatBtn)
+        dirActionRow.addArrangedSubview(exitBtn)
+        layersStack.addArrangedSubview(dirActionRow)
       }
 
       // m12 / m13 Interactive Geometry Labs
@@ -3070,6 +3105,7 @@ import UniformTypeIdentifiers
       exactLabels = st["exactLabels"] as? Bool ?? false
       dualView = st["dualView"] as? Bool ?? false
       dualViewCurve = st["dualViewCurve"] as? Int ?? 0
+      continuityTracking = st["continuityTracking"] as? Bool ?? true
       if let dir = st["director"] as? [String: Any] {
         directorEnabled = dir["enabled"] as? Bool ?? false
         directorAutoDimming = dir["autoDimming"] as? Bool ?? true
