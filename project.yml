@@ -26,10 +26,16 @@ targets:
     sources:
       - path: ios-app/App/Sources
       - path: ios-app/Shaders/MathBoard.metal
+      - path: ios-app/App/Resources/Assets.xcassets
+        buildPhase: resources
+      - path: ios-app/App/Resources/LaunchScreen.storyboard
+        buildPhase: resources
       - path: ios-app/App/Resources/Fixtures
         buildPhase: resources
     settings:
       base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "AppIconArchival AppIconGold"
         PRODUCT_NAME: SampiMath
         PRODUCT_BUNDLE_IDENTIFIER: com.sampimath.app
         INFOPLIST_FILE: ios-app/App/Info.plist

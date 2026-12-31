@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SampiMath · 图标与启动动画</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1080px;padding:4vw;background:#f4f4f1;color:#1c202b;font:15px system-ui}h1{font-weight:500;letter-spacing:-1px;margin:0}h1 span{font-weight:300}
+p{color:#596070}section{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+article,aside{background:white;border-radius:20px;padding:18px;text-align:center}article div{display:flex;justify-content:space-evenly}
+figure{margin:0}img{width:min(120px,11vw);border-radius:22%;display:block;margin:15px auto;box-shadow:0 3px 10px #17254020}
+small{color:#707682}button,select{font:inherit;border:none;background:#e9edf4;color:#263e61;border-radius:10px;padding:9px 14px;cursor:pointer}
+button{background:#214bb1;color:white}aside{margin-top:20px}nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:14px}
+#stage{margin:16px 0;border-radius:12px;overflow:hidden;background:radial-gradient(#ccd1da 1px,transparent 1px) 0 0/20px 20px}
+svg{display:block;width:100%;height:300px;background:radial-gradient(ellipse at 50% 40%,var(--top),var(--bg) 75%);color:var(--ink)}
+#board,.sheet{filter:drop-shadow(0 5px 6px #0004)}
+#board{transform-box:view-box;transform-origin:0 0}.sheet,#title,#tip,#guide,#anchor{transform-box:fill-box;transform-origin:center}
+input[type=range]{width:65%;vertical-align:middle}output{font-variant-numeric:tabular-nums;display:inline-block;width:72px}
+@media(max-width:780px){section{grid-template-columns:1fr}img{width:min(120px,34vw)}}
+</style>
+<h1>Sampi<span>Math</span>　图标与启动动画</h1>
+<p>每组左侧为原版 Folio，右侧为 Math。点图可查看 1024 × 1024 原图。</p>
+<section></section>
+<aside><nav><select aria-label="主题"></select><label><input type="checkbox">减弱动态效果</label><button>回放动画</button><label><input id="slow" type="checkbox">慢放 ¼×</label></nav>
+<div id="stage">
+<svg viewBox="-160 -140 320 280" xmlns="http://www.w3.org/2000/svg">
+<defs><pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse"><circle r="1" fill="currentColor" opacity=".23"/></pattern>
+<linearGradient id="glass" x2="1" y2="1"><stop stop-color="var(--top)"/><stop offset="1" stop-color="var(--bg)"/></linearGradient>
+<linearGradient id="shine" x2="1" y2=".35"><stop stop-color="white" stop-opacity="0"/><stop offset=".5" stop-color="white" stop-opacity=".18"/><stop offset="1" stop-color="white" stop-opacity="0"/></linearGradient>
+<radialGradient id="halo"><stop stop-color="var(--accent)" stop-opacity=".5"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></radialGradient>
+<clipPath id="panel"><rect x="-102" y="-72" width="204" height="144" rx="16"/></clipPath>
+</defs>
+<g id="art">
+<circle id="ripple" fill="none" stroke="var(--accent)"/><circle id="glow" fill="url(#halo)" r="28"/>
+<rect id="back" class="sheet" x="-102" y="-72" width="204" height="144" rx="16" fill="url(#glass)" stroke="var(--accent)" stroke-opacity=".28"/>
+<rect id="middle" class="sheet" x="-102" y="-72" width="204" height="144" rx="16" fill="url(#glass)" stroke="var(--accent)" stroke-opacity=".46"/>
+<g id="board"><rect x="-102" y="-72" width="204" height="144" rx="16" fill="url(#glass)" stroke="var(--accent)" stroke-opacity=".45"/>
+<rect x="-102" y="-72" width="204" height="144" rx="16" fill="url(#dots)" id="grid"/><g clip-path="url(#panel)"><rect id="sheen" width="204" height="144" y="-72" fill="url(#shine)"/></g></g>
+<g id="guide" fill="none" stroke="currentColor" stroke-width=".7"><circle r="60"/><path stroke-dasharray="3 4" d="M-96 0H96 M0 -68V68"/></g>
+<g id="orbit" transform="rotate(-27)"><ellipse rx="89.4" ry="46" fill="none" stroke="var(--accent)" stroke-width="1.25"/></g>
+<g id="mark"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="6.5">
+<path pathLength="1" stroke-width="9" d="M-50 -13 C-42 -46 -15 -58 8 -54 C38 -48 60 -29 56 -6 Q52 21 42 44"/>
+<path pathLength="1" d="M-17 -21 C-25 2 -33 26 -40 50"/><path pathLength="1" d="M15 -15 C8 8 0 31 -8 54"/></g>
+<path id="tip" fill="var(--accent)" d="M72 -61l4 5 -8 13 -3 -3Z"/></g>
+<g id="traveler" transform="rotate(-27)"><circle id="dot" r="3.5" fill="var(--accent)" stroke="var(--bg)" stroke-width=".8"/></g><text id="title" text-anchor="middle" y="98" font-size="17.5" letter-spacing="2.8" font-weight="500" fill="currentColor">Sampi<tspan font-weight="300">Math</tspan></text>
+</g><path id="anchor" fill="currentColor" d="M0 -11L8 0 0 11 -8 0Z"/>
+</svg></div>
+<input aria-label="动画时间" type="range" min="0" max="850" value="600"><output></output>
+<p>拖动时间轴可逐帧查看。浏览器演示为矢量模拟，原生效果以 iPad 为准。</p></aside>
+<script>
+const $=s=>document.querySelector(s),sel=$('select'),slider=$('[type=range]'),motion=$('[type=checkbox]'),svg=$('svg')
+const themes=[
+ ['黑曜靛蓝','obsidian','','#111214','#253355','#f5f3ee','#4f7df3'],
+ ['浅色档案纸','archival','Archival','#faf9f6','#fffdf9','#17191d','#3b6ef5'],
+ ['黑金典藏','gold','Gold','#111113','#372e22','#f1da9f','#c9a461']]
+for(const [name,id,key] of themes){
+ sel.add(new Option(name,id))
+ const math='../../ios-app/App/Resources/Assets.xcassets/AppIcon'+key+'.appiconset/AppIcon-'+(key?key+'-':'')+'1024.png'
+ $('section').innerHTML+='<article><b>'+name+'</b><div>'+['reference/'+id+'.png',math].map((url,i)=>
+ '<figure><a target="_blank" href="'+url+'"><img src="'+url+'" alt="'+name+(i?' Math':' Folio')+'"></a><figcaption>'+(i?'Math':'Folio')+'</figcaption></figure>').join('')+'</div></article>'
+}
+let frame
+const clamp=x=>Math.max(0,Math.min(1,x))
+function curve(a,b,c,d){
+ const cubic=(u,x,y)=>3*u*(1-u)*((1-u)*x+u*y)+u**3
+ return (t,start,end)=>{
+   const x=clamp((t-start)/(end-start))
+   if(x===0||x===1)return x
+   let l=0,r=1
+   for(let i=0;i<16;i++){const m=(l+r)/2;if(cubic(m,a,c)<x)l=m;else r=m}
+   return cubic((l+r)/2,b,d)
+ }
+}
+const charge=curve(.25,.1,.25,1),ease=curve(0,0,.58,1),push=curve(.4,0,.2,1),
+ glide=curve(.36,0,.36,1),write=curve(.3,.08,.24,1),land=curve(.22,1.24,.36,1)
+const strokes=[...document.querySelectorAll('[pathLength]')]
+function draw(ms){
+ const reduced=motion.checked,t=reduced?620:ms,blend=reduced?clamp(ms/35):1
+ slider.value=ms
+ $('output').value=Math.round(ms)+' ms'
+ const fade=(s,v)=>$(s).style.opacity=v,move=(s,v)=>$(s).setAttribute('transform',v)
+ const zoom=push(t,620,850),show=write(t,115,440),lift=charge(t,0,140),r=ease(t,15,230)
+ fade('svg',1-(reduced?push(ms,0,250):push(t,640,835)))
+ move('#art','translate(0 '+(reduced?-14:-12*lift)+')')
+ fade('#art',blend)
+ fade('#anchor',reduced?1-blend:1-clamp((ms-138)/57))
+ move('#anchor',reduced?'':'translate(0 '+(-12*lift)+') scale('+(1-.12*lift)+')')
+ $('#ripple').setAttribute('r',10+49.52*r)
+ fade('#ripple',reduced?0:.24*Math.sin(Math.PI*r))
+ fade('#glow',reduced?0:lift*(1-ease(t,138,215)))
+ const guides=ease(t,35,240)
+ fade('#guide',reduced?0:.23*guides*(1-ease(t,470,590)))
+ move('#guide','scale('+(.88+.12*guides)+')')
+ for(const [id,start,offset,angle,size] of [['#back',55,-16,-11.2,.92],['#middle',85,-8,-5.6,.96]]){
+   const turn=write(t,start,start+325),exit=push(t,start===55?600:620,780),spread=turn*(1-exit)
+   fade(id,reduced?0:ease(t,start,start+160)*(1-exit))
+   $(id).style.transform='perspective(920px) translate('+(offset*spread)+'px,'+(offset*.32*spread)+'px) rotateY('+(-.55*(1-turn))+'rad) rotateX('+(.24*(1-turn))+'rad) rotate('+(angle*spread)+'deg) scale('+(.82+(size-.82)*turn)+')'
+ }
+ fade('#board',reduced?0:ease(t,115,275)*(1-push(t,680,845)))
+ $('#board').style.transform='perspective(920px) rotateY('+(-.55*(1-show))+'rad) rotateX('+(.24*(1-show))+'rad) rotate('+(-1.2*show*(1-zoom))+'deg) scale('+(.82+.18*show+1.45*zoom)+')'
+ const shine=glide(t,175,560)
+ $('#sheen').setAttribute('x',-324+444*shine)
+ fade('#sheen',Math.sin(Math.PI*shine))
+ fade('#grid',.22+.48*zoom)
+ fade('#orbit',reduced?0:.75*ease(t,110,260)*(1-push(t,600,755)))
+ const angle=Math.PI+(Math.PI-.342)*glide(t,115,445)
+ $('#dot').setAttribute('cx',89.4*Math.cos(angle));$('#dot').setAttribute('cy',46*Math.sin(angle))
+ fade('#dot',reduced?0:ease(t,110,210)*(1-ease(t,410,455)))
+ fade('#mark',1-push(t,635,790))
+ move('#mark','translate(0 '+(-12*zoom)+') scale('+(1+.16*zoom)+')')
+ strokes.forEach((el,i)=>{
+   const u=write(t,[140,255,305][i],[360,405,455][i])
+   el.style.strokeDasharray='1';el.style.strokeDashoffset=1-u
+   el.style.opacity=clamp(12*u)
+ })
+ fade('#tip',clamp((t-410)/47))
+ $('#tip').style.transform='scale('+(.35+.65*land(t,410,505))+')'
+ const title=ease(t,435,565)
+ fade('#title',title*(1-push(t,635,785)))
+ move('#title','translate(0 '+(8*(1-title)-10*zoom)+') scale('+(.88+.12*title)+' 1)')
+}
+function reset(){
+ cancelAnimationFrame(frame)
+ const row=themes[sel.selectedIndex]
+ ;['bg','top','ink','accent'].forEach((k,i)=>svg.style.setProperty('--'+k,row[i+3]))
+ slider.max=motion.checked?250:850
+ draw(motion.checked?60:620)
+}
+sel.onchange=motion.onchange=reset
+slider.oninput=()=>{cancelAnimationFrame(frame);draw(+slider.value)}
+$('button').onclick=()=>{
+ reset()
+ const start=performance.now(),speed=$("#slow").checked ? .25 : 1
+ function tick(){const t=Math.min(+slider.max,(performance.now()-start)*speed);draw(t);if(t<slider.max)frame=requestAnimationFrame(tick)}
+ tick()
+}
+motion.checked=matchMedia('(prefers-reduced-motion: reduce)').matches
+reset()
+</script></html>

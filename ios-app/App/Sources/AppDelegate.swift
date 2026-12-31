@@ -31,13 +31,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     window.makeKeyAndVisible()
 
     #if DEBUG
-    if let fixture = ProcessInfo.processInfo.environment["MATH_FIXTURE"],
+    let env = ProcessInfo.processInfo.environment
+    if let fixture = env["MATH_FIXTURE"],
       let url = Bundle.main.url(forResource: fixture, withExtension: "sfgraph"),
       let data = try? Data(contentsOf: url)
     {
       _ = board.openCardModel(data.base64EncodedString())
     }
-    let env = ProcessInfo.processInfo.environment
     if env["MATH_EXACT"] == "1" || env["MATH_DUAL_VIEW"] == "1" {
       board.applyDebugM11(exact: env["MATH_EXACT"] == "1", dualView: env["MATH_DUAL_VIEW"] == "1")
     }
@@ -52,6 +52,29 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
     if env["MATH_LAYERS_TAB"] == "1" {
       board.showDebugLayersTab()
+    }
+    if env["MATH_HIDE_STATUS_BAR"] == "1" {
+      SMDisplayPreferences.setStatusBarHidden(true)
+    } else if env["MATH_HIDE_STATUS_BAR"] == "0" {
+      SMDisplayPreferences.setStatusBarHidden(false)
+    }
+    let skipSplash = env["MATH_SKIP_SPLASH"] == "1"
+    if !skipSplash && SMLaunchAnimationPreferences.isEnabled() {
+      let splash = SMLaunchSplashView.present(in: window, isPreview: env["MATH_SPLASH_PREVIEW"] == "1")
+      if let freezeMs = env["MATH_SPLASH_FREEZE_MS"].flatMap(Double.init) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+          splash.freeze(at: freezeMs)
+        }
+      }
+    }
+    if env["MATH_SETTINGS"] == "1" {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+        board.presentAppSettings()
+      }
+    }
+    #else
+    if SMLaunchAnimationPreferences.isEnabled() {
+      _ = SMLaunchSplashView.present(in: window)
     }
     #endif
 

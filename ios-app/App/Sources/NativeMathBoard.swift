@@ -309,6 +309,7 @@ import UniformTypeIdentifiers
     private let undoTopBtn = SFDesignTokens.button()
     private let redoTopBtn = SFDesignTokens.button()
     private let focusTopBtn = SFDesignTokens.button()
+    private let settingsTopBtn = SFDesignTokens.button()
     private let toggleDockBtn = SFDesignTokens.button()
     private let focusExitPill = SFDesignTokens.button()
     private let vpGridBtn = SFDesignTokens.button()
@@ -319,6 +320,8 @@ import UniformTypeIdentifiers
     private let vpExpandBtn = SFDesignTokens.button()
     private var vpExpandedViews: [UIView] = []
     private let tabContainer = UIView()
+    private var tabContainerHeight: NSLayoutConstraint!
+    private var pagesTopConstraint: NSLayoutConstraint!
     private let entryWrap = UIView()
     private let entryRow = UIStackView()
     private let keyStrip = UIStackView()
@@ -636,6 +639,7 @@ import UniformTypeIdentifiers
       undoTopBtn.tintColor = ink2
       redoTopBtn.tintColor = ink2
       focusTopBtn.tintColor = focusMode ? accent : ink2
+      settingsTopBtn.tintColor = ink2
       output.tintColor = ink2
       vpCollapseBtn.tintColor = ink2
       vpCollapseBtn.backgroundColor = subtleBg
@@ -656,12 +660,33 @@ import UniformTypeIdentifiers
       applyThemeColors()
     }
 
+    // MARK: - Status Bar & Settings
+    override var prefersStatusBarHidden: Bool {
+      SMDisplayPreferences.isStatusBarHidden()
+    }
+
+    override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
+      .fade
+    }
+
+    @objc private func statusBarPreferenceDidChange() {
+      setNeedsStatusBarAppearanceUpdate()
+      view.setNeedsLayout()
+    }
+
+    func presentAppSettings() {
+      guard presentedViewController == nil else { return }
+      let vc = SMAppSettingsViewController(hostWindow: view.window)
+      present(vc, animated: true)
+    }
+
     // MARK: - Lifecycle
     override func viewDidLoad() {
       super.viewDidLoad()
       paperTheme = traitCollection.userInterfaceStyle == .dark ? .darkSlate : .pureWhite
       NotificationCenter.default.addObserver(self, selector: #selector(accessibilityDidChange), name: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil)
       NotificationCenter.default.addObserver(self, selector: #selector(accessibilityDidChange), name: UIAccessibility.darkerSystemColorsStatusDidChangeNotification, object: nil)
+      NotificationCenter.default.addObserver(self, selector: #selector(statusBarPreferenceDidChange), name: .smStatusBarPreferenceDidChange, object: nil)
       buildLayout()
       applyThemeColors()
       plot.failure = { [weak self] in self?.setHint($0) }
@@ -1063,10 +1088,21 @@ import UniformTypeIdentifiers
           self.view.setNeedsLayout()
         }, for: .touchUpInside)
 
+      settingsTopBtn.setTitle(nil, for: .normal)
+      settingsTopBtn.setImage(UIImage(systemName: "gearshape", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)), for: .normal)
+      settingsTopBtn.tintColor = ink2
+      settingsTopBtn.widthAnchor.constraint(equalToConstant: 32).isActive = true
+      settingsTopBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      settingsTopBtn.accessibilityLabel = "应用设置"
+      settingsTopBtn.accessibilityIdentifier = "topbar.settings"
+      settingsTopBtn.addAction(
+        UIAction { [weak self] _ in self?.presentAppSettings() }, for: .touchUpInside)
+
       topRight.addArrangedSubview(undoTopBtn)
       topRight.addArrangedSubview(redoTopBtn)
       topRight.addArrangedSubview(hudSep())
       setupExport(topRight)
+      topRight.addArrangedSubview(settingsTopBtn)
       topRight.addArrangedSubview(toggleDockBtn)
       topRight.alignment = .center
 
@@ -1360,7 +1396,8 @@ import UniformTypeIdentifiers
       view.addSubview(dock)
 
       tabContainer.backgroundColor = dockBg
-      tabContainer.heightAnchor.constraint(equalToConstant: 46).isActive = true
+      tabContainerHeight = tabContainer.heightAnchor.constraint(equalToConstant: 56)
+      tabContainerHeight.isActive = true
       pages.translatesAutoresizingMaskIntoConstraints = false
       pages.backgroundColor = subtleBg
       pages.layer.cornerRadius = 12
@@ -1369,10 +1406,11 @@ import UniformTypeIdentifiers
       pages.layoutMargins = UIEdgeInsets(top: 2.5, left: 2.5, bottom: 2.5, right: 2.5)
       pages.distribution = .fillEqually
       tabContainer.addSubview(pages)
+      pagesTopConstraint = pages.topAnchor.constraint(equalTo: tabContainer.topAnchor, constant: 12)
       NSLayoutConstraint.activate([
         pages.leadingAnchor.constraint(equalTo: tabContainer.leadingAnchor, constant: 12),
         pages.trailingAnchor.constraint(equalTo: tabContainer.trailingAnchor, constant: -12),
-        pages.topAnchor.constraint(equalTo: tabContainer.topAnchor, constant: 6),
+        pagesTopConstraint,
         pages.bottomAnchor.constraint(equalTo: tabContainer.bottomAnchor, constant: -6),
       ])
       let makeTab: (String, Int) -> UIButton = { [weak self] title, idx in
@@ -2014,8 +2052,21 @@ import UniformTypeIdentifiers
     // MARK: - Layout
     override func viewDidLayoutSubviews() {
       super.viewDidLayoutSubviews()
-      let bounds = view.safeAreaLayoutGuide.layoutFrame
+      // Edge-to-edge layout eliminates the blank safe-area strip at bottom and top!
+      let bounds = view.bounds
       guard bounds.width > 0, bounds.height > 0 else { return }
+      let safe = view.safeAreaInsets
+      let topPad: CGFloat = max(12, safe.top + 8)
+      let bottomPad: CGFloat = 14
+      let tabTop: CGFloat = max(12, safe.top + 8)
+      if pagesTopConstraint.constant != tabTop {
+        pagesTopConstraint.constant = tabTop
+        tabContainerHeight.constant = tabTop + 40
+      }
+      let keyBottomPad: CGFloat = max(10, safe.bottom * 0.5)
+      if abs(keys.layoutMargins.bottom - keyBottomPad) > 0.5 {
+        keys.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: keyBottomPad, right: 8)
+      }
       let compact = bounds.width <= 620
       if narrow != compact {
         narrow = compact
@@ -2067,7 +2118,7 @@ import UniformTypeIdentifiers
       // Focus Exit Pill
       focusExitPill.isHidden = !focusMode
       if focusMode {
-        focusExitPill.frame = CGRect(x: canvas.maxX - 114, y: canvas.minY + 12, width: 102, height: 40)
+        focusExitPill.frame = CGRect(x: canvas.maxX - 114, y: canvas.minY + topPad, width: 102, height: 40)
       }
 
       // Top-Left Auto-Collapsing Pill / 44×44 Glass Circle (Sampi §5.1)
@@ -2082,20 +2133,20 @@ import UniformTypeIdentifiers
         topLeft.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
         brandLogoBtn.setAttributedTitle(nil, for: .normal)
         brandLogoBtn.setTitle(nil, for: .normal)
-        topLeft.frame = CGRect(x: canvas.minX + 12, y: canvas.minY + 12, width: 44, height: 44)
+        topLeft.frame = CGRect(x: canvas.minX + 12, y: canvas.minY + topPad, width: 44, height: 44)
       } else {
         let isCompactBrand = canvas.width <= 460
         leftW = isCompactBrand ? 132 : 178
         topLeft.layer.cornerRadius = 22
         topLeft.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 6)
         brandLogoBtn.setAttributedTitle(makeWordmark(compact: isCompactBrand), for: .normal)
-        topLeft.frame = CGRect(x: canvas.minX + 12, y: canvas.minY + 12, width: leftW, height: 44)
+        topLeft.frame = CGRect(x: canvas.minX + 12, y: canvas.minY + topPad, width: leftW, height: 44)
       }
 
-      // Top-Right Quiet Action Capsule (Undo / Redo | Export / Sidebar)
+      // Top-Right Quiet Action Capsule (Undo / Redo | Export / Settings / Sidebar)
       topRight.isHidden = focusMode
-      let rightW: CGFloat = min(142, canvas.width - 24)
-      topRight.frame = CGRect(x: canvas.maxX - rightW - 12, y: canvas.minY + 12, width: rightW, height: 44)
+      let rightW: CGFloat = min(176, canvas.width - 24)
+      topRight.frame = CGRect(x: canvas.maxX - rightW - 12, y: canvas.minY + topPad, width: rightW, height: 44)
       mark(toggleDockBtn, !collapsed)
 
       // Context smartBar capsule (center strictly inside top gap so it never overlaps topRight)
@@ -2106,12 +2157,12 @@ import UniformTypeIdentifiers
         let smartBelow = canvas.width < 760
         if smartBelow {
           let sw = min(contentW, canvas.width - 24)
-          smartScroll.frame = CGRect(x: canvas.midX - sw / 2, y: canvas.minY + 64, width: sw, height: 40)
+          smartScroll.frame = CGRect(x: canvas.midX - sw / 2, y: canvas.minY + topPad + 52, width: sw, height: 40)
         } else {
           let gapMin = topLeft.frame.maxX + 12
           let gapMax = topRight.frame.minX - 12
           let sw = min(contentW, max(120, gapMax - gapMin))
-          smartScroll.frame = CGRect(x: (gapMin + gapMax - sw) / 2, y: canvas.minY + 14, width: sw, height: 40)
+          smartScroll.frame = CGRect(x: (gapMin + gapMax - sw) / 2, y: canvas.minY + topPad + 2, width: sw, height: 40)
         }
       }
 
@@ -2120,7 +2171,7 @@ import UniformTypeIdentifiers
       foot.isHidden = hideHud
       for v in vpExpandedViews { v.isHidden = vpCollapsed }
       vpExpandBtn.isHidden = !vpCollapsed
-      let hudBottom = showDual ? derivPanel.frame.minY - 12 : canvas.maxY - 12
+      let hudBottom = showDual ? derivPanel.frame.minY - 12 : canvas.maxY - bottomPad
       if vpCollapsed {
         foot.layer.cornerRadius = 22
         foot.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
