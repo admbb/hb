@@ -1,6 +1,7 @@
 mod analysis;
 pub mod command;
 mod conic;
+pub mod dynexpr;
 mod export;
 mod expr;
 mod geometry;
@@ -8,6 +9,7 @@ mod inequality;
 mod locus;
 pub mod naming;
 pub mod scene;
+pub mod solid3d;
 mod symbolic;
 pub use expr::Expr;
 use expr::GeoEnv;
@@ -272,6 +274,54 @@ impl World {
     }
     pub fn format_exact_point(&self, x: f64, y: f64) -> String {
         symbolic::format_exact_point(x, y)
+    }
+    pub fn render_3d(&self, cfg_json: &str) -> String {
+        solid3d::render_3d_json(cfg_json)
+    }
+    pub fn export_3d_tikz(&self, cfg_json: &str) -> String {
+        solid3d::export_3d_tikz(cfg_json)
+    }
+    pub fn parse_dyn_expr(
+        &self,
+        expr: &str,
+        token_names_csv: &str,
+        token_dims_csv: &str,
+    ) -> String {
+        dynexpr::parse_dyn_expr_json(expr, token_names_csv, token_dims_csv)
+    }
+    pub fn eval_dyn_expr(
+        &self,
+        expr: &str,
+        token_names_csv: &str,
+        token_vals: &[f64],
+        param_names_csv: &str,
+        param_vals: &[f64],
+    ) -> f64 {
+        dynexpr::eval_dyn_expr(expr, token_names_csv, token_vals, param_names_csv, param_vals)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn sweep_dyn_exprs(
+        &self,
+        driver_idx: usize,
+        steps: usize,
+        exprs_sep: &str,
+        token_names_csv: &str,
+        token_node_ids: &[i32],
+        param_names_csv: &str,
+        param_vals: &[f64],
+        x_expr: &str,
+    ) -> String {
+        dynexpr::sweep_dyn_exprs_json(
+            self,
+            driver_idx,
+            steps,
+            exprs_sep,
+            token_names_csv,
+            token_node_ids,
+            param_names_csv,
+            param_vals,
+            x_expr,
+        )
     }
     pub fn symbolic_derivative(&self, i: usize, order: usize) -> String {
         let Some(expr) = self.expr(i) else {

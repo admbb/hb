@@ -1,5 +1,5 @@
 {
-  "commit": "5607aaf500df586ad893abdbc74858bbdc6b77a8",
+  "commit": "1104f5f2b5cb8ff44044eee736733cd1bc3fbca5",
   "files": {
     "Cargo.toml": "3798df29c099b9eda369110818c021ad091676395c4649320ffb841284503a51",
     "THIRD_PARTY.md": "16196b92850189c70fdb57a2ece4bdcc98da024bda1265e847c36f05efade06e",
@@ -7,16 +7,18 @@
     "src/board.rs": "69a899bd9d4c2282bdce33a8d55048eb690af6ed3fd6264f7df39d1b71c9e857",
     "src/command.rs": "ed5ba9da27ed6669a4eb7011d667a9ca03b565bf52abddd6b6bd7754cbe5941b",
     "src/conic.rs": "08fed4de30c3d93134bed90e45751e26e145478545e7f25368b0d4fb6dc641a8",
+    "src/dynexpr.rs": "1627aa9322ea259a76c45ec966f4422573de239653f9dabdef575f1cbe0462e9",
     "src/export.rs": "cd330a8fc44539abedc33de5c0a95b274edfa67d7de171a73306900ffbe1e501",
     "src/expr.rs": "34a86ae275fb40fa88cc7fcc11e1c52fb544bb8bdd1e6fb1d4d9206bb96b4765",
     "src/geometry.rs": "5cd22c7a7853b510777efdf8799cc29c0ea270627d0e8727dea2fefa1fa9cef1",
     "src/inequality.rs": "235e35f03da770794ba1c92bbddcea504b454af1062e0b749829c945182d3bad",
-    "src/lib.rs": "ad2d7d43038f6cf1674f0d3adbbb4fcfd84e03a7cddde10544b1df273b1abeaa",
+    "src/lib.rs": "7f17c6ef3cf8a13f96ef9a0adee24b66228688b946b4e747920a43a734c3d71e",
     "src/locus.rs": "d2d9a91cedea8cb918e039622f1fffe07b2d05a018f4c5fdd5de9217eef04097",
-    "src/naming.rs": "54fd7d6b3507fad7cfc94ba60bdeef4219ca7c3bb34811432e2d35c7766eea95",
-    "src/scene.rs": "cf581255a95deba9a80cb552f7da6a6f687a6045a0f05c964febdaf4ab7b6d30",
+    "src/naming.rs": "d7ded9d6af46413ee9f6504b15a3f5944cd6e3b6027eb9f46e9348e0d65f6aa6",
+    "src/scene.rs": "a27968246b0aa16d1dec6668e4d114db08e50cca4ba0f7501868ebe42a715346",
+    "src/solid3d.rs": "c7bcaac7cc96bb123d93236798be9e05ebf22c80265a8885b4bc2df58957b615",
     "src/symbolic.rs": "bd0d22d9857e511ff3ed8809f8fd87a8222cb970a9de13de4d270a9ded5a3900",
-    "src/tests.rs": "13bef3507856e0aeb117c7c43d2d5161569ed65e8f9a3029509c8ebb0e47f99a",
+    "src/tests.rs": "7b1c8b12d7a33008d4998b5f85718c9804db854e676fe74862f4c6366f625f33",
     "tests/board.rs": "38fc1a571873253521e016b3a1d53e6ecad55c7dc5f767ef64a2b2647148e694"
   }
 }

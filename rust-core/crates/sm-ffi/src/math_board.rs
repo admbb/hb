@@ -8,7 +8,8 @@ use smapimath_core::{
     },
     command::parse_command,
     scene::{
-        auto_split_beats, compute_formal_ref_counts, delete_guard_affected, resolve_director_states,
+        auto_split_beats, compute_formal_ref_counts, cross_beat_delete_guard,
+        delete_guard_affected, resolve_unified_director_states,
     },
 };
 use std::{
@@ -1252,6 +1253,11 @@ pub unsafe extern "C" fn sf_math_exec(
                 | "clear_table_overlay"
                 | "export_tikz"
                 | "delete_guard"
+                | "render_3d"
+                | "export_3d_tikz"
+                | "parse_dyn_expr"
+                | "eval_dyn_expr"
+                | "sweep_dyn_exprs"
         );
         if !read_only && s.rev != rev {
             return err_vec("画板状态已变化，请重试");
@@ -1614,11 +1620,30 @@ pub unsafe extern "C" fn sf_math_exec(
                 };
                 let (parents, is_constr, is_pt) = build_node_graph(s);
                 let refs = compute_formal_ref_counts(&parents, &is_constr);
-                let affected = delete_guard_affected(&parents, &is_constr, &is_pt, idx);
+                let mut affected = delete_guard_affected(&parents, &is_constr, &is_pt, idx);
+                let mut cross_beat = Vec::new();
+                if s.director_enabled && !s.director_beats.is_empty() {
+                    let born = node_born_beats(s);
+                    cross_beat = cross_beat_delete_guard(
+                        &parents,
+                        &is_constr,
+                        &is_pt,
+                        &born,
+                        s.director_beat as i32,
+                        idx,
+                    );
+                    for &cb in &cross_beat {
+                        if !affected.contains(&cb) {
+                            affected.push(cb);
+                        }
+                    }
+                }
                 let keys: Vec<J> = affected.into_iter().map(|i| J::String(format!("n{i}"))).collect();
+                let cross_keys: Vec<J> = cross_beat.into_iter().map(|i| J::String(format!("n{i}"))).collect();
                 Ok(BTreeMap::from([
                     ("guarded".into(), J::Bool(!keys.is_empty())),
                     ("affected".into(), J::Array(keys)),
+                    ("crossBeatAffected".into(), J::Array(cross_keys)),
                     (
                         "refCount".into(),
                         J::Number(refs.get(idx).copied().unwrap_or(0) as f64),
@@ -1634,20 +1659,43 @@ pub unsafe extern "C" fn sf_math_exec(
                 if !force {
                     if let Target::Node(idx) = target {
                         let (parents, is_constr, is_pt) = build_node_graph(s);
-                        let affected = delete_guard_affected(&parents, &is_constr, &is_pt, idx);
+                        let mut affected = delete_guard_affected(&parents, &is_constr, &is_pt, idx);
+                        let mut is_cross = false;
+                        if s.director_enabled && !s.director_beats.is_empty() {
+                            let born = node_born_beats(s);
+                            let cross = cross_beat_delete_guard(
+                                &parents,
+                                &is_constr,
+                                &is_pt,
+                                &born,
+                                s.director_beat as i32,
+                                idx,
+                            );
+                            if !cross.is_empty() {
+                                is_cross = true;
+                                for cb in cross {
+                                    if !affected.contains(&cb) {
+                                        affected.push(cb);
+                                    }
+                                }
+                            }
+                        }
                         if !affected.is_empty() {
                             let keys: Vec<J> = affected
                                 .into_iter()
                                 .map(|i| J::String(format!("n{i}")))
                                 .collect();
+                            let msg = if is_cross {
+                                "该锚点被其他分镜步骤的正式对象引用，确认后将跨镜级联删除"
+                            } else {
+                                "该草图对象被正式对象引用，确认后将级联删除"
+                            };
                             return json_vec(J::Object(BTreeMap::from([
                                 ("ok".into(), J::Bool(false)),
                                 ("guarded".into(), J::Bool(true)),
+                                ("crossBeat".into(), J::Bool(is_cross)),
                                 ("affected".into(), J::Array(keys)),
-                                (
-                                    "error".into(),
-                                    J::String("该草图对象被正式对象引用，确认后将级联删除".into()),
-                                ),
+                                ("error".into(), J::String(msg.into())),
                             ])));
                         }
                     }
@@ -2037,6 +2085,68 @@ pub unsafe extern "C" fn sf_math_exec(
                     ),
                 ]))
             }
+            "render_3d" => {
+                let cfg = req.get("cfg").and_then(J::as_str).unwrap_or("{}");
+                let json = s.board.world().render_3d(cfg);
+                Ok(BTreeMap::from([("result".into(), J::String(json))]))
+            }
+            "export_3d_tikz" => {
+                let cfg = req.get("cfg").and_then(J::as_str).unwrap_or("{}");
+                let tikz = s.board.world().export_3d_tikz(cfg);
+                Ok(BTreeMap::from([("tikz".into(), J::String(tikz))]))
+            }
+            "parse_dyn_expr" => {
+                let expr = req.get("expr").and_then(J::as_str).unwrap_or("");
+                let names = req.get("tokenNamesCsv").and_then(J::as_str).unwrap_or("");
+                let dims = req.get("tokenDimsCsv").and_then(J::as_str).unwrap_or("");
+                let json = s.board.world().parse_dyn_expr(expr, names, dims);
+                Ok(BTreeMap::from([("result".into(), J::String(json))]))
+            }
+            "eval_dyn_expr" => {
+                let expr = req.get("expr").and_then(J::as_str).unwrap_or("");
+                let names = req.get("tokenNamesCsv").and_then(J::as_str).unwrap_or("");
+                let tvals: Vec<f64> = req
+                    .get("tokenVals")
+                    .and_then(J::as_array)
+                    .map(|a| a.iter().filter_map(J::as_f64).collect())
+                    .unwrap_or_default();
+                let pnames = req.get("paramNamesCsv").and_then(J::as_str).unwrap_or("");
+                let pvals: Vec<f64> = req
+                    .get("paramVals")
+                    .and_then(J::as_array)
+                    .map(|a| a.iter().filter_map(J::as_f64).collect())
+                    .unwrap_or_default();
+                let v = s
+                    .board
+                    .world()
+                    .eval_dyn_expr(expr, names, &tvals, pnames, &pvals);
+                Ok(BTreeMap::from([(
+                    "value".into(),
+                    if v.is_finite() { J::Number(v) } else { J::Null },
+                )]))
+            }
+            "sweep_dyn_exprs" => {
+                let driver = req.get("driverIdx").and_then(J::as_i64).unwrap_or(0).max(0) as usize;
+                let steps = req.get("steps").and_then(J::as_i64).unwrap_or(96).max(16) as usize;
+                let exprs = req.get("exprsSep").and_then(J::as_str).unwrap_or("");
+                let names = req.get("tokenNamesCsv").and_then(J::as_str).unwrap_or("");
+                let nids: Vec<i32> = req
+                    .get("tokenNodeIds")
+                    .and_then(J::as_array)
+                    .map(|a| a.iter().filter_map(J::as_i64).map(|x| x as i32).collect())
+                    .unwrap_or_default();
+                let pnames = req.get("paramNamesCsv").and_then(J::as_str).unwrap_or("");
+                let pvals: Vec<f64> = req
+                    .get("paramVals")
+                    .and_then(J::as_array)
+                    .map(|a| a.iter().filter_map(J::as_f64).collect())
+                    .unwrap_or_default();
+                let x_expr = req.get("xExpr").and_then(J::as_str).unwrap_or("");
+                let json = s.board.world().sweep_dyn_exprs(
+                    driver, steps, exprs, names, &nids, pnames, &pvals, x_expr,
+                );
+                Ok(BTreeMap::from([("result".into(), J::String(json))]))
+            }
             "fit_all" => {
                 let aspect = req.get("aspect").and_then(J::as_f64).unwrap_or(1.5);
                 let b = s.board.fit_bounds(view, aspect);
@@ -2320,21 +2430,38 @@ fn remap_session_metadata(s: &mut Session, old_n_ids: &[String], old_f_ids: &[St
     }
 }
 
+fn node_born_beats(s: &Session) -> Vec<i32> {
+    let n = s.board.document().nodes.len();
+    let mut born = vec![-1i32; n];
+    for (bi, beat) in s.director_beats.iter().enumerate() {
+        for key in &beat.focus {
+            if let Some(Target::Node(idx)) = parse_target_key(key) {
+                if idx < n && born[idx] < 0 {
+                    born[idx] = bi as i32;
+                }
+            }
+        }
+    }
+    born
+}
+
 fn director_states_map(s: &Session) -> BTreeMap<String, u8> {
     let mut out = BTreeMap::new();
     if !s.director_enabled || s.director_beats.is_empty() {
         return out;
     }
     let doc = s.board.document();
-    let mut keys = Vec::with_capacity(doc.nodes.len() + doc.curves.len());
+    let curve_count = doc.curves.len();
+    // m14 SSOT expects item indices ordered as [curves (0..curve_count), nodes (curve_count..)].
+    let mut keys = Vec::with_capacity(curve_count + doc.nodes.len());
     let mut key_to_idx = BTreeMap::new();
-    for i in 0..doc.nodes.len() {
-        let k = format!("n{i}");
+    for i in 0..curve_count {
+        let k = format!("f{i}");
         key_to_idx.insert(k.clone(), keys.len());
         keys.push(k);
     }
-    for i in 0..doc.curves.len() {
-        let k = format!("f{i}");
+    for i in 0..doc.nodes.len() {
+        let k = format!("n{i}");
         key_to_idx.insert(k.clone(), keys.len());
         keys.push(k);
     }
@@ -2350,8 +2477,13 @@ fn director_states_map(s: &Session) -> BTreeMap<String, u8> {
         .iter()
         .map(|b| map_list(&b.dismiss))
         .collect();
-    let resolved = resolve_director_states(
+    let (parents, is_constr, is_pt) = build_node_graph(s);
+    let resolved = resolve_unified_director_states(
         keys.len(),
+        curve_count,
+        &parents,
+        &is_constr,
+        &is_pt,
         &focus,
         &muted,
         &dismiss,
@@ -3979,6 +4111,7 @@ pub extern "C" fn sf_math_labels(
                 ])));
             };
 
+        let node_dir_states = director_states_map(s);
         for (i, nd) in doc.nodes.iter().enumerate() {
             if doc.is_hidden_node(i)
                 || matches!(nd.kind.as_str(), "exprScalar" | "conicEccentricity")
@@ -3988,7 +4121,7 @@ pub extern "C" fn sf_math_labels(
             if is_construction_key(&s.layers, "n", i) && s.construction_vis == "hidden" {
                 continue;
             }
-            let dstate = director_states_map(s).get(&format!("n{i}")).copied().unwrap_or(1);
+            let dstate = node_dir_states.get(&format!("n{i}")).copied().unwrap_or(1);
             if s.director_enabled && dstate == 0 {
                 continue;
             }

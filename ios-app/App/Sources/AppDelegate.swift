@@ -72,6 +72,16 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         board.presentAppSettings()
       }
     }
+    if env["MATH_OPEN_3D"] == "1" {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+        board.present3DLab()
+      }
+    }
+    if env["MATH_OPEN_DYN"] == "1" {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+        board.presentDynLab()
+      }
+    }
     #else
     if SMLaunchAnimationPreferences.isEnabled() {
       _ = SMLaunchSplashView.present(in: window)

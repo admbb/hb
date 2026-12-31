@@ -271,3 +271,170 @@ pub fn auto_split_beats(node_parents: &[Vec<usize>], is_construction: &[bool]) -
     }
     out
 }
+
+pub fn resolve_anchor_effective_beats(
+    node_parents: &[Vec<usize>],
+    is_construction: &[bool],
+    is_point: &[bool],
+    born_beats: &[i32],
+) -> Vec<i32> {
+    let n = node_parents.len();
+    let mut eff = vec![-1i32; n];
+    for (i, v) in born_beats.iter().take(n).enumerate() {
+        eff[i] = *v;
+    }
+    if is_construction.len() != n || is_point.len() != n {
+        return eff;
+    }
+    let ref_counts = compute_formal_ref_counts(node_parents, is_construction);
+    for p in 0..n {
+        if !(is_construction[p] && is_point[p] && ref_counts[p] > 0) {
+            continue;
+        }
+        let mut min_b: Option<i32> = None;
+        for c in 0..n {
+            if is_construction[c] {
+                continue;
+            }
+            let cb = born_beats.get(c).copied().unwrap_or(-1);
+            if cb >= 0 && node_parents[c].contains(&p) {
+                min_b = Some(match min_b {
+                    Some(prev) => prev.min(cb),
+                    None => cb,
+                });
+            }
+        }
+        if let Some(mb) = min_b {
+            eff[p] = mb;
+        }
+    }
+    eff
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_unified_director_states(
+    item_count: usize,
+    curve_count: usize,
+    node_parents: &[Vec<usize>],
+    is_construction: &[bool],
+    is_point: &[bool],
+    beat_focus: &[Vec<usize>],
+    beat_muted: &[Vec<usize>],
+    beat_dismiss: &[Vec<usize>],
+    auto_dimming: bool,
+    target_beat: usize,
+) -> Vec<u8> {
+    let mut states = resolve_director_states(
+        item_count,
+        beat_focus,
+        beat_muted,
+        beat_dismiss,
+        auto_dimming,
+        target_beat,
+    );
+    if beat_focus.is_empty() {
+        return states;
+    }
+    let n = node_parents.len();
+    if is_construction.len() != n || is_point.len() != n {
+        return states;
+    }
+    let mut born_beats = vec![-1i32; n];
+    for (b, focus) in beat_focus.iter().enumerate() {
+        for &idx in focus {
+            if idx >= curve_count {
+                let ni = idx - curve_count;
+                if ni < n && born_beats[ni] < 0 {
+                    born_beats[ni] = b as i32;
+                }
+            }
+        }
+    }
+    let ref_counts = compute_formal_ref_counts(node_parents, is_construction);
+    let eff = resolve_anchor_effective_beats(node_parents, is_construction, is_point, &born_beats);
+    let end = target_beat.min(beat_focus.len() - 1);
+    for p in 0..n {
+        if !(is_construction[p] && is_point[p] && ref_counts[p] > 0) || eff[p] < 0 {
+            continue;
+        }
+        let idx = curve_count + p;
+        if idx >= item_count {
+            continue;
+        }
+        let eb = eff[p] as usize;
+        if eb > end {
+            states[idx] = 0;
+        } else if eb == end {
+            if !beat_dismiss.get(end).is_some_and(|d| d.contains(&idx)) {
+                states[idx] = 1;
+            }
+        } else {
+            let mut st: u8 = if auto_dimming { 2 } else { 1 };
+            for b in (eb + 1)..=end {
+                if auto_dimming && b > eb + 1 && st == 1 {
+                    st = 2;
+                }
+                if beat_muted.get(b).is_some_and(|m| m.contains(&idx)) {
+                    st = 2;
+                }
+                if beat_focus.get(b).is_some_and(|f| f.contains(&idx)) {
+                    st = 1;
+                }
+                if beat_dismiss.get(b).is_some_and(|d| d.contains(&idx)) {
+                    st = 0;
+                }
+            }
+            states[idx] = st;
+        }
+    }
+    states
+}
+
+pub fn cross_beat_delete_guard(
+    node_parents: &[Vec<usize>],
+    is_construction: &[bool],
+    is_point: &[bool],
+    born_beats: &[i32],
+    current_beat: i32,
+    target: usize,
+) -> Vec<usize> {
+    let n = node_parents.len();
+    if target >= n || is_construction.len() != n || is_point.len() != n {
+        return Vec::new();
+    }
+    let ref_counts = compute_formal_ref_counts(node_parents, is_construction);
+    let mut dead = vec![false; n];
+    dead[target] = true;
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if !dead[i] && node_parents[i].iter().any(|&p| p < n && dead[p]) {
+                dead[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if is_construction[target] {
+        (0..n)
+            .filter(|&d| {
+                d != target
+                    && dead[d]
+                    && (!is_construction[d] || (is_point[d] && ref_counts[d] > 0))
+            })
+            .collect()
+    } else if current_beat >= 0 {
+        (0..n)
+            .filter(|&d| {
+                d != target
+                    && dead[d]
+                    && !is_construction[d]
+                    && born_beats.get(d).copied().unwrap_or(-1) > current_beat
+            })
+            .collect()
+    } else {
+        Vec::new()
+    }
+}

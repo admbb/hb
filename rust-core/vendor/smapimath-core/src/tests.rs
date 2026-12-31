@@ -1189,3 +1189,193 @@ fn m11_exact_symbolic_and_discontinuities() {
     assert_eq!(d1[3], 1.0);
     assert!((d1[1] + 1.0).abs() < 1e-2 && (d1[2] - 2.0).abs() < 1e-2);
 }
+
+#[test]
+fn m12_solid3d_hlr_unfold_section_and_tikz() {
+    let w = World::default();
+    // 1. Folded cube HLR: must have both visible and hidden segments & exact √3 circumsphere radius
+    let cube_json = w.render_3d(
+        r#"{"kind":"cube","yaw":-0.58,"pitch":0.42,"zoom":1,"unfold":0,"showNetCuts":false}"#,
+    );
+    assert!(cube_json.contains("\"hidden\":false"), "{cube_json}");
+    assert!(cube_json.contains("\"hidden\":true"), "{cube_json}");
+    assert!(cube_json.contains("\"sphereR\":\"√3\""), "{cube_json}");
+    assert!(cube_json.contains("\"volume\":\"8\""), "{cube_json}");
+    let hidden_count = cube_json.matches("\"hidden\":true").count();
+    assert!(hidden_count >= 3, "expected occluded inner cube edges, got {hidden_count}");
+
+    // 2. Unfolded cube across all 5 spanning-tree nets: flat coplanar faces with crease & cut edges
+    for net in 0..5 {
+        let j = w.render_3d(&format!(
+            r#"{{"kind":"cube","yaw":0,"pitch":1.55,"zoom":1,"unfold":1,"net":{net}}}"#
+        ));
+        assert_eq!(j.matches("\"kind\":\"face\"").count(), 6, "net={net}");
+        assert!(j.contains("\"kind\":\"crease\""), "net={net} missing creases");
+        assert!(j.contains("\"kind\":\"cut\""), "net={net} missing cuts");
+    }
+
+    // 3. Regular hexagon cross-section along (1,1,1) at offset 0 -> area = 3√3
+    let sec = w.render_3d(
+        r#"{"kind":"cube","yaw":-0.58,"pitch":0.42,"zoom":1,"unfold":0,"section":true,"secNx":1,"secNy":1,"secNz":1,"secOffset":0}"#,
+    );
+    assert!(sec.contains("\"sectionSides\":6"), "{sec}");
+    assert!(sec.contains("\"sectionArea\":\"3√3\""), "{sec}");
+
+    // 4. Cylinder & cone curved solid HLR silhouettes
+    for k in ["cylinder", "cone"] {
+        let j = w.render_3d(&format!(r#"{{"kind":"{k}","yaw":-0.5,"pitch":0.4}}"#));
+        assert!(j.contains("\"hidden\":false"), "{k}");
+        assert!(j.contains("\"hidden\":true"), "{k}");
+    }
+
+    // 5. TikZ export parity
+    let tex = w.export_3d_tikz(r#"{"kind":"cube","yaw":-0.58,"pitch":0.42,"section":true}"#);
+    assert!(tex.contains("\\begin{tikzpicture}"), "{tex}");
+    assert!(tex.contains("dashed"), "{tex}");
+    assert!(tex.contains("thick"), "{tex}");
+}
+
+#[test]
+fn m12_sphere_section_revolution_and_custom_dims() {
+    let w = World::default();
+
+    // 1. Custom cube edge a = 3 -> V = 27, S = 54, R = 3√3/2
+    let c3 = w.render_3d(r#"{"kind":"cube","dimA":3}"#);
+    assert!(c3.contains("\"volume\":\"27\""), "{c3}");
+    assert!(c3.contains("\"surfaceArea\":\"54\""), "{c3}");
+    assert!(c3.contains("\"sphereR\":\"3√3/2\""), "{c3}");
+
+    // 2. Custom cuboid 4 x 3 x 12 -> V = 144, R = 13/2
+    let cub = w.render_3d(r#"{"kind":"cuboid","dimA":4,"dimB":3,"dimC":12}"#);
+    assert!(cub.contains("\"volume\":\"144\""), "{cub}");
+    assert!(cub.contains("\"sphereR\":\"13/2\""), "{cub}");
+
+    // 3. Sphere R = 2, horizontal cross-section at d = 1 -> r = √3, S = 3π
+    let sph = w.render_3d(
+        r#"{"kind":"sphere","dimA":2,"section":true,"secNx":0,"secNy":0,"secNz":1,"secOffset":1,"diagonals":true}"#,
+    );
+    assert!(sph.contains("\"sectionRadius\":\"√3\""), "{sph}");
+    assert!(sph.contains("\"sectionArea\":\"3π\""), "{sph}");
+    assert!(sph.contains("\"volume\":\"32π/3\""), "{sph}");
+    assert!(sph.contains("\"surfaceArea\":\"16π\""), "{sph}");
+    assert!(sph.contains("\"hidden\":true") && sph.contains("\"hidden\":false"), "{sph}");
+
+    // 4. Revolution frustum (h=3, r1=2, r2=1) -> exact V = 7π (full) and 7π/2 (half sweep)
+    let rev_full = w.render_3d(
+        r#"{"kind":"revolution","net":0,"dimA":3,"dimB":2,"dimC":1,"unfold":1}"#,
+    );
+    assert!(rev_full.contains("\"volume\":\"7π\""), "{rev_full}");
+    let rev_half = w.render_3d(
+        r#"{"kind":"revolution","net":0,"dimA":3,"dimB":2,"dimC":1,"unfold":0.5}"#,
+    );
+    assert!(rev_half.contains("\"volume\":\"7π/2\""), "{rev_half}");
+}
+
+#[test]
+fn m13_dynexpr_ast_dims_sweep_and_robust_bounds() {
+    let mut w = World::default();
+    // 1. Implicit multiplication & polymorphic constants
+    let v1 = w.eval_dyn_expr("2PA + 3√3", "PA", &[1.5], "", &[]);
+    near(v1, 3.0 + 3.0 * 3f64.sqrt());
+    let v2 = w.eval_dyn_expr("2(PA + PB)", "PA,PB", &[2.0, 3.0], "", &[]);
+    near(v2, 10.0);
+
+    // 2. Dimensional analysis
+    let d_len = w.parse_dyn_expr("PA + 2", "PA,PB,S1,∠APB", "length,length,area,angle");
+    assert!(d_len.contains("\"ok\":true") && d_len.contains("\"dim\":\"length\""), "{d_len}");
+    let d_ang = w.parse_dyn_expr("180 - ∠APB", "PA,PB,S1,∠APB", "length,length,area,angle");
+    assert!(d_ang.contains("\"ok\":true") && d_ang.contains("\"dim\":\"angle\""), "{d_ang}");
+    let d_mix = w.parse_dyn_expr("S1 / PA", "PA,PB,S1,∠APB", "length,length,area,angle");
+    assert!(d_mix.contains("\"ok\":true") && d_mix.contains("\"dim\":\"length\""), "{d_mix}");
+    let d_err = w.parse_dyn_expr("S1 + PA", "PA,PB,S1,∠APB", "length,length,area,angle");
+    assert!(d_err.contains("\"ok\":false"), "{d_err}");
+
+    // 3. Adjustable param extraction & ratio metadata
+    let d_k = w.parse_dyn_expr("PA + k*PB", "PA,PB", "length,length");
+    assert!(d_k.contains("\"params\":[\"k\"]"), "{d_k}");
+    near(w.eval_dyn_expr("PA + k*PB", "PA,PB", &[2.0, 3.0], "k", &[0.5]), 3.5);
+    let d_ratio = w.parse_dyn_expr("PA / PB", "PA,PB", "length,length");
+    assert!(d_ratio.contains("\"isRatio\":true"), "{d_ratio}");
+
+    // 4. Singularity guard |denominator| < 1e-5 => NaN
+    assert!(w.eval_dyn_expr("PA / (PB - 2)", "PA,PB", &[4.0, 2.0], "", &[]).is_nan());
+    near(w.eval_dyn_expr("PA / (PB - 2)", "PA,PB", &[4.0, 4.0], "", &[]), 2.0);
+
+    // 5. Robust quantile + IQR spike clipping
+    let mut ys: Vec<f64> = (0..100).map(|i| 1.0 + (i as f64) * 0.01).collect();
+    ys.push(500.0);
+    ys.push(-400.0);
+    let (_ymin, ymax, clipped) = dynexpr::robust_y_bounds(&ys);
+    assert!(clipped);
+    assert!(ymax < 5.0, "ymax should clip spikes, got {ymax}");
+
+    // 6. Single-pass shadow DAG sweep on segment BC with moving point P (PB + PC = 4 constant!)
+    w.batch(&[
+        1., 1., 0.,
+        1., 0., 0., 0.,     // 0: B(0,0)
+        1., 4., 0., 0.,     // 1: C(4,0)
+        2., 0., 1., 0.,     // 2: seg BC
+        9., 2., -1., 0.3,   // 3: glider P on BC
+        2., 0., 3., 0.,     // 4: seg BP
+        2., 3., 1., 0.,     // 5: seg PC
+    ]);
+    let sweep = w.sweep_dyn_exprs(3, 120, "BP + PC\nBP / PC", "BP,PC", &[4, 5], "", &[], "");
+    assert!(sweep.contains("\"ok\":true"), "{sweep}");
+    assert!(sweep.contains("\"invariant\":true"), "{sweep}");
+    assert!(sweep.contains("\"exactVal\":\"4\""), "{sweep}");
+    // Original World driver t must remain untouched at 0.3!
+    near(w.value(3).row()[1], 1.2);
+}
+
+#[test]
+fn m14_ssot_anchor_birth_beat_and_cross_beat_guard() {
+    // Nodes: 0=A(formal), 1=B(formal), 2=c1(constr), 3=M(constr pt), 4=segAM(formal), 5=segMB(formal)
+    let parents = vec![
+        vec![],
+        vec![],
+        vec![0, 1],
+        vec![2],
+        vec![0, 3],
+        vec![3, 1],
+    ];
+    let is_constr = vec![false, false, true, true, false, false];
+    let is_point = vec![true, true, false, true, false, false];
+    // Beat 0: A, B; Beat 1: segAM (references M!); Beat 2: segMB (also references M)
+    // Notice promoted anchor M (idx 3) is NOT explicitly listed in any beat_focus!
+    let focus = vec![vec![0, 1], vec![4], vec![5]];
+    let muted = vec![vec![], vec![], vec![]];
+    let dismiss = vec![vec![], vec![], vec![]];
+
+    let s0 = scene::resolve_unified_director_states(
+        6, 0, &parents, &is_constr, &is_point, &focus, &muted, &dismiss, true, 0,
+    );
+    let s1 = scene::resolve_unified_director_states(
+        6, 0, &parents, &is_constr, &is_point, &focus, &muted, &dismiss, true, 1,
+    );
+    let s2 = scene::resolve_unified_director_states(
+        6, 0, &parents, &is_constr, &is_point, &focus, &muted, &dismiss, true, 2,
+    );
+    assert_eq!(s0[3], 0, "M must stay hidden before its earliest formal referrer");
+    assert_eq!(s1[3], 1, "M must focus in beat 1 when segAM introduces it");
+    assert_eq!(s2[3], 2, "M must auto-dim in beat 2 when auto_dimming=true");
+
+    // Cross-beat birth shift: if segMB moves to beat 0, M inherits beat 0 automatically!
+    let focus_shifted = vec![vec![0, 1, 5], vec![4], vec![]];
+    let eff = scene::resolve_anchor_effective_beats(&parents, &is_constr, &is_point, &[0, 0, -1, -1, 1, 0]);
+    assert_eq!(eff[3], 0);
+    let s0_shifted = scene::resolve_unified_director_states(
+        6, 0, &parents, &is_constr, &is_point, &focus_shifted, &muted, &dismiss, true, 0,
+    );
+    assert_eq!(s0_shifted[3], 1);
+
+    // Cross-beat delete guard: deleting formal node A (0) while viewing beat 0 must protect future beat-1/2 dependents (4, 5)
+    let born = vec![0, 0, -1, -1, 1, 2];
+    let guarded = scene::cross_beat_delete_guard(&parents, &is_constr, &is_point, &born, 0, 0);
+    assert_eq!(guarded, vec![4, 5]);
+    // Deleting formal node A when at beat 2 has no future-beat dependents
+    let guarded_end = scene::cross_beat_delete_guard(&parents, &is_constr, &is_point, &born, 2, 0);
+    assert!(guarded_end.is_empty());
+    // Deleting construction circle c1 (2) still protects formal dependents (3, 4, 5)
+    let guarded_c = scene::cross_beat_delete_guard(&parents, &is_constr, &is_point, &born, 2, 2);
+    assert_eq!(guarded_c, vec![3, 4, 5]);
+}

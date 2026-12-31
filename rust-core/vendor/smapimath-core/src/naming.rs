@@ -142,7 +142,13 @@ pub fn is_valid_label(s: &str) -> bool {
     if !(first.is_ascii_alphabetic() || is_greek_char(first)) {
         return false;
     }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || is_greek_char(c) || c == '_' || c == '\'') {
+    if !chars.all(|c| {
+        c.is_ascii_alphanumeric()
+            || is_greek_char(c)
+            || ('₀'..='₉').contains(&c)
+            || c == '_'
+            || c == '\''
+    }) {
         return false;
     }
     // Lowercase x/y/t/e are reserved variables/constants, while uppercase E/X/Y/T are valid point names.
@@ -208,7 +214,9 @@ pub fn rewrite_expr_identifier(src: &str, old_name: &str, new_name: &str) -> Str
     }
     let old_lower = old_name.to_ascii_lowercase();
     let is_ident_start = |c: char| c.is_ascii_alphabetic() || is_greek_char(c);
-    let is_ident_cont = |c: char| c.is_ascii_alphanumeric() || is_greek_char(c) || c == '_';
+    let is_ident_cont = |c: char| {
+        c.is_ascii_alphanumeric() || is_greek_char(c) || ('₀'..='₉').contains(&c) || c == '_'
+    };
     let mut out = String::with_capacity(src.len());
     let mut chars = src.char_indices().peekable();
     while let Some((_, c)) = chars.next() {

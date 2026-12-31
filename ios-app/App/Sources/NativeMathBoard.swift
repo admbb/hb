@@ -680,6 +680,48 @@ import UniformTypeIdentifiers
       present(vc, animated: true)
     }
 
+    func present3DLab() {
+      guard presentedViewController == nil else { return }
+      let vc = SM3DSheetViewController { [weak self] payload in
+        self?.exec(payload)
+      }
+      present(vc, animated: true)
+    }
+
+    func presentDynLab() {
+      guard presentedViewController == nil else { return }
+      var drivers: [SMDynLabViewController.DriverOption] = []
+      var tokens: [SMDynLabViewController.TokenOption] = []
+      for n in nodesState {
+        guard let idx = n["index"] as? Int else { continue }
+        let kind = n["type"] as? String ?? ""
+        let rawName = (n["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = rawName.isEmpty ? "n\(idx)" : rawName
+        if kind == "onObject" || kind == "curvePoint" || (n["isDriver"] as? Bool == true) {
+          drivers.append(.init(index: idx, name: name))
+        }
+        if let m = n["metric"] as? Double, m.isFinite {
+          let dim: String
+          if kind == "angle" { dim = "angle" }
+          else if kind.contains("area") || kind == "polygon" || kind == "circle" { dim = "area" }
+          else if kind == "segment" || kind == "distance" || kind == "arrow" || kind == "arc" { dim = "length" }
+          else { dim = "scalar" }
+          tokens.append(.init(nodeIndex: idx, name: name, dim: dim, value: m))
+        }
+      }
+      let pNames = parameters.map(\.name)
+      let pVals = parameters.map(\.value)
+      let vc = SMDynLabViewController(
+        drivers: drivers,
+        tokens: tokens,
+        paramNames: pNames,
+        paramVals: pVals
+      ) { [weak self] payload in
+        self?.exec(payload)
+      }
+      present(vc, animated: true)
+    }
+
     // MARK: - Lifecycle
     override func viewDidLoad() {
       super.viewDidLoad()
@@ -2424,6 +2466,41 @@ import UniformTypeIdentifiers
         }, for: .touchUpInside)
         layersStack.addArrangedSubview(exitBtn)
       }
+
+      // m12 / m13 Interactive Geometry Labs
+      layersStack.addArrangedSubview(hairlineView())
+      layersStack.addArrangedSubview(sectionLabel("动态与立体实验室"))
+      let lab3DBtn = SFDesignTokens.button(configuration: .tinted(), primaryAction: UIAction { [weak self] _ in
+        self?.present3DLab()
+      })
+      var cfg3D = UIButton.Configuration.tinted()
+      cfg3D.title = "3D 矢量消隐与展开"
+      cfg3D.image = UIImage(systemName: "cube.transparent")
+      cfg3D.imagePadding = 8
+      cfg3D.baseForegroundColor = accent
+      cfg3D.baseBackgroundColor = accentSoft
+      cfg3D.cornerStyle = .medium
+      cfg3D.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 12, bottom: 9, trailing: 12)
+      lab3DBtn.configuration = cfg3D
+      lab3DBtn.contentHorizontalAlignment = .leading
+      lab3DBtn.accessibilityIdentifier = "layers.open3D"
+      layersStack.addArrangedSubview(lab3DBtn)
+
+      let labDynBtn = SFDesignTokens.button(configuration: .tinted(), primaryAction: UIAction { [weak self] _ in
+        self?.presentDynLab()
+      })
+      var cfgDyn = UIButton.Configuration.tinted()
+      cfgDyn.title = "自由表达式与联动扫频"
+      cfgDyn.image = UIImage(systemName: "function")
+      cfgDyn.imagePadding = 8
+      cfgDyn.baseForegroundColor = violetInk
+      cfgDyn.baseBackgroundColor = violetSoft
+      cfgDyn.cornerStyle = .medium
+      cfgDyn.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 12, bottom: 9, trailing: 12)
+      labDynBtn.configuration = cfgDyn
+      labDynBtn.contentHorizontalAlignment = .leading
+      labDynBtn.accessibilityIdentifier = "layers.openDynLab"
+      layersStack.addArrangedSubview(labDynBtn)
     }
 
     @objc private func resizeDock(_ g: UIPanGestureRecognizer) {
@@ -2958,10 +3035,12 @@ import UniformTypeIdentifiers
       }
       if res["guarded"] as? Bool == true {
         let affected = res["affected"] as? [String] ?? []
-        let alert = UIAlertController(
-          title: "删除保护",
-          message: "该草图对象被 \(affected.count) 个正式对象引用（\(affected.prefix(4).joined(separator: ", "))）。确认删除将同时级联移除这些正式对象。",
-          preferredStyle: .alert)
+        let isCross = res["crossBeat"] as? Bool ?? false
+        let title = isCross ? "跨镜删除保护" : "删除保护"
+        let msg = isCross
+          ? "该锚点被其他分镜步骤的 \(affected.count) 个正式对象引用（\(affected.prefix(4).joined(separator: ", "))）。确认删除将跨镜级联移除这些对象。"
+          : "该草图对象被 \(affected.count) 个正式对象引用（\(affected.prefix(4).joined(separator: ", "))）。确认删除将同时级联移除这些正式对象。"
+        let alert = UIAlertController(title: title, message: msg, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "确认级联删除", style: .destructive) { [weak self] _ in
           guard let self, self.exec(["action": "delete", "key": key, "force": true]) != nil else { return }
