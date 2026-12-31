@@ -25,7 +25,6 @@ import UniformTypeIdentifiers
       super.init(style: style, reuseIdentifier: reuseIdentifier)
       selectionStyle = .none
       backgroundColor = .clear
-      let sep = UIColor.black.withAlphaComponent(0.08)
       gutterLine.isHidden = true
       dotButton.translatesAutoresizingMaskIntoConstraints = false
       dotButton.addAction(UIAction { [weak self] _ in self?.onToggleVisibility?() }, for: .touchUpInside)
@@ -119,11 +118,18 @@ import UniformTypeIdentifiers
       isDarkTheme ? UIColor(red: 0.612, green: 0.639, blue: 0.686, alpha: 1) : UIColor(red: 0.420, green: 0.447, blue: 0.502, alpha: 1)
     }
     private var accent: UIColor {
-      isDarkTheme ? UIColor(red: 0.251, green: 0.612, blue: 1.0, alpha: 1) : UIColor(red: 0, green: 0.478, blue: 1.0, alpha: 1)
+      SFDesignTokens.brandAccent.resolvedColor(with: traitCollection)
     }
     private var accentSoft: UIColor {
       isDarkTheme ? UIColor(red: 0.251, green: 0.612, blue: 1.0, alpha: 0.20) : UIColor(red: 0, green: 0.478, blue: 1.0, alpha: 0.11)
     }
+    private var violetInk: UIColor {
+      isDarkTheme ? UIColor(red: 0.655, green: 0.545, blue: 0.980, alpha: 1) : UIColor(red: 0.427, green: 0.157, blue: 0.851, alpha: 1)
+    }
+    private var violetSoft: UIColor {
+      isDarkTheme ? UIColor(red: 0.655, green: 0.545, blue: 0.980, alpha: 0.22) : UIColor(red: 0.490, green: 0.230, blue: 0.930, alpha: 0.10)
+    }
+    private var glassBackdrops: [ObjectIdentifier: (UIVisualEffectView, UIView)] = [:]
     private var actionFill: UIColor {
       isDarkTheme ? UIColor(red: 0.251, green: 0.612, blue: 1.0, alpha: 1) : UIColor(red: 0.114, green: 0.153, blue: 0.231, alpha: 1)
     }
@@ -159,9 +165,39 @@ import UniformTypeIdentifiers
     }
     private var statusDark: UIColor { UIColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 0.91) }
 
+    private var isEditingTextInput: Bool {
+      [input, filter, amountField, noteField].contains { $0.isFirstResponder }
+    }
+
     override var keyCommands: [UIKeyCommand]? {
-      guard focusMode else { return nil }
-      return [UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(exitFocusMode))]
+      var cmds = [
+        UIKeyCommand(title: "撤销", action: #selector(shortcutUndo), input: "z", modifierFlags: .command),
+        UIKeyCommand(title: "重做", action: #selector(shortcutRedo), input: "z", modifierFlags: [.command, .shift]),
+        UIKeyCommand(title: "保存工程", action: #selector(shortcutSave), input: "s", modifierFlags: .command),
+        UIKeyCommand(title: "打开工程", action: #selector(shortcutOpen), input: "o", modifierFlags: .command),
+      ]
+      if focusMode || isEditingTextInput || !picks.isEmpty || attachingNode != nil {
+        let esc = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(handleEscapeKey))
+        esc.discoverabilityTitle = isEditingTextInput ? "退出输入" : (focusMode ? "退出专注" : "取消草稿")
+        cmds.append(esc)
+      }
+      return cmds
+    }
+
+    @objc private func shortcutUndo() { if !isEditingTextInput { undoEdit() } }
+    @objc private func shortcutRedo() { if !isEditingTextInput { redoEdit() } }
+    @objc private func shortcutSave() { save() }
+    @objc private func shortcutOpen() { reopen() }
+    @objc private func handleEscapeKey() {
+      if isEditingTextInput { view.endEditing(true); return }
+      if focusMode { exitFocusMode(); return }
+      if !picks.isEmpty || attachingNode != nil {
+        picks.removeAll()
+        attachingNode = nil
+        _ = exec(["action": "clear_draft"])
+        syncStatusBar()
+        plot.refresh()
+      }
     }
 
     // MARK: - Core State
@@ -396,8 +432,48 @@ import UniformTypeIdentifiers
       }
     }
 
+    private func attachGlassBackdrop(to host: UIView, cornerRadius: CGFloat) {
+      let key = ObjectIdentifier(host)
+      guard glassBackdrops[key] == nil else { return }
+      let fx = UIVisualEffectView(effect: SFDesignTokens.makeGlassEffect())
+      fx.frame = host.bounds
+      fx.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      fx.clipsToBounds = true
+      fx.isUserInteractionEnabled = false
+      fx.layer.cornerRadius = cornerRadius
+      fx.layer.cornerCurve = .continuous
+      let tint = UIView(frame: host.bounds)
+      tint.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      tint.isUserInteractionEnabled = false
+      tint.layer.cornerRadius = cornerRadius
+      tint.layer.cornerCurve = .continuous
+      host.insertSubview(tint, at: 0)
+      host.insertSubview(fx, at: 0)
+      glassBackdrops[key] = (fx, tint)
+    }
+
+    private func updateGlassBackdrop(for host: UIView) {
+      let key = ObjectIdentifier(host)
+      guard let (fx, tint) = glassBackdrops[key] else { return }
+      let reduce = UIAccessibility.isReduceTransparencyEnabled
+      fx.layer.cornerRadius = host.layer.cornerRadius
+      tint.layer.cornerRadius = host.layer.cornerRadius
+      if reduce {
+        fx.effect = nil
+        fx.isHidden = true
+        tint.backgroundColor = isDarkTheme ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 1) : .white
+      } else {
+        let next = SFDesignTokens.makeGlassEffect()
+        fx.effect = next
+        fx.isHidden = (next == nil)
+        // Subtle single-layer tint over native glass / material blur — never opaque!
+        tint.backgroundColor = pillBg.withAlphaComponent(0.32)
+      }
+      host.backgroundColor = .clear
+    }
+
     private func makePill(_ s: UIStackView) {
-      s.backgroundColor = pillBg
+      s.backgroundColor = .clear
       s.spacing = 2
       s.isLayoutMarginsRelativeArrangement = true
       s.layoutMargins = UIEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
@@ -405,10 +481,12 @@ import UniformTypeIdentifiers
       s.layer.cornerCurve = .continuous
       s.layer.borderWidth = hairlineWidth
       s.layer.borderColor = hairline.cgColor
-      s.layer.shadowColor = shadowInk.cgColor
+      s.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
       s.layer.shadowOpacity = isDarkTheme ? 0.30 : 0.06
       s.layer.shadowRadius = 14
       s.layer.shadowOffset = CGSize(width: 0, height: 4)
+      attachGlassBackdrop(to: s, cornerRadius: 22)
+      updateGlassBackdrop(for: s)
       view.addSubview(s)
     }
 
@@ -425,21 +503,24 @@ import UniformTypeIdentifiers
     private func hairlineView() -> UIView {
       let v = UIView()
       v.backgroundColor = hairline
-      v.heightAnchor.constraint(equalToConstant: 0.8).isActive = true
+      v.heightAnchor.constraint(equalToConstant: hairlineWidth).isActive = true
       hairlineViews.append(v)
       return v
     }
 
     private func makeWordmark(compact: Bool) -> NSAttributedString {
       let out = NSMutableAttributedString()
+      let kern: CGFloat = compact ? 0.6 : 1.4
       let title = NSMutableAttributedString(string: "Sampi", attributes: [
-        .font: UIFont.systemFont(ofSize: 12.5, weight: .semibold),
+        .font: UIFont.systemFont(ofSize: 12.5, weight: .medium),
         .foregroundColor: ink,
+        .kern: kern,
       ])
       if !compact {
         title.append(NSAttributedString(string: "Math", attributes: [
-          .font: UIFont.systemFont(ofSize: 12.5, weight: .regular),
+          .font: UIFont.systemFont(ofSize: 12.5, weight: .light),
           .foregroundColor: ink2,
+          .kern: kern,
         ]))
       }
       out.append(title)
@@ -454,13 +535,23 @@ import UniformTypeIdentifiers
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
       super.traitCollectionDidChange(previousTraitCollection)
-      guard isViewLoaded, traitCollection.userInterfaceStyle != previousTraitCollection?.userInterfaceStyle else { return }
-      paperTheme = traitCollection.userInterfaceStyle == .dark ? .darkSlate : .pureWhite
+      guard isViewLoaded else { return }
+      let styleChanged = traitCollection.userInterfaceStyle != previousTraitCollection?.userInterfaceStyle
+      let contrastChanged = traitCollection.accessibilityContrast != previousTraitCollection?.accessibilityContrast
+      let scaleChanged = traitCollection.displayScale != previousTraitCollection?.displayScale
+      guard styleChanged || contrastChanged || scaleChanged else { return }
+      if styleChanged {
+        paperTheme = traitCollection.userInterfaceStyle == .dark ? .darkSlate : .pureWhite
+      }
       applyThemeColors()
       refreshTools()
       refreshKeys()
       objects.reloadData()
       buildSmartBar()
+    }
+
+    @objc private func accessibilityDidChange() {
+      applyThemeColors()
     }
 
     private func applyThemeColors() {
@@ -469,10 +560,10 @@ import UniformTypeIdentifiers
       plot.paperTheme = paperTheme
 
       for p in [topLeft, topRight, foot, directorBar, quickDock] {
-        p.backgroundColor = pillBg
+        updateGlassBackdrop(for: p)
         p.layer.borderColor = hairline.cgColor
         p.layer.borderWidth = hairlineWidth
-        p.layer.shadowColor = shadowInk.cgColor
+        p.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
         p.layer.shadowOpacity = isDarkTheme ? 0.30 : 0.06
       }
       derivPanel.backgroundColor = dockBg
@@ -480,13 +571,22 @@ import UniformTypeIdentifiers
       derivGrabber.backgroundColor = ink3.withAlphaComponent(0.45)
       derivHeader.backgroundColor = .clear
       derivReadoutLabel.textColor = ink2
-      derivTitleLabel.textColor = UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: 1)
-      derivCurveBtn.backgroundColor = UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: isDarkTheme ? 0.22 : 0.10)
-      smartScroll.backgroundColor = pillBg
+      derivTitleLabel.textColor = violetInk
+      if var dcCfg = derivCurveBtn.configuration {
+        dcCfg.baseForegroundColor = violetInk
+        dcCfg.background.backgroundColor = violetSoft
+        derivCurveBtn.configuration = dcCfg
+      } else {
+        derivCurveBtn.setTitleColor(violetInk, for: .normal)
+        derivCurveBtn.backgroundColor = violetSoft
+      }
+      updateGlassBackdrop(for: smartScroll)
       smartScroll.layer.borderColor = hairline.cgColor
-      smartScroll.layer.shadowOpacity = isDarkTheme ? 0.36 : 0.09
-      focusExitPill.backgroundColor = pillBg
+      smartScroll.layer.borderWidth = hairlineWidth
+      smartScroll.layer.shadowOpacity = isDarkTheme ? 0.30 : 0.06
+      updateGlassBackdrop(for: focusExitPill)
       focusExitPill.layer.borderColor = hairline.cgColor
+      focusExitPill.layer.borderWidth = hairlineWidth
       focusExitPill.setTitleColor(ink, for: .normal)
       focusExitPill.tintColor = accent
 
@@ -541,13 +641,11 @@ import UniformTypeIdentifiers
       vpCollapseBtn.backgroundColor = subtleBg
       vpExpandBtn.tintColor = accent
       if let doneKey = entryRow.arrangedSubviews.last as? UIButton {
-        doneKey.backgroundColor = actionFill
-        doneKey.setTitleColor(onActionFill, for: .normal)
+        doneKey.backgroundColor = SFDesignTokens.primaryFill
+        doneKey.tintColor = .white
+        doneKey.setTitleColor(.white, for: .normal)
       }
-      for case let btn as UIButton in pages.arrangedSubviews.dropFirst(2) {
-        btn.tintColor = ink2
-      }
-      showPage(toolPage)
+      selectTab(activeTab)
       refreshDisplay()
       view.setNeedsLayout()
     }
@@ -562,6 +660,8 @@ import UniformTypeIdentifiers
     override func viewDidLoad() {
       super.viewDidLoad()
       paperTheme = traitCollection.userInterfaceStyle == .dark ? .darkSlate : .pureWhite
+      NotificationCenter.default.addObserver(self, selector: #selector(accessibilityDidChange), name: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil)
+      NotificationCenter.default.addObserver(self, selector: #selector(accessibilityDidChange), name: UIAccessibility.darkerSystemColorsStatusDidChangeNotification, object: nil)
       buildLayout()
       applyThemeColors()
       plot.failure = { [weak self] in self?.setHint($0) }
@@ -745,6 +845,7 @@ import UniformTypeIdentifiers
       directorCloseBtn.tintColor = ink2
       directorCloseBtn.backgroundColor = subtleBg
       directorCloseBtn.layer.cornerRadius = 11
+      directorCloseBtn.layer.cornerCurve = .continuous
       directorCloseBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
       directorCloseBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
       directorCloseBtn.accessibilityLabel = "退出导演模式"
@@ -827,33 +928,48 @@ import UniformTypeIdentifiers
       // Minimal floating overlay badge & readout on top of derivative canvas
       derivHeader.axis = .horizontal
       derivHeader.alignment = .center
+      derivHeader.distribution = .fill
       derivHeader.spacing = 6
-      derivHeader.isLayoutMarginsRelativeArrangement = true
-      derivHeader.layoutMargins = UIEdgeInsets(top: 2, left: 10, bottom: 2, right: 8)
+      derivHeader.isLayoutMarginsRelativeArrangement = false
+      derivHeader.insetsLayoutMarginsFromSafeArea = false
       derivHeader.backgroundColor = .clear
-      derivCurveBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .semibold)
-      derivCurveBtn.setTitleColor(UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: 1), for: .normal)
-      derivCurveBtn.backgroundColor = UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: 0.10)
-      derivCurveBtn.layer.cornerRadius = 11
-      derivCurveBtn.layer.cornerCurve = .continuous
       var dcCfg = UIButton.Configuration.plain()
-      dcCfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8)
+      dcCfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 9, bottom: 3, trailing: 9)
+      dcCfg.baseForegroundColor = violetInk
+      dcCfg.background.backgroundColor = violetSoft
+      dcCfg.background.cornerRadius = 11
+      dcCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+        var out = incoming
+        out.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        return out
+      }
       derivCurveBtn.configuration = dcCfg
+      derivCurveBtn.layer.cornerCurve = .continuous
       derivCurveBtn.showsMenuAsPrimaryAction = true
       derivCurveBtn.setTitle("f1′(x)", for: .normal)
+      derivCurveBtn.setContentHuggingPriority(.required, for: .horizontal)
+      derivCurveBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
       derivTitleLabel.font = .italicSystemFont(ofSize: 12)
-      derivTitleLabel.textColor = UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: 1)
+      derivTitleLabel.textColor = violetInk
       derivTitleLabel.lineBreakMode = .byTruncatingTail
+      derivTitleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
       derivTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      let derivSpacer = UIView()
+      derivSpacer.setContentHuggingPriority(.fittingSizeLevel, for: .horizontal)
+      derivSpacer.setContentCompressionResistancePriority(.fittingSizeLevel, for: .horizontal)
       derivReadoutLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
       derivReadoutLabel.textColor = ink2
       derivReadoutLabel.setContentHuggingPriority(.required, for: .horizontal)
+      derivReadoutLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
       derivCloseBtn.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10.5, weight: .bold)), for: .normal)
       derivCloseBtn.tintColor = ink2
       derivCloseBtn.backgroundColor = subtleBg
       derivCloseBtn.layer.cornerRadius = 11
+      derivCloseBtn.layer.cornerCurve = .continuous
       derivCloseBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
       derivCloseBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
+      derivCloseBtn.setContentHuggingPriority(.required, for: .horizontal)
+      derivCloseBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
       derivCloseBtn.accessibilityLabel = "关闭导数双视口"
       derivCloseBtn.addAction(UIAction { [weak self] _ in
         guard let self, self.exec(["action": "set_m11_options", "dualView": false]) != nil else { return }
@@ -861,7 +977,7 @@ import UniformTypeIdentifiers
       }, for: .touchUpInside)
       derivHeader.addArrangedSubview(derivCurveBtn)
       derivHeader.addArrangedSubview(derivTitleLabel)
-      derivHeader.addArrangedSubview(UIView())
+      derivHeader.addArrangedSubview(derivSpacer)
       derivHeader.addArrangedSubview(derivReadoutLabel)
       derivHeader.addArrangedSubview(derivCloseBtn)
       derivPanel.addSubview(derivHeader)
@@ -963,7 +1079,9 @@ import UniformTypeIdentifiers
       focusExitPill.accessibilityLabel = "退出专注模式"
       focusExitPill.layer.cornerRadius = 20
       focusExitPill.layer.cornerCurve = .continuous
-      focusExitPill.layer.borderWidth = 0.7
+      focusExitPill.layer.borderWidth = hairlineWidth
+      attachGlassBackdrop(to: focusExitPill, cornerRadius: 20)
+      updateGlassBackdrop(for: focusExitPill)
       focusExitPill.layer.shadowColor = UIColor.black.cgColor
       focusExitPill.layer.shadowOpacity = 0.14
       focusExitPill.layer.shadowRadius = 12
@@ -977,7 +1095,9 @@ import UniformTypeIdentifiers
       smartScroll.backgroundColor = pillBg
       smartScroll.layer.cornerRadius = 20
       smartScroll.layer.cornerCurve = .continuous
-      smartScroll.layer.borderWidth = 0.7
+      smartScroll.layer.borderWidth = hairlineWidth
+      attachGlassBackdrop(to: smartScroll, cornerRadius: 20)
+      updateGlassBackdrop(for: smartScroll)
       smartScroll.layer.borderColor = hairline.cgColor
       smartScroll.layer.shadowColor = UIColor.black.cgColor
       smartScroll.layer.shadowOpacity = isDarkTheme ? 0.36 : 0.09
@@ -1032,8 +1152,9 @@ import UniformTypeIdentifiers
       unitLabel.textColor = UIColor(white: 0.92, alpha: 1)
       amountField.textColor = .white
       amountField.backgroundColor = UIColor(white: 1, alpha: 0.14)
-      amountField.layer.cornerRadius = 5
-      amountField.layer.borderWidth = 0.8
+      amountField.layer.cornerRadius = 6
+      amountField.layer.cornerCurve = .continuous
+      amountField.layer.borderWidth = hairlineWidth
       amountField.layer.borderColor = UIColor(white: 1, alpha: 0.25).cgColor
       amountField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
       amountField.textAlignment = .center
@@ -1053,8 +1174,9 @@ import UniformTypeIdentifiers
         string: "输入标注文字，点画布放置",
         attributes: [.foregroundColor: UIColor(white: 0.72, alpha: 1)])
       noteField.backgroundColor = UIColor(white: 1, alpha: 0.14)
-      noteField.layer.cornerRadius = 5
-      noteField.layer.borderWidth = 0.8
+      noteField.layer.cornerRadius = 6
+      noteField.layer.cornerCurve = .continuous
+      noteField.layer.borderWidth = hairlineWidth
       noteField.layer.borderColor = UIColor(white: 1, alpha: 0.25).cgColor
       noteField.font = .systemFont(ofSize: 12)
       noteField.accessibilityLabel = "标注文字"
@@ -1253,18 +1375,22 @@ import UniformTypeIdentifiers
         pages.topAnchor.constraint(equalTo: tabContainer.topAnchor, constant: 6),
         pages.bottomAnchor.constraint(equalTo: tabContainer.bottomAnchor, constant: -6),
       ])
-      let algTab = control("代数", nil) { $0.selectTab(0) }
-      algTab.accessibilityLabel = "代数"
-      algTab.layer.cornerRadius = 9.5
-      algTab.layer.cornerCurve = .continuous
-      let toolTab = control("工具", nil) { $0.selectTab(1) }
-      toolTab.accessibilityLabel = "工具"
-      toolTab.layer.cornerRadius = 9.5
-      toolTab.layer.cornerCurve = .continuous
-      let layerTab = control("图层", nil) { $0.selectTab(2) }
-      layerTab.accessibilityLabel = "图层"
-      layerTab.layer.cornerRadius = 9.5
-      layerTab.layer.cornerCurve = .continuous
+      let makeTab: (String, Int) -> UIButton = { [weak self] title, idx in
+        var cfg = UIButton.Configuration.plain()
+        cfg.title = title
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
+        cfg.background.cornerRadius = 9.5
+        let b = SFDesignTokens.button(configuration: cfg, primaryAction: UIAction { _ in
+          self?.selectTab(idx)
+        })
+        b.accessibilityLabel = title
+        b.layer.cornerRadius = 9.5
+        b.layer.cornerCurve = .continuous
+        return b
+      }
+      let algTab = makeTab("代数", 0)
+      let toolTab = makeTab("工具", 1)
+      let layerTab = makeTab("图层", 2)
       pages.addArrangedSubview(algTab)
       pages.addArrangedSubview(toolTab)
       pages.addArrangedSubview(layerTab)
@@ -1344,7 +1470,7 @@ import UniformTypeIdentifiers
       let doneKey = control("", nil, 30) { $0.submit() }
       doneKey.setImage(UIImage(systemName: "arrow.up", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)), for: .normal)
       doneKey.tintColor = .white
-      doneKey.backgroundColor = accent
+      doneKey.backgroundColor = SFDesignTokens.primaryFill
       doneKey.layer.cornerRadius = 8
       doneKey.layer.cornerCurve = .continuous
       doneKey.widthAnchor.constraint(equalToConstant: 28).isActive = true
@@ -1603,8 +1729,9 @@ import UniformTypeIdentifiers
 
       vtTable.dataSource = self
       vtTable.rowHeight = 26
-      vtTable.layer.cornerRadius = 6
-      vtTable.layer.borderWidth = 0.6
+      vtTable.layer.cornerRadius = 8
+      vtTable.layer.cornerCurve = .continuous
+      vtTable.layer.borderWidth = hairlineWidth
       vtTable.layer.borderColor = hairline.cgColor
       vtTable.heightAnchor.constraint(equalToConstant: 120).isActive = true
       vtPanel.addArrangedSubview(vtTable)
@@ -1830,8 +1957,7 @@ import UniformTypeIdentifiers
             b.setTitleColor(ink, for: .normal)
             b.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
           }
-          b.layer.borderColor = hairline.cgColor
-          b.layer.borderWidth = 0.6
+          b.layer.borderWidth = 0
           b.layer.cornerRadius = 10
           b.layer.cornerCurve = .continuous
           b.layer.shadowColor = UIColor.black.cgColor
@@ -1913,7 +2039,8 @@ import UniformTypeIdentifiers
         derivPanel.frame = dp
         derivTopLine.frame = CGRect(x: 0, y: 0, width: dp.width, height: hairlineWidth)
         derivGrabber.frame = CGRect(x: (dp.width - 34) / 2, y: 6, width: 34, height: 4)
-        derivHeader.frame = CGRect(x: 0, y: 12, width: dp.width, height: 28)
+        derivHeader.frame = CGRect(x: 12, y: 12, width: max(0, dp.width - 24), height: 28)
+        derivHeader.layoutIfNeeded()
         derivSurface.frame = CGRect(x: 0, y: 0, width: dp.width, height: dp.height)
         syncDerivSurface()
       }
@@ -2085,10 +2212,17 @@ import UniformTypeIdentifiers
       for i in 0..<pages.arrangedSubviews.count {
         guard let btn = pages.arrangedSubviews[i] as? UIButton else { continue }
         let on = (i == index)
-        btn.backgroundColor = on ? cardBg : .clear
-        btn.tintColor = on ? ink : ink2
-        btn.setTitleColor(on ? ink : ink2, for: .normal)
-        btn.titleLabel?.font = .systemFont(ofSize: 12, weight: on ? .semibold : .medium)
+        var cfg = btn.configuration ?? UIButton.Configuration.plain()
+        cfg.baseForegroundColor = on ? ink : ink2
+        cfg.background.backgroundColor = on ? cardBg : .clear
+        cfg.background.cornerRadius = 9.5
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+          var out = incoming
+          out.font = .systemFont(ofSize: 12, weight: on ? .semibold : .medium)
+          return out
+        }
+        btn.configuration = cfg
+        btn.backgroundColor = .clear
         btn.layer.shadowColor = shadowInk.cgColor
         btn.layer.shadowOpacity = on ? (isDarkTheme ? 0.25 : 0.08) : 0
         btn.layer.shadowRadius = 2
@@ -2206,7 +2340,7 @@ import UniformTypeIdentifiers
       let autoBtn = SFDesignTokens.button()
       autoBtn.setTitle(directorBeats.isEmpty ? "自动拆分并启动分步推演" : "重新拆分步骤", for: .normal)
       autoBtn.setTitleColor(.white, for: .normal)
-      autoBtn.backgroundColor = accent
+      autoBtn.backgroundColor = SFDesignTokens.primaryFill
       autoBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
       autoBtn.layer.cornerRadius = 10
       autoBtn.layer.cornerCurve = .continuous
@@ -2349,8 +2483,9 @@ import UniformTypeIdentifiers
       rangeBtn.setTitleColor(ink2, for: .normal)
       rangeBtn.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
       rangeBtn.backgroundColor = subtleBg
-      rangeBtn.layer.cornerRadius = 5
-      rangeBtn.layer.borderWidth = 0.7
+      rangeBtn.layer.cornerRadius = 6
+      rangeBtn.layer.cornerCurve = .continuous
+      rangeBtn.layer.borderWidth = hairlineWidth
       rangeBtn.layer.borderColor = hairline.cgColor
       rangeBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
       rangeBtn.heightAnchor.constraint(equalToConstant: 24).isActive = true
@@ -2675,14 +2810,14 @@ import UniformTypeIdentifiers
       vpAngleBtn.setTitle(angleDeg ? "DEG" : "RAD", for: .normal)
       mark(vpAngleBtn, angleDeg)
       undoTopBtn.isEnabled = canUndo
-      undoTopBtn.alpha = canUndo ? 1 : 0.35
+      undoTopBtn.alpha = canUndo ? 1 : 0.62
       redoTopBtn.isEnabled = canRedo
-      redoTopBtn.alpha = canRedo ? 1 : 0.35
+      redoTopBtn.alpha = canRedo ? 1 : 0.62
       plot.axesVisible = showAxes
       brandLogoBtn.menu = buildBrandMenu()
       for (id, btn) in quickToolButtons {
         let active = (selectedTool == id)
-        btn.backgroundColor = active ? accent : .clear
+        btn.backgroundColor = active ? SFDesignTokens.primaryFill : .clear
         btn.tintColor = active ? .white : ink2
       }
       let isConstr = (drawLayer == "construction")
@@ -2718,9 +2853,9 @@ import UniformTypeIdentifiers
         directorDotsStack.addArrangedSubview(dot)
       }
       directorPrevBtn.isEnabled = idx > 0
-      directorPrevBtn.alpha = idx > 0 ? 1 : 0.3
+      directorPrevBtn.alpha = idx > 0 ? 1 : 0.62
       directorNextBtn.isEnabled = idx + 1 < directorBeats.count
-      directorNextBtn.alpha = idx + 1 < directorBeats.count ? 1 : 0.3
+      directorNextBtn.alpha = idx + 1 < directorBeats.count ? 1 : 0.62
     }
 
     private func syncDerivSurface() {
@@ -2832,7 +2967,7 @@ import UniformTypeIdentifiers
       }
 
       let hasExplicit = curvesState.contains { ($0["kind"] as? Int ?? 0) == 0 }
-      probeBar.isHidden = !hasExplicit
+      probeBar.isHidden = !hasExplicit || dualView
       if hasExplicit { updateReadout() }
 
       let formulas = curvesState.compactMap { $0["raw"] as? String }
@@ -2895,7 +3030,9 @@ import UniformTypeIdentifiers
 
       if let algTab = pages.arrangedSubviews[0] as? UIButton {
         let total = curvesState.count + nodesState.count
-        algTab.setTitle(" 代数区  \(total)", for: .normal)
+        var cfg = algTab.configuration ?? UIButton.Configuration.plain()
+        cfg.title = "代数区 \(total)"
+        algTab.configuration = cfg
         algTab.accessibilityValue = "\(total)"
       }
       updateMotion()
@@ -3251,11 +3388,9 @@ import UniformTypeIdentifiers
         }
         let exVal = !exactPt.isEmpty ? exactPt : exactM
         if exactLabels && !exVal.isEmpty {
-          let violet = UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: 1)
-          let violetBg = UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: isDarkTheme ? 0.22 : 0.10)
           subAttr.append(NSAttributedString(string: " = \(exVal) ", attributes: [
-            .foregroundColor: violet,
-            .backgroundColor: violetBg,
+            .foregroundColor: violetInk,
+            .backgroundColor: violetSoft,
             .font: UIFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
           ]))
         }
