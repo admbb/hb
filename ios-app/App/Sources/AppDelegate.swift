@@ -44,6 +44,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     if env["MATH_DIRECTOR"] == "1" {
       board.startDebugDirector()
     }
+    if env["MATH_CORNERS_COLLAPSED"] == "1" {
+      board.setDebugCornersCollapsed(true)
+    }
+    if env["MATH_TOOLS_TAB"] == "1" {
+      board.showDebugToolsTab()
+    }
     #endif
 
     if let url = connectionOptions.urlContexts.first?.url {

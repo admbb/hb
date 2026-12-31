@@ -1,0 +1,1508 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SampiMath · iPadOS 设计评审原型</title>
+<style>
+  :root {
+    /* Exact Sampi Ecosystem UI Design System Tokens (tokens.json / tokens.css) */
+    --accent: #007AFF;
+    --accent-text: #0059C7;
+    --accent-soft: rgba(0, 122, 255, 0.11);
+    --ink: #1D273B;
+    --deriv: #7C3AED;
+    --deriv-soft: rgba(124, 58, 237, 0.10);
+    --orange: #D97706;
+    --green: #059669;
+    --rose: #DC2626;
+
+    /* Sampi radii & blur */
+    --glass-blur: 18px;
+    --pill-radius: 24px;
+    --sheet-radius: 20px;
+    --card-radius: 14px;
+    --control-radius: 12px;
+    --search-radius: 11px;
+    --key-radius: 12px;
+
+    /* Light Mode (Default, sRGB) */
+    --stage-bg: #EAE9E4;
+    --canvas-bg: #FFFFFF;
+    --deriv-bg: #F7F8F6;
+    --grid-minor: rgba(15, 23, 42, 0.045);
+    --grid-major: rgba(15, 23, 42, 0.08);
+    --axis: rgba(29, 39, 59, 0.42);
+    --tick: #6B7280;
+
+    --glass-bg: rgba(255, 255, 255, 0.84);
+    --glass-bg-strong: rgba(255, 255, 255, 0.86);
+    --glass-border: rgba(0, 0, 0, 0.08);
+    --glass-ring: rgba(0, 0, 0, 0.04);
+    --glass-shadow: 0 4px 14px rgba(15, 23, 41, 0.06);
+    --glass-shadow-win: 0 8px 22px rgba(15, 23, 41, 0.14);
+
+    /* Docked sidebar: single-layer solid L1 surface per DESIGN_SYSTEM.md §3.1 */
+    --sidebar-bg: #F7F8F6;
+    --sidebar-elevated: #FFFFFF;
+    --group-bg: transparent;
+    --key-bg: #FFFFFF;
+    --key-fn-bg: #ECEEEB;
+    --key-hover: rgba(0, 0, 0, 0.045);
+    --seg-track: #ECEEEB;
+    --seg-thumb: #FFFFFF;
+    --hairline: rgba(0, 0, 0, 0.08);
+    --label: #111827;
+    --label-2: #6B7280;
+    --label-3: rgba(17, 24, 39, 0.36);
+    --input-bg: #EFF1F3;
+    --bezel: #1C1C1E;
+    --bezel-shadow: 0 24px 70px rgba(15, 23, 41, 0.24), 0 4px 16px rgba(15, 23, 41, 0.12);
+  }
+
+  [data-theme="dark"] {
+    --stage-bg: #16181C;
+    --canvas-bg: #1E2126;
+    --deriv-bg: #16181C;
+    --grid-minor: rgba(255, 255, 255, 0.04);
+    --grid-major: rgba(255, 255, 255, 0.085);
+    --axis: rgba(255, 255, 255, 0.38);
+    --tick: #9CA3AF;
+
+    --accent: #409CFF;
+    --accent-text: #80BEFF;
+    --accent-soft: rgba(64, 156, 255, 0.20);
+    --glass-bg: rgba(28, 31, 37, 0.82);
+    --glass-bg-strong: rgba(35, 38, 44, 0.86);
+    --glass-border: rgba(255, 255, 255, 0.10);
+    --glass-ring: rgba(0, 0, 0, 0.35);
+    --glass-shadow: 0 4px 14px rgba(0, 0, 0, 0.30);
+    --glass-shadow-win: 0 8px 22px rgba(0, 0, 0, 0.45);
+
+    --sidebar-bg: #16181C;
+    --sidebar-elevated: #23262C;
+    --group-bg: transparent;
+    --key-bg: #2B2F37;
+    --key-fn-bg: rgba(255, 255, 255, 0.08);
+    --key-hover: rgba(255, 255, 255, 0.06);
+    --seg-track: rgba(255, 255, 255, 0.08);
+    --seg-thumb: #3A3F4B;
+    --hairline: rgba(255, 255, 255, 0.10);
+    --label: #F3F4F6;
+    --label-2: #9CA3AF;
+    --label-3: rgba(243, 244, 246, 0.34);
+    --input-bg: rgba(255, 255, 255, 0.08);
+    --bezel: #09090B;
+    --bezel-shadow: 0 32px 96px rgba(0, 0, 0, 0.68);
+  }
+
+  * { box-sizing: border-box; -webkit-font-smoothing: antialiased; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", sans-serif;
+    background: var(--stage-bg);
+    color: var(--label);
+    transition: background 0.25s ease;
+  }
+
+  /* Studio Shell (Review Controls outside iPad frame) */
+  .studio {
+    display: flex; flex-direction: column; height: 100vh; width: 100vw;
+  }
+  .review-bar {
+    flex: 0 0 auto;
+    display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; overflow-x: auto;
+    padding: 7px 12px;
+    background: var(--glass-bg-strong);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border-bottom: 1px solid var(--hairline);
+    font-size: 11.5px;
+    z-index: 50;
+  }
+  .review-bar::-webkit-scrollbar { display: none; }
+  .rb-brand {
+    font-weight: 700; letter-spacing: -0.02em; margin-right: 2px;
+    display: flex; align-items: center; gap: 5px; white-space: nowrap;
+  }
+  .rb-dot { width: 8px; height: 8px; border-radius: 99px; background: var(--accent); }
+  .rb-group {
+    display: flex; align-items: center; gap: 2px;
+    padding: 2px; border-radius: 8px;
+    background: var(--seg-track); flex: 0 0 auto;
+  }
+  .rb-btn {
+    border: 0; background: transparent; color: var(--label-2);
+    font: 500 11px/1 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    padding: 5px 7px; border-radius: 6px; cursor: pointer;
+    transition: all 0.16s ease;
+    white-space: nowrap;
+  }
+  .rb-btn:hover { color: var(--label); }
+  .rb-btn.active {
+    background: var(--seg-thumb); color: var(--label);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+  }
+  .rb-chip {
+    border: 1px solid var(--hairline); background: var(--group-bg); color: var(--label-2);
+    font: 500 11px/1 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    padding: 5px 8px; border-radius: 7px; cursor: pointer;
+    transition: all 0.16s ease;
+    display: flex; align-items: center; gap: 4px;
+    white-space: nowrap; flex: 0 0 auto;
+  }
+  .rb-chip.active {
+    background: var(--accent-soft); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  }
+  .rb-spacer { flex: 1 1 auto; min-width: 4px; }
+  .rb-swatch {
+    width: 14px; height: 14px; border-radius: 99px; border: 2px solid transparent; cursor: pointer;
+    transition: transform 0.15s ease; flex: 0 0 auto;
+  }
+  .rb-swatch.active { border-color: var(--label); transform: scale(1.12); }
+  .rb-range { display: flex; align-items: center; gap: 4px; color: var(--label-2); font-size: 10.5px; white-space: nowrap; flex: 0 0 auto; }
+  .rb-range input { width: 46px; accent-color: var(--accent); cursor: pointer; }
+  .rb-copy {
+    background: var(--accent); color: #fff; border: 0; border-radius: 7px;
+    padding: 6px 10px; font: 600 11px/1 -apple-system, sans-serif; cursor: pointer;
+    transition: opacity 0.15s; white-space: nowrap; flex: 0 0 auto;
+  }
+  .rb-copy:hover { opacity: 0.9; }
+
+  /* Center stage holding iPad bezel */
+  .stage {
+    flex: 1 1 auto;
+    display: flex; align-items: center; justify-content: center;
+    padding: 20px; overflow: hidden;
+  }
+  .ipad-frame {
+    position: relative;
+    background: var(--bezel);
+    border-radius: 36px;
+    padding: 12px;
+    box-shadow: var(--bezel-shadow);
+    transition: width 0.35s cubic-bezier(.22,1,.36,1), height 0.35s cubic-bezier(.22,1,.36,1);
+    max-width: 100%; max-height: 100%;
+    aspect-ratio: var(--ipad-ratio, 1194 / 834);
+    height: min(100%, 820px);
+  }
+  .ipad-frame.portrait { --ipad-ratio: 834 / 1194; height: min(100%, 920px); }
+  .ipad-frame.landscape { --ipad-ratio: 1194 / 834; height: min(100%, 760px); }
+  .ipad-frame.compact { --ipad-ratio: 540 / 820; height: min(100%, 860px); }
+
+  .ipad-screen {
+    position: relative; width: 100%; height: 100%;
+    border-radius: 25px; overflow: hidden;
+    background: var(--canvas-bg);
+    display: flex; flex-direction: column;
+  }
+
+  /* iPadOS Status Bar */
+  .status-bar {
+    position: absolute; top: 0; left: 0; right: 0; height: 26px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 20px; font-size: 11.5px; font-weight: 600; color: var(--label);
+    pointer-events: none; z-index: 30;
+  }
+  .status-left, .status-right { display: flex; align-items: center; gap: 6px; }
+  .battery {
+    display: inline-flex; align-items: center; width: 22px; height: 10.5px;
+    border: 1px solid currentColor; border-radius: 3px; padding: 1.5px; opacity: 0.9;
+    position: relative;
+  }
+  .battery::after {
+    content: ""; position: absolute; right: -3px; top: 2.5px;
+    width: 1.5px; height: 4px; border-radius: 0 1px 1px 0; background: currentColor; opacity: 0.6;
+  }
+  .battery-fill { width: 88%; height: 100%; background: currentColor; border-radius: 1.5px; }
+
+  /* Main App Workspace */
+  .app-body {
+    position: relative; flex: 1 1 auto; display: flex; overflow: hidden;
+  }
+
+  /* Left Canvas Pane (Main Plot + optional flush Derivative Pane) */
+  .canvas-column {
+    position: relative; flex: 1 1 auto; min-width: 0;
+    display: flex; flex-direction: column;
+    background: var(--canvas-bg);
+  }
+  .main-plot-wrap {
+    position: relative; flex: 1 1 auto; min-height: 180px; overflow: hidden;
+  }
+  svg.plot-svg {
+    width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair;
+  }
+
+  /* Grouped Tool categories in sidebar (borderless!) */
+  .tool-cat-label {
+    font-size: 11px; font-weight: 600; color: var(--label-2);
+    padding: 8px 16px 2px;
+  }
+
+  /* Sampi-spec floating pills: radius 24px, blur 18px, crisp 0.5px hairline */
+  .glass {
+    background: var(--glass-bg);
+    backdrop-filter: blur(var(--glass-blur));
+    -webkit-backdrop-filter: blur(var(--glass-blur));
+    border: 0.5px solid var(--glass-border);
+    box-shadow: var(--glass-shadow);
+  }
+
+  /* Top Floating Navigation Bar (Whisper-quiet Apple Chrome) */
+  .top-chrome {
+    position: absolute; top: 32px; left: 14px; right: 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    pointer-events: none; z-index: 20;
+  }
+  .top-chrome > * { pointer-events: auto; }
+
+  .pill {
+    height: 40px; border-radius: var(--pill-radius);
+    display: inline-flex; align-items: center; gap: 2px;
+    padding: 0 6px;
+  }
+  /* Top-Left Auto-Collapsing Corner Pill (Sampi §5.1: 4s idle / tap canvas -> circular capsule!) */
+  .doc-pill {
+    padding: 0 12px 0 8px; gap: 8px; cursor: pointer;
+    height: 44px; min-width: 44px; border-radius: 22px;
+    overflow: hidden; white-space: nowrap;
+    transition: width 0.28s cubic-bezier(.22,1,.36,1), padding 0.28s cubic-bezier(.22,1,.36,1), gap 0.28s ease, transform 0.15s ease;
+  }
+  .doc-pill:active { transform: scale(0.92); }
+  .doc-pill .doc-meta, .doc-pill .doc-chev {
+    transition: opacity 0.18s ease, max-width 0.28s cubic-bezier(.22,1,.36,1);
+    max-width: 180px; opacity: 1; overflow: hidden;
+  }
+  .doc-pill.collapsed {
+    padding: 0 9px; gap: 0; width: 44px; justify-content: center;
+  }
+  .doc-pill.collapsed .doc-meta, .doc-pill.collapsed .doc-chev {
+    opacity: 0; max-width: 0; pointer-events: none;
+  }
+  .app-icon {
+    width: 26px; height: 26px; border-radius: 7px;
+    background: linear-gradient(155deg, color-mix(in srgb, var(--accent) 88%, #fff), var(--accent));
+    display: inline-flex; align-items: center; justify-content: center;
+    box-shadow: inset 0 0.5px 0 rgba(255,255,255,0.45), 0 1px 2px rgba(0,0,0,0.14);
+  }
+  .doc-meta { display: flex; flex-direction: column; line-height: 1.08; }
+  .doc-title { font-size: 13px; font-weight: 600; letter-spacing: -0.015em; color: var(--label); }
+  .doc-sub { font-size: 10px; font-weight: 500; color: var(--label-2); margin-top: 1px; }
+
+  .icon-btn {
+    width: 32px; height: 32px; border-radius: 99px; border: 0;
+    background: transparent; color: var(--label);
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; transition: background 0.14s ease, color 0.14s ease, transform 0.12s ease;
+    position: relative;
+  }
+  .icon-btn:hover { background: var(--key-hover); }
+  .icon-btn:active { transform: scale(0.93); }
+  .icon-btn.active { background: var(--accent-soft); color: var(--accent); }
+  .icon-btn.disabled { opacity: 0.3; pointer-events: none; }
+  .icon-btn svg { width: 17px; height: 17px; stroke-width: 1.75; }
+
+  .pill-sep { width: 0.5px; height: 18px; background: var(--hairline); margin: 0 3px; }
+
+  /* Floating Tool Dock (Apple Freeform Style — Top OR Bottom) */
+  .tool-dock {
+    position: absolute; z-index: 22;
+    height: 44px; padding: 0 6px; border-radius: var(--pill-radius);
+    display: flex; align-items: center; gap: 2px;
+    left: 50%; transform: translateX(-50%);
+    transition: top 0.3s ease, bottom 0.3s ease;
+  }
+  .tool-dock.pos-bottom { bottom: 16px; }
+  .tool-dock.pos-top { top: 30px; height: 40px; }
+  .tool-btn {
+    width: 34px; height: 34px; border-radius: 99px; border: 0;
+    background: transparent; color: var(--label-2);
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; transition: all 0.15s ease;
+    position: relative;
+  }
+  .tool-btn:hover { color: var(--label); background: var(--key-hover); }
+  .tool-btn.active {
+    background: var(--accent); color: #fff;
+    box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 40%, transparent);
+  }
+  .tool-btn svg { width: 17px; height: 17px; }
+  .tool-badge {
+    font-size: 11px; font-weight: 600; color: var(--label-2);
+    padding: 0 8px; height: 28px; border-radius: 99px; border: 0; background: transparent;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+  }
+  .tool-badge:hover { background: var(--key-hover); color: var(--label); }
+  .tool-badge.active { background: var(--accent-soft); color: var(--accent); }
+
+  /* Floating Bottom-Left Viewport Mini Capsule */
+  .vp-mini {
+    position: absolute; left: 14px; bottom: 16px; z-index: 19;
+    height: 44px; min-width: 44px; padding: 0 6px; border-radius: 22px;
+    display: flex; align-items: center; gap: 1px;
+    overflow: hidden; white-space: nowrap;
+    transition: width 0.28s cubic-bezier(.22,1,.36,1), padding 0.28s cubic-bezier(.22,1,.36,1), gap 0.28s ease, transform 0.15s ease;
+  }
+  .vp-mini .icon-btn { width: 30px; height: 30px; flex: 0 0 auto; }
+  .vp-mini .icon-btn svg { width: 15px; height: 15px; }
+  .vp-mini .vp-item {
+    display: inline-flex; align-items: center;
+    transition: opacity 0.18s ease, max-width 0.28s cubic-bezier(.22,1,.36,1);
+    max-width: 60px; opacity: 1; overflow: hidden;
+  }
+  .vp-mini .vp-expand-icon {
+    display: none; width: 30px; height: 30px; align-items: center; justify-content: center;
+    border: 0; background: transparent; color: var(--label); cursor: pointer; padding: 0;
+  }
+  .vp-mini.collapsed {
+    width: 44px; padding: 0; justify-content: center; gap: 0;
+  }
+  .vp-mini.collapsed .vp-item {
+    opacity: 0; max-width: 0; pointer-events: none;
+  }
+  .vp-mini.collapsed .vp-expand-icon { display: inline-flex; }
+  .vp-mini:active { transform: scale(0.94); }
+  .vp-zoom-txt {
+    font-size: 11px; font-weight: 600; color: var(--label-2);
+    font-variant-numeric: tabular-nums; padding: 0 5px;
+  }
+  .compact .vp-mini, .portrait .vp-mini { display: none; }
+
+  /* Director Mode Presenter Capsule (Keynote-calm!) */
+  .director-pill {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    bottom: 70px; z-index: 21;
+    min-width: 288px; max-width: calc(100% - 28px);
+    padding: 8px 10px 8px 12px; border-radius: 20px;
+    display: none; align-items: center; gap: 10px;
+    transition: bottom 0.25s ease, top 0.25s ease;
+  }
+  .director-pill.visible { display: flex; }
+  .dir-pos-top .director-pill { bottom: auto; top: 82px; }
+  .dir-dots { display: flex; gap: 5px; align-items: center; }
+  .dir-dot {
+    width: 6px; height: 6px; border-radius: 99px;
+    background: var(--label-3); transition: all 0.2s ease; cursor: pointer; border: 0; padding: 0;
+  }
+  .dir-dot.active { width: 18px; background: var(--accent); }
+  .dir-copy { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .dir-title { font-size: 12px; font-weight: 650; color: var(--label); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dir-sub { font-size: 10.5px; color: var(--label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Flush Derivative Dual Viewport (m11) — zero boxy card clutter! */
+  .deriv-pane {
+    position: relative; flex: 0 0 0px; height: 0;
+    background: var(--deriv-bg);
+    border-top: 0px solid var(--hairline);
+    overflow: hidden;
+    transition: flex-basis 0.3s cubic-bezier(.22,1,.36,1), height 0.3s cubic-bezier(.22,1,.36,1);
+  }
+  .deriv-pane.open {
+    flex: 0 0 186px; height: 186px;
+    border-top-width: 0.75px;
+  }
+  .deriv-grabber {
+    position: absolute; top: 6px; left: 50%; transform: translateX(-50%);
+    width: 34px; height: 4px; border-radius: 99px; background: var(--label-3); opacity: 0.55;
+    pointer-events: none; z-index: 5;
+  }
+  .deriv-badge {
+    position: absolute; top: 10px; left: 14px; z-index: 6;
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 99px;
+    background: var(--deriv-soft);
+    backdrop-filter: blur(12px);
+    font-size: 11.5px; font-weight: 600; color: var(--deriv);
+  }
+  .deriv-badge em { font-family: "New York", "Georgia", serif; font-style: italic; font-weight: 600; }
+  .deriv-readout {
+    position: absolute; top: 10px; right: 12px; z-index: 6;
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums;
+    color: var(--label-2);
+  }
+  .deriv-close {
+    width: 22px; height: 22px; border-radius: 99px; border: 0;
+    background: var(--seg-track); color: var(--label-2);
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+    font-size: 12px; line-height: 1;
+  }
+  .deriv-close:hover { color: var(--label); }
+
+  /* Floating Glass Sidebar Offset — keep full-bleed canvas behind glass, shift HUD controls cleanly left! */
+  .app-body.sb-floating-open .top-chrome { right: 320px; }
+  .app-body.sb-floating-open .tool-dock { left: calc((100% - 310px) / 2); }
+  .app-body.sb-floating-open .director-pill { left: calc((100% - 310px) / 2); max-width: calc(100% - 336px); }
+  .app-body.sb-floating-open .probe-chip { right: 320px; }
+  .app-body.sb-floating-open .deriv-readout { right: 320px; }
+  .app-body.sb-floating-open .deriv-grabber { left: calc((100% - 310px) / 2); }
+  .compact .app-body.sb-floating-open .top-chrome { right: 14px; }
+  .compact .app-body.sb-floating-open .tool-dock,
+  .compact .app-body.sb-floating-open .director-pill,
+  .compact .app-body.sb-floating-open .deriv-grabber { left: 50%; }
+  .compact .app-body.sb-floating-open .deriv-readout { right: 12px; }
+  /* Hide probeChip when directorPill or narrow canvas crowds bottom */
+  .app-body.sb-floating-open .probe-chip { display: none; }
+  .portrait .probe-chip { display: none; }
+  .portrait .app-body.sb-floating-open .vp-mini { display: none; }
+  .app-body.sb-floating-open .vp-mini { left: 12px; bottom: 16px; }
+  .app-body.sb-floating-open .vp-mini .vp-zoom-txt { display: none; }
+  .portrait .tool-dock { height: 42px; }
+  .portrait .app-body.sb-floating-open .tool-dock .tool-btn { width: 31px; height: 31px; }
+
+  /* Floating Live Readout Chip on Canvas */
+  .probe-chip {
+    position: absolute; right: 14px; bottom: 18px; z-index: 18;
+    padding: 6px 11px; border-radius: 14px;
+    font-size: 11px; font-variant-numeric: tabular-nums;
+    color: var(--label-2); display: flex; align-items: center; gap: 8px;
+  }
+  .probe-chip strong { color: var(--label); font-weight: 600; }
+  .compact .probe-chip { display: none; }
+
+  /* Right Sampi Inspector Sidebar (Docked Default — single-layer L1, no border boxes!) */
+  .sidebar-wrap {
+    position: relative; flex: 0 0 296px; width: 296px;
+    display: flex; flex-direction: column;
+    transition: all 0.28s cubic-bezier(.22,1,.36,1);
+    z-index: 25;
+  }
+  .sidebar-wrap.hidden { flex-basis: 0; width: 0; opacity: 0; pointer-events: none; overflow: hidden; }
+  .sidebar-wrap.docked {
+    background: var(--sidebar-bg);
+    border-left: 0.5px solid var(--hairline);
+    padding: 30px 0 0 0;
+  }
+  .sidebar-wrap.floating {
+    position: absolute; top: 34px; right: 12px; bottom: 12px; width: 292px;
+    border-radius: var(--sheet-radius);
+    background: var(--glass-bg);
+    backdrop-filter: blur(var(--glass-blur));
+    -webkit-backdrop-filter: blur(var(--glass-blur));
+    border: 0.5px solid var(--glass-border);
+    box-shadow: var(--glass-shadow-win);
+    overflow: hidden;
+  }
+  .compact .sidebar-wrap.floating { width: calc(100% - 24px); max-width: 310px; }
+
+  .sb-header {
+    flex: 0 0 auto; padding: 10px 14px 6px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .seg {
+    flex: 1 1 auto; display: flex; padding: 2.5px; border-radius: var(--control-radius);
+    background: var(--seg-track);
+  }
+  .seg button {
+    flex: 1 1 0; border: 0; background: transparent; color: var(--label-2);
+    font: 600 12px/1 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    padding: 6px 4px; border-radius: 9.5px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .seg button.active {
+    background: var(--seg-thumb); color: var(--label);
+    box-shadow: 0 1px 2px rgba(15, 23, 41, 0.08);
+  }
+
+  .sb-scroll {
+    flex: 1 1 auto; overflow-y: auto; padding: 2px 0 10px;
+  }
+  .sb-scroll::-webkit-scrollbar { width: 4px; }
+  .sb-scroll::-webkit-scrollbar-thumb { background: var(--label-3); border-radius: 99px; }
+
+  .group-label {
+    font-size: 11px; font-weight: 600; color: var(--label-2);
+    letter-spacing: 0.02em;
+    padding: 10px 16px 4px; display: flex; align-items: center; justify-content: space-between;
+  }
+  /* Borderless flat section — NO outer card outline per user request! */
+  .group-card {
+    background: transparent;
+    border-radius: 0;
+    border: 0;
+    overflow: visible;
+    margin-bottom: 4px;
+  }
+
+  /* Slider Row (borderless, crisp bottom hairline) */
+  .slider-row {
+    padding: 6px 16px 10px; display: flex; flex-direction: column; gap: 6px;
+    border-bottom: 0.5px solid var(--hairline);
+  }
+  .slider-top { display: flex; align-items: center; justify-content: space-between; }
+  .slider-name {
+    font-family: "New York", "Georgia", serif; font-style: italic;
+    font-size: 15px; font-weight: 600; color: var(--label);
+  }
+  .slider-val {
+    font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+    color: var(--accent-text);
+  }
+  .slider-ctrl { display: flex; align-items: center; gap: 8px; }
+  .play-btn {
+    width: 24px; height: 24px; border-radius: 99px; border: 0;
+    background: var(--accent-soft); color: var(--accent); font-size: 10px;
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+    flex: 0 0 auto;
+  }
+  .slider-ctrl input[type="range"] {
+    flex: 1 1 auto; accent-color: var(--accent); height: 4px; cursor: pointer;
+  }
+
+  /* Borderless Algebra Object Row (no card outline, clean physical 0.5px hairline!) */
+  .obj-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 16px;
+    position: relative; cursor: pointer;
+    transition: background 0.12s ease, opacity 0.2s ease;
+  }
+  .obj-row + .obj-row::before {
+    content: ""; position: absolute; left: 40px; right: 16px; top: 0;
+    height: 0.5px; background: var(--hairline);
+  }
+  .obj-row:hover { background: var(--key-hover); }
+  .obj-row.selected { background: var(--accent-soft); }
+  .obj-row.muted { opacity: 0.45; }
+  .obj-dot {
+    width: 14px; height: 14px; border-radius: 99px; flex: 0 0 auto;
+    border: 2px solid currentColor; background: currentColor;
+    cursor: pointer; transition: transform 0.12s ease, background 0.15s ease;
+    padding: 0;
+  }
+  .obj-dot.hollow { background: transparent; }
+  .obj-dot:hover { transform: scale(1.12); }
+  .obj-main { flex: 1 1 auto; min-width: 0; }
+  .obj-title {
+    font-size: 13px; font-weight: 500; color: var(--label); line-height: 1.25;
+    display: flex; align-items: center; gap: 5px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .obj-title.math { font-family: "New York", "Georgia", serif; font-style: italic; font-size: 14.5px; font-weight: 500; }
+  .obj-sub {
+    font-size: 11px; color: var(--label-2); font-variant-numeric: tabular-nums;
+    margin-top: 1.5px; display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+  }
+  .exact-pill {
+    font-size: 10.5px; font-weight: 600;
+    color: var(--deriv); background: var(--deriv-soft);
+    padding: 0.5px 5px; border-radius: 5px;
+  }
+  .layer-pill {
+    font-size: 10px; font-weight: 600;
+    color: var(--label-2); background: var(--seg-track);
+    padding: 0.5px 5px; border-radius: 4px;
+  }
+  .obj-more {
+    opacity: 0; width: 24px; height: 24px; border-radius: 99px; border: 0;
+    background: transparent; color: var(--label-2); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: opacity 0.15s ease;
+  }
+  .obj-row:hover .obj-more, .obj-row.selected .obj-more { opacity: 1; }
+
+  /* Borderless Compact Tools Grid (4 cols, smaller icons, ZERO outlines!) */
+  .tool-grid {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px;
+    padding: 2px 10px 8px;
+  }
+  .tool-tile {
+    background: transparent; border: 0;
+    border-radius: 10px; padding: 7px 2px; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+    font-size: 10.5px; font-weight: 500; color: var(--label-2);
+    transition: color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+  }
+  .tool-tile:hover { background: var(--key-hover); color: var(--accent); }
+  .tool-tile:active { transform: scale(0.94); }
+  .tool-tile.active {
+    background: var(--accent-soft); color: var(--accent); font-weight: 600;
+  }
+  .tool-tile svg { width: 17px; height: 17px; stroke-width: 1.7; }
+
+  /* Composer Input (Sampi control radius 12px!) */
+  .composer {
+    flex: 0 0 auto; padding: 8px 14px;
+    border-top: 0.5px solid var(--hairline);
+  }
+  .composer-box {
+    height: 36px; border-radius: var(--search-radius);
+    background: var(--input-bg);
+    display: flex; align-items: center; padding: 0 4px 0 12px; gap: 6px;
+  }
+  .composer-box input {
+    flex: 1 1 auto; border: 0; background: transparent; outline: none;
+    color: var(--label); font: 400 13px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    user-select: text;
+  }
+  .composer-box input::placeholder { color: var(--label-3); }
+  .send-btn {
+    width: 28px; height: 28px; border-radius: 8px; border: 0;
+    background: var(--accent); color: #fff;
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; flex: 0 0 auto; transition: transform 0.12s ease;
+  }
+  .send-btn:active { transform: scale(0.92); }
+
+  /* Apple Calculator-Inspired Math Keypad */
+  .keypad-wrap {
+    flex: 0 0 auto; padding: 4px 10px 10px;
+    transition: all 0.25s ease; overflow: hidden;
+  }
+  .keypad-wrap.collapsed { display: none; }
+  .kp-tabs {
+    display: flex; align-items: center; gap: 4px; margin-bottom: 6px; padding: 0 2px;
+  }
+  .kp-tab {
+    border: 0; background: transparent; color: var(--label-2);
+    font: 600 11.5px -apple-system, sans-serif;
+    padding: 4px 9px; border-radius: 99px; cursor: pointer;
+  }
+  .kp-tab.active { background: var(--accent-soft); color: var(--accent); }
+  .kp-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; }
+  .kp-key {
+    height: 36px; border-radius: var(--key-radius); border: 0;
+    background: var(--key-bg); color: var(--label);
+    font: 500 15px -apple-system, "New York", serif;
+    box-shadow: 0 1px 1.5px rgba(0,0,0,0.06);
+    cursor: pointer; transition: transform 0.08s ease, background 0.1s ease;
+  }
+  .kp-key.fn { background: var(--key-fn-bg); font-size: 13.5px; }
+  .kp-key.math { font-family: "New York", "Georgia", serif; font-style: italic; }
+  .kp-key.enter { background: var(--accent); color: #fff; font-weight: 600; }
+  .kp-key:active { transform: scale(0.94); filter: brightness(0.95); }
+
+  .toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(20px);
+    padding: 9px 16px; border-radius: 99px;
+    background: #1C1C1E; color: #fff; font-size: 12.5px; font-weight: 500;
+    opacity: 0; pointer-events: none; transition: all 0.22s ease; z-index: 99;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* Hide Elements by Review State */
+  .sidebar-wrap.floating ~ .main-col-spacer { display: none; }
+</style>
+</head>
+<body>
+<div class="studio">
+  <!-- Interactive Review Toolbar -->
+  <div class="review-bar">
+    <div class="rb-brand"><span class="rb-dot"></span>SampiMath 设计评审</div>
+
+    <div class="rb-group" title="外观模式">
+      <button class="rb-btn active" data-theme-btn="light">浅色</button>
+      <button class="rb-btn" data-theme-btn="dark">深色</button>
+    </div>
+
+    <div class="rb-group" title="工具栏布局">
+      <button class="rb-btn active" data-dockpos="bottom">底部工具栏</button>
+      <button class="rb-btn" data-dockpos="top">顶部工具栏</button>
+    </div>
+
+    <div class="rb-group" title="侧栏形态">
+      <button class="rb-btn" data-sbstyle="floating">悬浮玻璃</button>
+      <button class="rb-btn active" data-sbstyle="docked">贴边分栏</button>
+    </div>
+
+    <div class="rb-group" title="设备视口">
+      <button class="rb-btn active" data-device="landscape">横屏</button>
+      <button class="rb-btn" data-device="portrait">竖屏</button>
+      <button class="rb-btn" data-device="compact">分屏</button>
+    </div>
+
+    <button class="rb-chip active" data-toggle="sidebar">侧栏</button>
+    <button class="rb-chip active" data-toggle="dual">导数双视口</button>
+    <button class="rb-chip active" data-toggle="director">导演模式</button>
+    <button class="rb-chip active" data-toggle="exact">精确值</button>
+    <button class="rb-chip" data-toggle="ghost">草图淡化</button>
+    <button class="rb-chip" data-toggle="cornersCollapsed">角标收圆</button>
+    <button class="rb-chip active" data-toggle="keypad">键盘</button>
+
+    <div class="rb-spacer"></div>
+
+    <div style="display:flex;gap:5px;align-items:center" title="主题强调色">
+      <span class="rb-swatch active" style="background:#007AFF" data-accent="#007AFF"></span>
+      <span class="rb-swatch" style="background:#5856D6" data-accent="#5856D6"></span>
+      <span class="rb-swatch" style="background:#0D9488" data-accent="#0D9488"></span>
+      <span class="rb-swatch" style="background:#3A3A3C" data-accent="#3A3A3C"></span>
+    </div>
+
+    <label class="rb-range">圆角 <input type="range" id="optRadius" min="10" max="28" value="24"></label>
+    <label class="rb-range">模糊 <input type="range" id="optBlur" min="8" max="44" value="18"></label>
+    <button class="rb-copy" id="copyTokens">复制参数</button>
+  </div>
+
+  <!-- iPad Stage -->
+  <div class="stage">
+    <div class="ipad-frame landscape" id="ipadFrame">
+      <div class="ipad-screen" id="ipadScreen">
+        <!-- iPadOS Status Bar -->
+        <div class="status-bar">
+          <div class="status-left">
+            <span>09:41</span>
+            <span style="opacity:.55;font-weight:500">1月1日周五</span>
+          </div>
+          <div class="status-right">
+            <svg width="14" height="10" viewBox="0 0 16 12" fill="currentColor"><path d="M8 9.8a1.4 1.4 0 100 2.8 1.4 1.4 0 000-2.8zm-3.2-2.5a4.8 4.8 0 016.4 0l1.1-1.2a6.4 6.4 0 00-8.6 0l1.1 1.2zm-2.8-2.8a8.8 8.8 0 0112 0l1.1-1.2a10.4 10.4 0 00-14.2 0L2 4.5z"/></svg>
+            <span style="font-size:10.5px">100%</span>
+            <span class="battery"><span class="battery-fill"></span></span>
+          </div>
+        </div>
+
+        <div class="app-body" id="appBody">
+          <!-- Main Plot Column -->
+          <div class="canvas-column" id="canvasCol">
+            <div class="main-plot-wrap" id="mainPlotWrap">
+              <svg class="plot-svg" id="mainSvg"></svg>
+
+              <!-- Quiet Top Chrome -->
+              <div class="top-chrome" id="topChrome">
+                <div class="pill doc-pill glass" id="docPill" title="文件、草图图层、导演模式、示例">
+                  <span class="app-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round">
+                      <path d="M4 18L12 5l8 13H4z"/>
+                    </svg>
+                  </span>
+                  <div class="doc-meta">
+                    <span class="doc-title">二次函数与圆</span>
+                    <span class="doc-sub" id="docSub">正式层 · 精确符号值</span>
+                  </div>
+                  <svg class="doc-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" opacity="0.5"><path d="M6 9l6 6 6-6"/></svg>
+                </div>
+
+                <div class="pill glass" id="rightActions">
+                  <button class="icon-btn" title="撤销">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/></svg>
+                  </button>
+                  <button class="icon-btn disabled" title="重做">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 000 12h3"/></svg>
+                  </button>
+                  <span class="pill-sep"></span>
+                  <button class="icon-btn" title="导出与分享">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M8 7l4-4 4 4"/><path d="M5 13v6a2 2 0 002 2h10a2 2 0 002-2v-6"/></svg>
+                  </button>
+                  <button class="icon-btn active" id="sbToggleBtn" title="显示或隐藏侧栏">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Director Mode Presenter Pill -->
+              <div class="director-pill glass visible" id="directorPill">
+                <button class="icon-btn" id="dirPrev" style="width:28px;height:28px" title="上一步">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M15 18l-6-6 6-6"/></svg>
+                </button>
+                <div class="dir-copy">
+                  <div class="dir-title" id="dirTitle">1 / 3 · 建立基准函数</div>
+                  <div class="dir-sub" id="dirSub">展示 y = ax² 与水平线 y = 1 及交点</div>
+                </div>
+                <div class="dir-dots" id="dirDots">
+                  <button class="dir-dot active" data-beat="0"></button>
+                  <button class="dir-dot" data-beat="1"></button>
+                  <button class="dir-dot" data-beat="2"></button>
+                </div>
+                <button class="icon-btn" id="dirNext" style="width:28px;height:28px" title="下一步">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 18l6-6-6-6"/></svg>
+                </button>
+                <button class="deriv-close" id="dirClose" title="退出导演模式">×</button>
+              </div>
+
+              <!-- Floating Viewport Mini Capsule (Bottom Left — auto-collapses to circle!) -->
+              <div class="vp-mini glass" id="vpMini">
+                <button class="vp-expand-icon" id="vpExpandBtn" title="展开视口控制">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.8"/></svg>
+                </button>
+                <span class="vp-item"><button class="icon-btn active" id="btnGrid" title="网格">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></svg>
+                </button></span>
+                <span class="vp-item"><button class="icon-btn" id="btnZoomOut" title="缩小">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>
+                </button></span>
+                <span class="vp-item"><span class="vp-zoom-txt" id="zoomTxt">100%</span></span>
+                <span class="vp-item"><button class="icon-btn" id="btnZoomIn" title="放大">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                </button></span>
+                <span class="vp-item"><button class="icon-btn" id="btnHome" title="回到原点">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+                </button></span>
+                <span class="vp-item"><button class="icon-btn" id="vpCollapseBtn" title="收起为圆胶囊">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M15 18l-6-6 6-6"/></svg>
+                </button></span>
+              </div>
+
+              <!-- Floating Tool Dock (Apple Freeform Style) -->
+              <div class="tool-dock glass pos-bottom" id="toolDock">
+                <button class="tool-btn active" title="选择与移动">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M5 3l14 8-6.5 1.8L9.5 19 5 3z"/></svg>
+                </button>
+                <button class="tool-btn" title="点（自动吸附）">
+                  <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="4"/></svg>
+                </button>
+                <button class="tool-btn" title="线段与直线">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="6" r="2.2"/><path d="M7.6 16.4l8.8-8.8"/></svg>
+                </button>
+                <button class="tool-btn" title="圆与圆锥曲线">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/></svg>
+                </button>
+                <button class="tool-btn" title="多边形">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 4l8 6-3 9H7l-3-9 8-6z"/></svg>
+                </button>
+                <button class="tool-btn" title="测量与微积分">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 17c4-10 12-10 16 0"/><line x1="7" y1="8" x2="17" y2="14"/></svg>
+                </button>
+                <span class="pill-sep"></span>
+                <button class="tool-badge" id="layerChip" title="切换绘制图层">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 12l10 5 10-5"/><path d="M2 17l10 5 10-5"/></svg>
+                  <span id="layerChipTxt">正式</span>
+                </button>
+              </div>
+
+              <!-- Live Cursor Readout -->
+              <div class="probe-chip glass" id="probeChip">
+                <span>x = <strong id="probeX">1.50</strong></span>
+                <span>f = <strong id="probeY">2.25</strong></span>
+                <span>f′ = <strong id="probeDy" style="color:var(--deriv)">3.00</strong></span>
+              </div>
+            </div>
+
+            <!-- Flush Synchronized Derivative Pane (m11) -->
+            <div class="deriv-pane open" id="derivPane">
+              <div class="deriv-grabber"></div>
+              <div class="deriv-badge">
+                <em>f₁′(x)</em>
+                <span id="derivFormula">= 2x</span>
+              </div>
+              <div class="deriv-readout">
+                <span id="derivCursorTxt">悬停或拖动联动查看导数</span>
+                <button class="deriv-close" id="derivCloseBtn" title="关闭导数双视口">×</button>
+              </div>
+              <svg class="plot-svg" id="derivSvg"></svg>
+            </div>
+          </div>
+
+          <!-- Sampi Inspector Sidebar -->
+          <aside class="sidebar-wrap docked" id="sidebar">
+            <div class="sb-header">
+              <div class="seg" id="sbTabs">
+                <button class="active" data-tab="algebra">代数</button>
+                <button data-tab="tools">工具</button>
+                <button data-tab="layers">图层</button>
+              </div>
+            </div>
+
+            <div class="sb-scroll" id="sbContent"></div>
+
+            <div class="composer">
+              <div class="composer-box">
+                <input type="text" id="exprInput" placeholder="输入函数或指令，如 y = sin(x)">
+                <button class="send-btn" id="sendExpr" title="添加">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="keypad-wrap" id="keypadWrap">
+              <div class="kp-tabs">
+                <button class="kp-tab active">123</button>
+                <button class="kp-tab">f(x)</button>
+                <button class="kp-tab">ABC</button>
+                <button class="kp-tab">#&¬</button>
+                <span style="flex:1"></span>
+                <button class="kp-tab" id="hideKpBtn">收起 ⌄</button>
+              </div>
+              <div class="kp-grid">
+                <button class="kp-key fn math">x</button>
+                <button class="kp-key fn math">y</button>
+                <button class="kp-key fn math">π</button>
+                <button class="kp-key">7</button>
+                <button class="kp-key">8</button>
+
+                <button class="kp-key fn">x²</button>
+                <button class="kp-key fn">xⁿ</button>
+                <button class="kp-key fn">√</button>
+                <button class="kp-key">4</button>
+                <button class="kp-key">5</button>
+
+                <button class="kp-key fn">|x|</button>
+                <button class="kp-key fn">(</button>
+                <button class="kp-key fn">)</button>
+                <button class="kp-key">1</button>
+                <button class="kp-key">2</button>
+
+                <button class="kp-key fn">+</button>
+                <button class="kp-key fn">−</button>
+                <button class="kp-key fn">×</button>
+                <button class="kp-key">0</button>
+                <button class="kp-key">.</button>
+
+                <button class="kp-key fn">=</button>
+                <button class="kp-key fn">,</button>
+                <button class="kp-key fn">⌫</button>
+                <button class="kp-key fn">÷</button>
+                <button class="kp-key enter">↵</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast">已复制设计参数</div>
+
+<script>
+const state = {
+  theme: 'light',
+  dockPos: 'bottom',
+  sbStyle: 'docked',
+  device: 'landscape',
+  sidebar: true,
+  dual: true,
+  director: true,
+  exact: true,
+  ghost: false,
+  cornersCollapsed: false,
+  keypad: true,
+  tab: 'algebra',
+  accent: '#007AFF',
+  radius: 24,
+  blur: 18,
+  a: 1.0,
+  playing: false,
+  beat: 0,
+  showGrid: true,
+  zoom: 52,
+  cursorX: 1.5,
+  selected: 'n2',
+  hidden: new Set(),
+  drawLayer: 'formal'
+};
+
+const beats = [
+  { title: '1 / 3 · 建立基准函数', sub: '展示 y = ax² 与水平线 y = 1 及交点 A、B', show: new Set(['f0','f1','n0','n1','n2']) },
+  { title: '2 / 3 · 添加几何构造', sub: '引入线段 DE 与辅助构造线', show: new Set(['f0','f1','n0','n1','n2','n3','n4','n5']) },
+  { title: '3 / 3 · 完成圆与动点', sub: '展示圆 c 及其上可沿轨迹运动的动点 H', show: new Set(['f0','f1','n0','n1','n2','n3','n4','n5','n6','n7','n8','n9']) }
+];
+
+const fmt = (v) => (Math.abs(v) < 1e-9 ? '0' : Number(v.toFixed(2)).toString());
+const exactSqrtInv = (a) => {
+  if (Math.abs(a - 1) < 1e-6) return '1';
+  if (Math.abs(a - 0.5) < 1e-6) return '√2';
+  if (Math.abs(a - 2) < 1e-6) return '√2/2';
+  if (Math.abs(a - 0.25) < 1e-6) return '2';
+  return '';
+};
+const toast = (msg) => {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 1800);
+};
+
+function isVisible(key) {
+  if (state.hidden.has(key)) return false;
+  if (!state.director) return true;
+  return beats[state.beat].show.has(key);
+}
+
+function objOpacity(key, isConstr = false) {
+  if (state.hidden.has(key)) return 0;
+  if (isConstr && state.ghost) return 0.24;
+  if (state.director && !beats[state.beat].show.has(key)) return 0.0;
+  return 1;
+}
+
+/* Render Main & Derivative SVGs */
+function renderPlots() {
+  const mainSvg = document.getElementById('mainSvg');
+  const derivSvg = document.getElementById('derivSvg');
+  const mr = mainSvg.getBoundingClientRect();
+  const dr = derivSvg.getBoundingClientRect();
+  if (mr.width < 10 || mr.height < 10) return;
+
+  const w = mr.width, h = mr.height, z = state.zoom;
+  const cxOffset = (state.sbStyle === 'floating' && state.sidebar && state.device !== 'compact') ? 155 : 0;
+  const cx = 0, cy = 0.8;
+  const toX = (x) => (x - cx) * z + (w - cxOffset * 2) * 0.5;
+  const toY = (y) => (cy - y) * z + h * 0.5;
+
+  const xMin = cx - ((w - cxOffset * 2) * 0.5) / z;
+  const xMax = cx + (w - (w - cxOffset * 2) * 0.5) / z;
+  const yMin = cy - h / (2 * z), yMax = cy + h / (2 * z);
+
+  let s = '';
+  // Grid
+  if (state.showGrid) {
+    for (let x = Math.ceil(xMin); x <= Math.floor(xMax); x++) {
+      const px = toX(x);
+      s += `<line x1="${px}" y1="0" x2="${px}" y2="${h}" stroke="var(--grid-major)" stroke-width="0.75"/>`;
+    }
+    for (let y = Math.ceil(yMin); y <= Math.floor(yMax); y++) {
+      const py = toY(y);
+      s += `<line x1="0" y1="${py}" x2="${w}" y2="${py}" stroke="var(--grid-major)" stroke-width="0.75"/>`;
+    }
+  }
+  // Axes
+  const ox = toX(0), oy = toY(0);
+  s += `<line x1="${ox}" y1="0" x2="${ox}" y2="${h}" stroke="var(--axis)" stroke-width="1.2"/>`;
+  s += `<line x1="0" y1="${oy}" x2="${w}" y2="${oy}" stroke="var(--axis)" stroke-width="1.2"/>`;
+  // Ticks
+  for (let x = Math.ceil(xMin); x <= Math.floor(xMax); x++) {
+    if (x === 0) continue;
+    s += `<text x="${toX(x)}" y="${Math.min(h - 6, Math.max(14, oy + 14))}" fill="var(--tick)" font-size="10.5" font-weight="500" text-anchor="middle">${x}</text>`;
+  }
+  for (let y = Math.ceil(yMin); y <= Math.floor(yMax); y++) {
+    if (y === 0) continue;
+    s += `<text x="${Math.min(w - 10, Math.max(12, ox - 8))}" y="${toY(y) + 3.5}" fill="var(--tick)" font-size="10.5" font-weight="500" text-anchor="end">${y}</text>`;
+  }
+
+  // Construction aux circle (dashed sketch layer)
+  if (!state.hidden.has('aux')) {
+    const op = state.ghost ? 0.25 : 0.6;
+    s += `<circle cx="${toX(0)}" cy="${toY(0)}" r="${2 * z}" fill="none" stroke="var(--label-2)" stroke-width="1.2" stroke-dasharray="5 4" opacity="${op}"/>`;
+    s += `<line x1="${toX(-5)}" y1="${toY(5)}" x2="${toX(5)}" y2="${toY(-5)}" stroke="var(--label-2)" stroke-width="1.1" stroke-dasharray="5 4" opacity="${op * 0.7}"/>`;
+  }
+
+  // Crosshair line synced with derivative pane
+  if (state.cursorX != null && isFinite(state.cursorX)) {
+    const px = toX(state.cursorX);
+    s += `<line x1="${px}" y1="0" x2="${px}" y2="${h}" stroke="var(--orange)" stroke-width="1" stroke-dasharray="4 4" opacity="0.65"/>`;
+  }
+
+  // Parabola y = a x^2
+  if (objOpacity('f0') > 0) {
+    let d = '';
+    for (let i = 0; i <= 220; i++) {
+      const x = xMin + (xMax - xMin) * (i / 220);
+      const y = state.a * x * x;
+      d += (i === 0 ? 'M' : 'L') + toX(x).toFixed(2) + ',' + toY(y).toFixed(2);
+    }
+    s += `<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>`;
+  }
+
+  // Line y = 1
+  if (objOpacity('f1') > 0) {
+    s += `<line x1="0" y1="${toY(1)}" x2="${w}" y2="${toY(1)}" stroke="var(--rose)" stroke-width="2.1"/>`;
+  }
+
+  // Segment DE (beat 2+)
+  if (objOpacity('n5') > 0) {
+    s += `<line x1="${toX(-4)}" y1="${toY(-2)}" x2="${toX(1)}" y2="${toY(-3)}" stroke="#334155" stroke-width="2.2" stroke-linecap="round"/>`;
+  }
+
+  // Circle c centered at (3,-2), r=1 (beat 3+)
+  if (objOpacity('n8') > 0) {
+    s += `<circle cx="${toX(3)}" cy="${toY(-2)}" r="${z}" fill="color-mix(in srgb, var(--accent) 6%, transparent)" stroke="#1E3A5F" stroke-width="2"/>`;
+  }
+
+  // Points
+  const pt = (x, y, label, color, hollow = false, selected = false) => {
+    const px = toX(x), py = toY(y);
+    let out = '';
+    if (selected) out += `<circle cx="${px}" cy="${py}" r="11" fill="var(--accent-soft)"/>`;
+    out += `<circle cx="${px}" cy="${py}" r="${hollow ? 5.2 : 4.8}" fill="${hollow ? 'var(--canvas-bg)' : color}" stroke="${hollow ? color : 'var(--canvas-bg)'}" stroke-width="${hollow ? 2.4 : 1.5}"/>`;
+    out += `<text x="${px + 8}" y="${py - 8}" fill="var(--label)" font-size="12.5" font-weight="600">${label}</text>`;
+    return out;
+  };
+
+  if (state.a > 0 && objOpacity('n0') > 0) {
+    const rx = 1 / Math.sqrt(state.a);
+    s += pt(-rx, 1, 'A', 'var(--orange)');
+    s += pt(rx, 1, 'B', 'var(--orange)');
+  }
+  if (objOpacity('n2') > 0) {
+    const cxPt = state.cursorX ?? 1.5;
+    s += pt(cxPt, state.a * cxPt * cxPt, 'C', 'var(--green)', true, state.selected === 'n2');
+  }
+  if (objOpacity('n3') > 0) {
+    s += pt(-4, -2, 'D', 'var(--accent)');
+    s += pt(1, -3, 'E', 'var(--accent)');
+  }
+  if (objOpacity('n6') > 0) {
+    s += pt(3, -2, 'F', 'var(--accent)');
+    s += pt(4, -2, 'G', 'var(--accent)');
+    s += pt(3, -1, 'H', 'var(--green)', true);
+  }
+  mainSvg.innerHTML = s;
+
+  // Derivative SVG (Synced x-axis & zoom!)
+  if (state.dual && dr.width > 10 && dr.height > 10) {
+    const dw = dr.width, dh = dr.height;
+    const dtoX = (x) => (x - cx) * z + (dw - cxOffset * 2) * 0.5;
+    const dtoY = (y) => (0 - y) * (z * 0.72) + dh * 0.54;
+    let ds = '';
+    if (state.showGrid) {
+      for (let x = Math.ceil(xMin); x <= Math.floor(xMax); x++) {
+        const px = dtoX(x);
+        ds += `<line x1="${px}" y1="0" x2="${px}" y2="${dh}" stroke="var(--grid-major)" stroke-width="0.7"/>`;
+      }
+      for (let y = -4; y <= 4; y += 2) {
+        const py = dtoY(y);
+        ds += `<line x1="0" y1="${py}" x2="${dw}" y2="${py}" stroke="var(--grid-minor)" stroke-width="0.7"/>`;
+      }
+    }
+    ds += `<line x1="${dtoX(0)}" y1="0" x2="${dtoX(0)}" y2="${dh}" stroke="var(--axis)" stroke-width="1"/>`;
+    ds += `<line x1="0" y1="${dtoY(0)}" x2="${dw}" y2="${dtoY(0)}" stroke="var(--axis)" stroke-width="1"/>`;
+
+    // f'(x) = 2*a*x
+    const yL = 2 * state.a * xMin, yR = 2 * state.a * xMax;
+    ds += `<line x1="${dtoX(xMin)}" y1="${dtoY(yL)}" x2="${dtoX(xMax)}" y2="${dtoY(yR)}" stroke="var(--deriv)" stroke-width="2.3" stroke-linecap="round"/>`;
+
+    // Synced cursor dot
+    const kx = state.cursorX ?? 1.5;
+    const kdy = 2 * state.a * kx;
+    ds += `<line x1="${dtoX(kx)}" y1="0" x2="${dtoX(kx)}" y2="${dh}" stroke="var(--orange)" stroke-width="1" stroke-dasharray="4 4" opacity="0.7"/>`;
+    ds += `<circle cx="${dtoX(kx)}" cy="${dtoY(kdy)}" r="5" fill="var(--canvas-bg)" stroke="var(--orange)" stroke-width="2.3"/>`;
+    derivSvg.innerHTML = ds;
+
+    document.getElementById('derivFormula').textContent = state.a === 1 ? '= 2x' : `= ${fmt(2 * state.a)}x`;
+    document.getElementById('derivCursorTxt').textContent = `x = ${kx.toFixed(2)}   f′(x) = ${kdy.toFixed(2)}`;
+  }
+
+  // Update live probe chip
+  const px = state.cursorX ?? 1.5;
+  document.getElementById('probeX').textContent = px.toFixed(2);
+  document.getElementById('probeY').textContent = (state.a * px * px).toFixed(2);
+  document.getElementById('probeDy').textContent = (2 * state.a * px).toFixed(2);
+  document.getElementById('zoomTxt').textContent = `${Math.round(state.zoom / 52 * 100)}%`;
+}
+
+/* Render Sidebar Content */
+function renderSidebar() {
+  const host = document.getElementById('sbContent');
+  if (state.tab === 'algebra') {
+    const rx = state.a > 0 ? 1 / Math.sqrt(state.a) : null;
+    const ex = exactSqrtInv(state.a);
+    const items = [
+      { key: 'f0', title: `y = ${state.a === 1 ? '' : fmt(state.a)}x²`, math: true, color: 'var(--accent)', sub: state.exact ? `f′ = ${state.a === 1 ? '2x' : fmt(2*state.a)+'x'}` : '二次函数' },
+      { key: 'f1', title: 'y = 1', math: true, color: 'var(--rose)', sub: state.exact ? 'f′ = 0' : '常函数' },
+      ...(rx ? [
+        { key: 'n0', title: `A = (-${fmt(rx)}, 1)`, color: 'var(--orange)', sub: '交点', exact: ex ? `(-${ex}, 1)` : '' },
+        { key: 'n1', title: `B = (${fmt(rx)}, 1)`, color: 'var(--orange)', sub: '交点', exact: ex ? `(${ex}, 1)` : '' },
+      ] : []),
+      { key: 'n2', title: `C = (${(state.cursorX??1.5).toFixed(2)}, ${(state.a*(state.cursorX??1.5)**2).toFixed(2)})`, color: 'var(--green)', sub: '曲线动点', exact: Math.abs(state.a - 1) < 1e-6 && Math.abs((state.cursorX??1.5) - 1.5) < 0.02 ? '(3/2, 9/4)' : '', hollow: true },
+      { key: 'n5', title: '线段 DE · 长度 5.10', color: '#334155', sub: 'x + 5y = -14' },
+      { key: 'n8', title: '圆 c · r = 1', color: '#1E3A5F', sub: '(x − 3)² + (y + 2)² = 1' },
+      { key: 'aux', title: '辅助圆 · r = 2', color: '#64748B', sub: '草图构造层', constr: true },
+    ];
+    host.innerHTML = `
+      <div class="group-label"><span>参数</span></div>
+      <div class="group-card">
+        <div class="slider-row">
+          <div class="slider-top">
+            <span class="slider-name">a</span>
+            <span class="slider-val">${state.a.toFixed(2)}</span>
+          </div>
+          <div class="slider-ctrl">
+            <button class="play-btn" id="playParamBtn" title="播放动画">${state.playing ? '❚❚' : '▶'}</button>
+            <input type="range" id="paramA" min="-2" max="3" step="0.05" value="${state.a}">
+          </div>
+        </div>
+      </div>
+      <div class="group-label"><span>对象 · ${items.length}</span><span style="opacity:.7">点击圆点显隐</span></div>
+      <div class="group-card">
+        ${items.map(it => {
+          const hid = state.hidden.has(it.key);
+          const muted = hid || (state.director && !it.constr && !beats[state.beat].show.has(it.key));
+          return `
+            <div class="obj-row ${state.selected === it.key ? 'selected' : ''} ${muted ? 'muted' : ''}" data-key="${it.key}">
+              <button class="obj-dot ${hid || it.hollow ? 'hollow' : ''}" style="color:${it.color}" data-eye="${it.key}" title="显示/隐藏"></button>
+              <div class="obj-main">
+                <div class="obj-title ${it.math ? 'math' : ''}">${it.title}</div>
+                <div class="obj-sub">
+                  <span>${it.sub}</span>
+                  ${state.exact && it.exact ? `<span class="exact-pill">= ${it.exact}</span>` : ''}
+                  ${it.constr ? `<span class="layer-pill">草图</span>` : ''}
+                </div>
+              </div>
+              <button class="obj-more" title="更多选项">⋯</button>
+            </div>`;
+        }).join('')}
+      </div>
+    `;
+    document.getElementById('paramA').addEventListener('input', (e) => {
+      state.a = parseFloat(e.target.value);
+      renderPlots();
+      document.querySelector('.slider-val').textContent = state.a.toFixed(2);
+    });
+    document.getElementById('playParamBtn').addEventListener('click', togglePlay);
+    host.querySelectorAll('[data-eye]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const k = btn.dataset.eye;
+        state.hidden.has(k) ? state.hidden.delete(k) : state.hidden.add(k);
+        renderSidebar(); renderPlots();
+      });
+    });
+    host.querySelectorAll('.obj-row').forEach(row => {
+      row.addEventListener('click', () => { state.selected = row.dataset.key; renderSidebar(); renderPlots(); });
+    });
+  } else if (state.tab === 'tools') {
+    const groups = [
+      ['基础', [
+        ['移动', 'M5 3l14 8-6.5 1.8L9.5 19 5 3z', true],
+        ['点', 'M12 12m-3.2 0a3.2 3.2 0 106.4 0a3.2 3.2 0 10-6.4 0', false],
+        ['交点', 'M6 18L18 6M6 6l12 12', false],
+        ['中点', 'M4 12h16M12 12m-2.5 0a2.5 2.5 0 105 0a2.5 2.5 0 10-5 0', false],
+      ]],
+      ['线与几何', [
+        ['线段', 'M6 18L18 6', false],
+        ['直线', 'M3 19L21 5', false],
+        ['射线', 'M5 17L20 6', false],
+        ['向量', 'M5 17L19 7M14 6l5 1-1 5', false],
+        ['垂线', 'M4 18h16M12 18V5', false],
+        ['平行', 'M4 16L18 6M6 20L20 10', false],
+        ['中垂', 'M4 12h16M12 4v16', false],
+        ['角平', 'M4 18L20 18M4 18L17 5M4 18L19 11', false],
+      ]],
+      ['圆与曲线', [
+        ['圆', 'M12 12m-6.5 0a6.5 6.5 0 1013 0a6.5 6.5 0 10-13 0', false],
+        ['圆弧', 'M5 16a7 7 0 0114 0', false],
+        ['椭圆', 'M12 12m-7.5 0a7.5 4.6 0 1015 0a7.5 4.6 0 10-15 0', false],
+        ['多边形', 'M12 4l7.5 5.5-2.8 8.5H7.3L4.5 9.5z', false],
+      ]],
+      ['测量与分析', [
+        ['角度', 'M5 18h14M5 18L15 6', false],
+        ['距离', 'M4 12h16M4 9v6M20 9v6', false],
+        ['切线', 'M4 17c4-10 12-10 16 0M6 12l12-4', false],
+        ['积分', 'M5 19h14M6 19c2-12 10-12 12 0', false],
+      ]],
+    ];
+    host.innerHTML = groups.map(([cat, list]) => `
+      <div class="tool-cat-label">${cat}</div>
+      <div class="tool-grid">
+        ${list.map(([name, d, active]) => `
+          <button class="tool-tile ${active ? 'active' : ''}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="${d}"/></svg>
+            <span>${name}</span>
+          </button>`).join('')}
+      </div>
+    `).join('');
+  } else {
+    host.innerHTML = `
+      <div class="group-label"><span>当前绘制图层</span></div>
+      <div class="group-card">
+        <div class="obj-row ${state.drawLayer === 'formal' ? 'selected' : ''}" id="pickFormal">
+          <div class="obj-main"><div class="obj-title">正式层</div><div class="obj-sub">导出、推演与主呈现对象</div></div>
+          ${state.drawLayer === 'formal' ? '<span style="color:var(--accent);font-weight:700">✓</span>' : ''}
+        </div>
+        <div class="obj-row ${state.drawLayer === 'construction' ? 'selected' : ''}" id="pickConstr">
+          <div class="obj-main"><div class="obj-title">草图构造层</div><div class="obj-sub">辅助圆、辅助线（受删除保护）</div></div>
+          ${state.drawLayer === 'construction' ? '<span style="color:var(--accent);font-weight:700">✓</span>' : ''}
+        </div>
+      </div>
+      <div class="group-label"><span>草图可见性</span></div>
+      <div class="seg" style="margin:0 0 12px">
+        <button class="${!state.ghost && !state.hidden.has('aux') ? 'active' : ''}" id="visShow">显示</button>
+        <button class="${state.ghost ? 'active' : ''}" id="visGhost">淡化</button>
+        <button class="${state.hidden.has('aux') ? 'active' : ''}" id="visHide">隐藏</button>
+      </div>
+      <div class="group-label"><span>导演分步脚本</span></div>
+      <div class="group-card">
+        ${beats.map((b, i) => `
+          <div class="obj-row ${state.beat === i ? 'selected' : ''}" data-pick-beat="${i}">
+            <div class="obj-main"><div class="obj-title">${b.title}</div><div class="obj-sub">${b.sub}</div></div>
+          </div>`).join('')}
+      </div>
+    `;
+    document.getElementById('pickFormal').onclick = () => { state.drawLayer = 'formal'; syncUI(); };
+    document.getElementById('pickConstr').onclick = () => { state.drawLayer = 'construction'; syncUI(); };
+    document.getElementById('visShow').onclick = () => { state.ghost = false; state.hidden.delete('aux'); syncUI(); };
+    document.getElementById('visGhost').onclick = () => { state.ghost = true; state.hidden.delete('aux'); syncUI(); };
+    document.getElementById('visHide').onclick = () => { state.hidden.add('aux'); syncUI(); };
+    host.querySelectorAll('[data-pick-beat]').forEach(el => {
+      el.onclick = () => { state.director = true; state.beat = +el.dataset.pickBeat; syncUI(); };
+    });
+  }
+}
+
+let animTimer = null;
+function togglePlay() {
+  state.playing = !state.playing;
+  if (state.playing) {
+    let dir = 1;
+    animTimer = setInterval(() => {
+      state.a += dir * 0.04;
+      if (state.a >= 2.2) dir = -1;
+      if (state.a <= 0.25) dir = 1;
+      renderPlots();
+      const sv = document.querySelector('.slider-val');
+      const inp = document.getElementById('paramA');
+      if (sv) sv.textContent = state.a.toFixed(2);
+      if (inp) inp.value = state.a;
+    }, 30);
+  } else {
+    clearInterval(animTimer);
+  }
+  renderSidebar();
+}
+
+function syncUI() {
+  document.documentElement.dataset.theme = state.theme;
+  document.documentElement.style.setProperty('--accent', state.accent);
+  document.documentElement.style.setProperty('--accent-soft', `color-mix(in srgb, ${state.accent} 13%, transparent)`);
+  document.documentElement.style.setProperty('--pill-radius', state.radius + 'px');
+  document.documentElement.style.setProperty('--sheet-radius', '20px');
+  document.documentElement.style.setProperty('--glass-blur', state.blur + 'px');
+
+  const frame = document.getElementById('ipadFrame');
+  frame.className = `ipad-frame ${state.device}`;
+
+  const body = document.getElementById('appBody');
+  body.classList.toggle('sb-floating-open', state.sbStyle === 'floating' && state.sidebar);
+
+  const sb = document.getElementById('sidebar');
+  sb.className = `sidebar-wrap ${state.sbStyle} ${state.sidebar ? '' : 'hidden'}`;
+  document.getElementById('sbToggleBtn').classList.toggle('active', state.sidebar);
+
+  const dock = document.getElementById('toolDock');
+  dock.className = `tool-dock glass pos-${state.dockPos}`;
+  document.getElementById('mainPlotWrap').classList.toggle('dir-pos-top', state.dockPos === 'top');
+
+  document.getElementById('derivPane').classList.toggle('open', state.dual);
+  document.getElementById('directorPill').classList.toggle('visible', state.director);
+  document.getElementById('keypadWrap').classList.toggle('collapsed', !state.keypad);
+  document.getElementById('docPill').classList.toggle('collapsed', state.cornersCollapsed);
+  document.getElementById('vpMini').classList.toggle('collapsed', state.cornersCollapsed);
+
+  const b = beats[state.beat];
+  document.getElementById('dirTitle').textContent = b.title;
+  document.getElementById('dirSub').textContent = b.sub;
+  document.querySelectorAll('.dir-dot').forEach((d, i) => d.classList.toggle('active', i === state.beat));
+
+  const subParts = [state.drawLayer === 'construction' ? '草图构造层' : '正式层'];
+  if (state.exact) subParts.push('精确符号值');
+  document.getElementById('docSub').textContent = subParts.join(' · ');
+  document.getElementById('layerChipTxt').textContent = state.drawLayer === 'construction' ? '草图' : '正式';
+  document.getElementById('layerChip').classList.toggle('active', state.drawLayer === 'construction');
+
+  // Sync review bar active states
+  document.querySelectorAll('[data-theme-btn]').forEach(el => el.classList.toggle('active', el.dataset.themeBtn === state.theme));
+  document.querySelectorAll('[data-dockpos]').forEach(el => el.classList.toggle('active', el.dataset.dockpos === state.dockPos));
+  document.querySelectorAll('[data-sbstyle]').forEach(el => el.classList.toggle('active', el.dataset.sbstyle === state.sbStyle));
+  document.querySelectorAll('[data-device]').forEach(el => el.classList.toggle('active', el.dataset.device === state.device));
+  document.querySelectorAll('[data-toggle]').forEach(el => el.classList.toggle('active', !!state[el.dataset.toggle]));
+  document.querySelectorAll('#sbTabs button').forEach(el => el.classList.toggle('active', el.dataset.tab === state.tab));
+
+  renderSidebar();
+  setTimeout(renderPlots, 30);
+}
+
+/* Wire Controls */
+document.querySelectorAll('[data-theme-btn]').forEach(b => b.onclick = () => { state.theme = b.dataset.themeBtn; syncUI(); });
+document.querySelectorAll('[data-dockpos]').forEach(b => b.onclick = () => { state.dockPos = b.dataset.dockpos; syncUI(); });
+document.querySelectorAll('[data-sbstyle]').forEach(b => b.onclick = () => { state.sbStyle = b.dataset.sbstyle; syncUI(); });
+document.querySelectorAll('[data-device]').forEach(b => b.onclick = () => { state.device = b.dataset.device; syncUI(); });
+document.querySelectorAll('[data-toggle]').forEach(b => b.onclick = () => { state[b.dataset.toggle] = !state[b.dataset.toggle]; syncUI(); });
+document.querySelectorAll('[data-accent]').forEach(s => s.onclick = () => {
+  document.querySelectorAll('[data-accent]').forEach(x => x.classList.remove('active'));
+  s.classList.add('active');
+  state.accent = s.dataset.accent;
+  syncUI();
+});
+document.getElementById('optRadius').oninput = (e) => { state.radius = +e.target.value; syncUI(); };
+document.getElementById('optBlur').oninput = (e) => { state.blur = +e.target.value; syncUI(); };
+document.getElementById('sbToggleBtn').onclick = () => { state.sidebar = !state.sidebar; syncUI(); };
+document.getElementById('derivCloseBtn').onclick = () => { state.dual = false; syncUI(); };
+document.getElementById('dirClose').onclick = () => { state.director = false; syncUI(); };
+document.getElementById('dirPrev').onclick = () => { state.beat = Math.max(0, state.beat - 1); syncUI(); };
+document.getElementById('dirNext').onclick = () => { state.beat = Math.min(beats.length - 1, state.beat + 1); syncUI(); };
+document.querySelectorAll('.dir-dot').forEach(d => d.onclick = () => { state.beat = +d.dataset.beat; syncUI(); });
+document.querySelectorAll('#sbTabs button').forEach(b => b.onclick = () => { state.tab = b.dataset.tab; syncUI(); });
+document.getElementById('hideKpBtn').onclick = () => { state.keypad = false; syncUI(); };
+document.getElementById('btnGrid').onclick = () => { state.showGrid = !state.showGrid; document.getElementById('btnGrid').classList.toggle('active', state.showGrid); renderPlots(); };
+document.getElementById('btnZoomIn').onclick = () => { state.zoom = Math.min(120, state.zoom * 1.18); renderPlots(); };
+document.getElementById('btnZoomOut').onclick = () => { state.zoom = Math.max(24, state.zoom / 1.18); renderPlots(); };
+document.getElementById('btnHome').onclick = () => { state.zoom = 52; state.cursorX = 1.5; renderPlots(); };
+document.getElementById('layerChip').onclick = () => { state.drawLayer = state.drawLayer === 'formal' ? 'construction' : 'formal'; state.ghost = state.drawLayer === 'formal'; syncUI(); };
+document.getElementById('sendExpr').onclick = () => {
+  const inp = document.getElementById('exprInput');
+  if (inp.value.trim()) { toast(`已添加：${inp.value.trim()}（原型演示）`); inp.value = ''; }
+};
+
+document.getElementById('copyTokens').onclick = () => {
+  const summary = JSON.stringify({
+    theme: state.theme,
+    dockPos: state.dockPos,
+    sidebarStyle: state.sbStyle,
+    accent: state.accent,
+    cornerRadius: state.radius,
+    glassBlur: state.blur,
+    dualView: state.dual,
+    director: state.director,
+    exactValues: state.exact,
+    keypadVisible: state.keypad,
+  }, null, 2);
+  navigator.clipboard?.writeText(summary).then(() => toast('已复制设计参数 JSON'));
+};
+
+/* Auto-collapse top-left & bottom-left pills after 4s idle or canvas interaction (Sampi §5.1) */
+let cornerIdleTimer = null;
+function scheduleCornerCollapse() {
+  clearTimeout(cornerIdleTimer);
+  cornerIdleTimer = setTimeout(() => {
+    state.cornersCollapsed = true;
+    document.getElementById('docPill').classList.add('collapsed');
+    document.getElementById('vpMini').classList.add('collapsed');
+    document.querySelector('[data-toggle="cornersCollapsed"]')?.classList.add('active');
+  }, 4000);
+}
+function expandCorners() {
+  state.cornersCollapsed = false;
+  document.getElementById('docPill').classList.remove('collapsed');
+  document.getElementById('vpMini').classList.remove('collapsed');
+  document.querySelector('[data-toggle="cornersCollapsed"]')?.classList.remove('active');
+  scheduleCornerCollapse();
+}
+document.getElementById('docPill').addEventListener('click', () => {
+  if (state.cornersCollapsed) { expandCorners(); }
+  else { toast('已展开文档菜单（示例 · 图层 · 导演模式）'); scheduleCornerCollapse(); }
+});
+document.getElementById('vpExpandBtn').addEventListener('click', expandCorners);
+document.getElementById('vpCollapseBtn').addEventListener('click', () => {
+  clearTimeout(cornerIdleTimer);
+  state.cornersCollapsed = true;
+  syncUI();
+});
+document.getElementById('vpMini').addEventListener('pointerenter', () => clearTimeout(cornerIdleTimer));
+document.getElementById('vpMini').addEventListener('pointerleave', () => { if (!state.cornersCollapsed) scheduleCornerCollapse(); });
+document.getElementById('docPill').addEventListener('pointerenter', () => clearTimeout(cornerIdleTimer));
+document.getElementById('docPill').addEventListener('pointerleave', () => { if (!state.cornersCollapsed) scheduleCornerCollapse(); });
+
+/* Live Crosshair Scrubbing on BOTH graphs (also auto-collapses corners on touch!) */
+function wireScrub(svgId) {
+  const el = document.getElementById(svgId);
+  let active = false;
+  const update = (e) => {
+    const r = el.getBoundingClientRect();
+    const cxOffset = (state.sbStyle === 'floating' && state.sidebar && state.device !== 'compact') ? 155 : 0;
+    state.cursorX = Math.max(-6, Math.min(6, (e.clientX - r.left - (r.width - cxOffset * 2) * 0.5) / state.zoom));
+    renderPlots();
+    if (state.tab === 'algebra') renderSidebar();
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (!state.cornersCollapsed) {
+      clearTimeout(cornerIdleTimer);
+      state.cornersCollapsed = true;
+      document.getElementById('docPill').classList.add('collapsed');
+      document.getElementById('vpMini').classList.add('collapsed');
+      document.querySelector('[data-toggle="cornersCollapsed"]')?.classList.add('active');
+    }
+    active = true; el.setPointerCapture(e.pointerId); update(e);
+  });
+  el.addEventListener('pointermove', (e) => { if (active) update(e); });
+  el.addEventListener('pointerup', () => active = false);
+}
+wireScrub('mainSvg');
+wireScrub('derivSvg');
+
+window.addEventListener('resize', renderPlots);
+new ResizeObserver(renderPlots).observe(document.getElementById('mainPlotWrap'));
+new ResizeObserver(renderPlots).observe(document.getElementById('derivPane'));
+
+syncUI();
+scheduleCornerCollapse();
+</script>
+</body>
+</html>
