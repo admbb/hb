@@ -28,6 +28,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     self.board = board
     window.rootViewController = board
     self.window = window
+    if SMLaunchAnimationPreferences.isEnabled() {
+      _ = SMLaunchSplashView.present(in: window)
+    }
     window.makeKeyAndVisible()
 
     #if DEBUG
