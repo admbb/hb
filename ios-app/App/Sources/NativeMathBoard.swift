@@ -219,10 +219,19 @@ import UniformTypeIdentifiers
 
     private let directorBar = UIStackView()
     private let directorPrevBtn = SFDesignTokens.button()
+    private let directorTextStack = UIStackView()
     private let directorTitleLabel = UILabel()
+    private let directorSubLabel = UILabel()
+    private let directorDotsStack = UIStackView()
     private let directorNextBtn = SFDesignTokens.button()
-    private let directorDimBtn = SFDesignTokens.button()
     private let directorCloseBtn = SFDesignTokens.button()
+
+    private let quickDock = UIStackView()
+    private let quickLayerBtn = SFDesignTokens.button()
+    private var quickToolButtons: [(String, UIButton)] = []
+
+    private let layersScroll = UIScrollView()
+    private let layersStack = UIStackView()
 
     private let derivGrabber = UIView()
     private let derivTopLine = UIView()
@@ -238,7 +247,11 @@ import UniformTypeIdentifiers
     private var initialWidth: CGFloat = 294
     private var narrow: Bool?
     private var collapsed = false
-    private var toolPage = false
+    private var activeTab = 0 // 0=代数, 1=工具, 2=图层
+    private var toolPage: Bool {
+      get { activeTab == 1 }
+      set { activeTab = newValue ? 1 : 0 }
+    }
     private var folded: Bool?
 
     private var dragStartScreen = CGPoint.zero
@@ -418,24 +431,22 @@ import UniformTypeIdentifiers
     }
 
     private func makeWordmark(compact: Bool) -> NSAttributedString {
-      let out = NSMutableAttributedString(string: " ")
-      if compact {
-        out.append(NSAttributedString(string: "Sampi", attributes: [
-          .font: UIFont.systemFont(ofSize: 13.5, weight: .bold),
-          .foregroundColor: ink,
-        ]))
-      } else {
-        out.append(NSAttributedString(string: "Sampi", attributes: [
-          .font: UIFont.systemFont(ofSize: 13.5, weight: .bold),
-          .foregroundColor: ink,
-        ]))
-        out.append(NSAttributedString(string: "Math", attributes: [
-          .font: UIFont.systemFont(ofSize: 13.5, weight: .medium),
+      let out = NSMutableAttributedString()
+      let title = NSMutableAttributedString(string: "Sampi", attributes: [
+        .font: UIFont.systemFont(ofSize: 12.5, weight: .semibold),
+        .foregroundColor: ink,
+      ])
+      if !compact {
+        title.append(NSAttributedString(string: "Math", attributes: [
+          .font: UIFont.systemFont(ofSize: 12.5, weight: .regular),
           .foregroundColor: ink2,
         ]))
       }
-      out.append(NSAttributedString(string: " ⌄", attributes: [
-        .font: UIFont.systemFont(ofSize: 12, weight: .medium),
+      out.append(title)
+      let sub = drawLayer == "construction" ? "草图构造层" : "正式层"
+      let extra = exactLabels ? " · 精确值" : ""
+      out.append(NSAttributedString(string: "\n\(sub)\(extra)", attributes: [
+        .font: UIFont.systemFont(ofSize: 9.5, weight: .medium),
         .foregroundColor: ink3,
       ]))
       return out
@@ -457,7 +468,7 @@ import UniformTypeIdentifiers
       view.tintColor = accent
       plot.paperTheme = paperTheme
 
-      for p in [topLeft, topRight, foot, directorBar] {
+      for p in [topLeft, topRight, foot, directorBar, quickDock] {
         p.backgroundColor = pillBg
         p.layer.borderColor = hairline.cgColor
         p.layer.borderWidth = hairlineWidth
@@ -471,14 +482,6 @@ import UniformTypeIdentifiers
       derivReadoutLabel.textColor = ink2
       derivTitleLabel.textColor = UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: 1)
       derivCurveBtn.backgroundColor = UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: isDarkTheme ? 0.22 : 0.10)
-      objects.backgroundColor = dockBg
-      objects.separatorColor = hairline
-      dock.backgroundColor = dockBg
-      dock.layer.borderColor = hairline.cgColor
-      tabContainer.backgroundColor = dockBg
-      entryWrap.backgroundColor = dockBg
-      entryRow.backgroundColor = isDarkTheme ? UIColor.white.withAlphaComponent(0.08) : UIColor(red: 0.937, green: 0.945, blue: 0.953, alpha: 1)
-      entryRow.layer.borderWidth = 0
       smartScroll.backgroundColor = pillBg
       smartScroll.layer.borderColor = hairline.cgColor
       smartScroll.layer.shadowOpacity = isDarkTheme ? 0.36 : 0.09
@@ -494,14 +497,15 @@ import UniformTypeIdentifiers
       dock.layer.borderColor = hairline.cgColor
       tabContainer.backgroundColor = dockBg
       pages.backgroundColor = subtleBg
-      pages.layer.cornerRadius = 18
+      pages.layer.cornerRadius = 12
       pages.layer.cornerCurve = .continuous
-      tabUnderline.backgroundColor = accent
+      tabUnderline.isHidden = true
       objects.backgroundColor = dockBg
       objects.separatorColor = hairline
       entryWrap.backgroundColor = dockBg
-      entryRow.backgroundColor = cardBg
-      entryRow.layer.borderColor = hairline.cgColor
+      entryRow.backgroundColor = isDarkTheme ? UIColor.white.withAlphaComponent(0.08) : UIColor(red: 0.937, green: 0.945, blue: 0.953, alpha: 1)
+      entryRow.layer.borderWidth = 0
+      layersScroll.backgroundColor = dockBg
       input.textColor = ink
       selector.setTitleColor(ink2, for: .normal)
       probeBar.backgroundColor = subtleBg
@@ -696,12 +700,12 @@ import UniformTypeIdentifiers
       plot.onRenderSync = { [weak self] in self?.syncDerivSurface() }
       view.addSubview(plot)
 
-      // m10: Floating Director Mode Bar
+      // m10: Keynote-Calm Director Mode Presenter Pill (two-line + progress dots!)
       makePill(directorBar)
-      directorBar.spacing = 6
+      directorBar.spacing = 8
       directorBar.alignment = .center
       directorBar.isHidden = true
-      directorPrevBtn.setImage(UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
+      directorPrevBtn.setImage(UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)), for: .normal)
       directorPrevBtn.tintColor = ink
       directorPrevBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
       directorPrevBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
@@ -710,11 +714,25 @@ import UniformTypeIdentifiers
         guard let self, self.exec(["action": "director_step", "delta": -1]) != nil else { return }
         self.updateMenu(); self.plot.refresh()
       }, for: .touchUpInside)
-      directorTitleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+
+      directorTextStack.axis = .vertical
+      directorTextStack.spacing = 1
+      directorTitleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
       directorTitleLabel.textColor = ink
       directorTitleLabel.numberOfLines = 1
       directorTitleLabel.lineBreakMode = .byTruncatingTail
-      directorNextBtn.setImage(UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
+      directorSubLabel.font = .systemFont(ofSize: 10, weight: .regular)
+      directorSubLabel.textColor = ink2
+      directorSubLabel.numberOfLines = 1
+      directorSubLabel.lineBreakMode = .byTruncatingTail
+      directorTextStack.addArrangedSubview(directorTitleLabel)
+      directorTextStack.addArrangedSubview(directorSubLabel)
+
+      directorDotsStack.axis = .horizontal
+      directorDotsStack.spacing = 4
+      directorDotsStack.alignment = .center
+
+      directorNextBtn.setImage(UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)), for: .normal)
       directorNextBtn.tintColor = ink
       directorNextBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
       directorNextBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
@@ -723,34 +741,66 @@ import UniformTypeIdentifiers
         guard let self, self.exec(["action": "director_step", "delta": 1]) != nil else { return }
         self.updateMenu(); self.plot.refresh()
       }, for: .touchUpInside)
-      var dimCfg = UIButton.Configuration.plain()
-      dimCfg.title = "淡化"
-      dimCfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8)
-      dimCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { inc in
-        var out = inc
-        out.font = .systemFont(ofSize: 11.5, weight: .medium)
-        return out
-      }
-      directorDimBtn.configuration = dimCfg
-      directorDimBtn.layer.cornerRadius = 11
-      directorDimBtn.clipsToBounds = true
-      directorDimBtn.addAction(UIAction { [weak self] _ in
-        guard let self, self.exec(["action": "director_set", "autoDimming": !self.directorAutoDimming]) != nil else { return }
-        self.updateMenu(); self.plot.refresh()
-      }, for: .touchUpInside)
-      directorCloseBtn.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .bold)), for: .normal)
+      directorCloseBtn.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10.5, weight: .bold)), for: .normal)
       directorCloseBtn.tintColor = ink2
-      directorCloseBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
-      directorCloseBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+      directorCloseBtn.backgroundColor = subtleBg
+      directorCloseBtn.layer.cornerRadius = 11
+      directorCloseBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
+      directorCloseBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
       directorCloseBtn.accessibilityLabel = "退出导演模式"
       directorCloseBtn.addAction(UIAction { [weak self] _ in
         guard let self, self.exec(["action": "director_set", "enabled": false]) != nil else { return }
         self.updateMenu(); self.plot.refresh()
       }, for: .touchUpInside)
-      for v in [directorPrevBtn, directorTitleLabel, directorNextBtn, directorDimBtn, directorCloseBtn] {
+      for v in [directorPrevBtn, directorTextStack, directorDotsStack, directorNextBtn, directorCloseBtn] {
         directorBar.addArrangedSubview(v)
       }
       view.addSubview(directorBar)
+
+      // Bottom Centered Floating Quick Tool Dock (matching approved Freeform-style mockup!)
+      makePill(quickDock)
+      quickDock.spacing = 2
+      quickDock.alignment = .center
+      let quickDefs: [(String, String, String)] = [
+        ("move", "location.north.fill", "移动"),
+        ("point", "circle.fill", "点"),
+        ("segment", "line.diagonal", "线段"),
+        ("circle", "circle", "圆"),
+        ("polygon", "pentagon", "多边形"),
+        ("tangent", "waveform.path.ecg", "切线"),
+      ]
+      quickToolButtons.removeAll()
+      for (id, sym, label) in quickDefs {
+        let btn = SFDesignTokens.button()
+        let ptSz: CGFloat = (id == "point") ? 9 : 14
+        btn.setImage(UIImage(systemName: sym, withConfiguration: UIImage.SymbolConfiguration(pointSize: ptSz, weight: .medium)), for: .normal)
+        btn.accessibilityLabel = label
+        btn.layer.cornerRadius = 17
+        btn.layer.cornerCurve = .continuous
+        btn.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        btn.addAction(UIAction { [weak self] _ in self?.chooseTool(id) }, for: .touchUpInside)
+        quickDock.addArrangedSubview(btn)
+        quickToolButtons.append((id, btn))
+      }
+      quickDock.addArrangedSubview(hudSep())
+      quickLayerBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .semibold)
+      quickLayerBtn.setImage(UIImage(systemName: "square.3.layers.3d", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)), for: .normal)
+      quickLayerBtn.setTitle(" 正式", for: .normal)
+      quickLayerBtn.layer.cornerRadius = 14
+      quickLayerBtn.layer.cornerCurve = .continuous
+      quickLayerBtn.widthAnchor.constraint(equalToConstant: 60).isActive = true
+      quickLayerBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+      quickLayerBtn.accessibilityLabel = "切换绘制图层"
+      quickLayerBtn.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        let next = self.drawLayer == "construction" ? "formal" : "construction"
+        if self.exec(["action": "set_draw_layer", "layer": next]) != nil {
+          self.updateMenu(); self.plot.refresh()
+        }
+      }, for: .touchUpInside)
+      quickDock.addArrangedSubview(quickLayerBtn)
+      view.addSubview(quickDock)
 
       // m11: Flush Synchronized Derivative Dual Viewport (Sampi L1 split pane — no boxy card!)
       derivPanel.backgroundColor = dockBg
@@ -820,6 +870,8 @@ import UniformTypeIdentifiers
       // 1. Top-Left Collapsible Brand Pill (expands / collapses to 48×48 glass circle)
       makePill(topLeft)
       topLeft.alignment = .center
+      brandLogoBtn.titleLabel?.numberOfLines = 2
+      brandLogoBtn.titleLabel?.lineBreakMode = .byTruncatingTail
       brandLogoBtn.setImage(MathSVGIcon.brandLogo(accent: accent), for: .normal)
       brandLogoBtn.setAttributedTitle(makeWordmark(compact: false), for: .normal)
       brandLogoBtn.accessibilityLabel = "文件"
@@ -880,14 +932,13 @@ import UniformTypeIdentifiers
           self.applyThemeColors()
         }, for: .touchUpInside)
 
-      toggleDockBtn.setTitle(" 代数", for: .normal)
-      toggleDockBtn.setImage(MathSVGIcon.image(path: MathSVGIcon.sidebarRight, size: 15), for: .normal)
-      toggleDockBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
-      toggleDockBtn.layer.cornerRadius = 16
+      toggleDockBtn.setTitle(nil, for: .normal)
+      toggleDockBtn.setImage(UIImage(systemName: "sidebar.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)), for: .normal)
+      toggleDockBtn.layer.cornerRadius = 15
       toggleDockBtn.layer.cornerCurve = .continuous
-      toggleDockBtn.widthAnchor.constraint(equalToConstant: 60).isActive = true
+      toggleDockBtn.widthAnchor.constraint(equalToConstant: 32).isActive = true
       toggleDockBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
-      toggleDockBtn.accessibilityLabel = "代数侧栏"
+      toggleDockBtn.accessibilityLabel = "显示或隐藏侧栏"
       toggleDockBtn.addAction(
         UIAction { [weak self] _ in
           guard let self else { return }
@@ -898,9 +949,8 @@ import UniformTypeIdentifiers
 
       topRight.addArrangedSubview(undoTopBtn)
       topRight.addArrangedSubview(redoTopBtn)
-      topRight.addArrangedSubview(focusTopBtn)
-      setupExport(topRight)
       topRight.addArrangedSubview(hudSep())
+      setupExport(topRight)
       topRight.addArrangedSubview(toggleDockBtn)
       topRight.alignment = .center
 
@@ -1188,39 +1238,55 @@ import UniformTypeIdentifiers
       view.addSubview(dock)
 
       tabContainer.backgroundColor = dockBg
-      tabContainer.heightAnchor.constraint(equalToConstant: 48).isActive = true
+      tabContainer.heightAnchor.constraint(equalToConstant: 46).isActive = true
       pages.translatesAutoresizingMaskIntoConstraints = false
       pages.backgroundColor = subtleBg
-      pages.layer.cornerRadius = 18
+      pages.layer.cornerRadius = 12
       pages.layer.cornerCurve = .continuous
       pages.isLayoutMarginsRelativeArrangement = true
-      pages.layoutMargins = UIEdgeInsets(top: 3, left: 3, bottom: 3, right: 3)
+      pages.layoutMargins = UIEdgeInsets(top: 2.5, left: 2.5, bottom: 2.5, right: 2.5)
+      pages.distribution = .fillEqually
       tabContainer.addSubview(pages)
       NSLayoutConstraint.activate([
-        pages.leadingAnchor.constraint(equalTo: tabContainer.leadingAnchor, constant: 10),
-        pages.trailingAnchor.constraint(equalTo: tabContainer.trailingAnchor, constant: -10),
+        pages.leadingAnchor.constraint(equalTo: tabContainer.leadingAnchor, constant: 12),
+        pages.trailingAnchor.constraint(equalTo: tabContainer.trailingAnchor, constant: -12),
         pages.topAnchor.constraint(equalTo: tabContainer.topAnchor, constant: 6),
         pages.bottomAnchor.constraint(equalTo: tabContainer.bottomAnchor, constant: -6),
       ])
-      let algTab = control("代数区", MathSVGIcon.image(path: MathSVGIcon.algebraTab, size: 15)) { $0.showPage(false) }
-      algTab.accessibilityLabel = "代数区"
-      let toolTab = control("工具", MathSVGIcon.image(path: MathSVGIcon.toolsTab, size: 15)) { $0.showPage(true) }
+      let algTab = control("代数", nil) { $0.selectTab(0) }
+      algTab.accessibilityLabel = "代数"
+      algTab.layer.cornerRadius = 9.5
+      algTab.layer.cornerCurve = .continuous
+      let toolTab = control("工具", nil) { $0.selectTab(1) }
       toolTab.accessibilityLabel = "工具"
-      let closeTab = sfControl("", "chevron.right", 32) { owner in
-        owner.collapsed = true
-        owner.view.endEditing(true)
-        owner.view.setNeedsLayout()
-      }
-      closeTab.accessibilityLabel = "收起侧栏"
+      toolTab.layer.cornerRadius = 9.5
+      toolTab.layer.cornerCurve = .continuous
+      let layerTab = control("图层", nil) { $0.selectTab(2) }
+      layerTab.accessibilityLabel = "图层"
+      layerTab.layer.cornerRadius = 9.5
+      layerTab.layer.cornerCurve = .continuous
       pages.addArrangedSubview(algTab)
       pages.addArrangedSubview(toolTab)
-      algTab.widthAnchor.constraint(equalTo: toolTab.widthAnchor).isActive = true
-      pages.addArrangedSubview(closeTab)
-      tabUnderline.backgroundColor = accent
-      tabUnderline.layer.cornerRadius = 1.25
-      tabContainer.addSubview(tabUnderline)
+      pages.addArrangedSubview(layerTab)
+      tabUnderline.isHidden = true
       dock.addArrangedSubview(tabContainer)
       dock.addArrangedSubview(hairlineView())
+
+      // Setup Layers Tab (m10 & m11 visible right inside the inspector!)
+      layersScroll.backgroundColor = dockBg
+      layersScroll.isHidden = true
+      layersStack.axis = .vertical
+      layersStack.spacing = 6
+      layersStack.translatesAutoresizingMaskIntoConstraints = false
+      layersScroll.addSubview(layersStack)
+      NSLayoutConstraint.activate([
+        layersStack.leadingAnchor.constraint(equalTo: layersScroll.contentLayoutGuide.leadingAnchor, constant: 14),
+        layersStack.trailingAnchor.constraint(equalTo: layersScroll.contentLayoutGuide.trailingAnchor, constant: -14),
+        layersStack.topAnchor.constraint(equalTo: layersScroll.contentLayoutGuide.topAnchor, constant: 10),
+        layersStack.bottomAnchor.constraint(equalTo: layersScroll.contentLayoutGuide.bottomAnchor, constant: -16),
+        layersStack.widthAnchor.constraint(equalTo: layersScroll.frameLayoutGuide.widthAnchor, constant: -28),
+      ])
+      dock.addArrangedSubview(layersScroll)
 
       // 7. Algebra Tab
       algebra.axis = .vertical
@@ -1899,9 +1965,9 @@ import UniformTypeIdentifiers
         topLeft.frame = CGRect(x: canvas.minX + 12, y: canvas.minY + 12, width: leftW, height: 44)
       }
 
-      // Top-Right Liquid Glass Pill
+      // Top-Right Quiet Action Capsule (Undo / Redo | Export / Sidebar)
       topRight.isHidden = focusMode
-      let rightW: CGFloat = min(214, canvas.width - 24)
+      let rightW: CGFloat = min(142, canvas.width - 24)
       topRight.frame = CGRect(x: canvas.maxX - rightW - 12, y: canvas.minY + 12, width: rightW, height: 44)
       mark(toggleDockBtn, !collapsed)
 
@@ -1939,14 +2005,23 @@ import UniformTypeIdentifiers
         foot.frame = CGRect(x: canvas.minX + 12, y: hudBottom - 44, width: footW, height: 44)
       }
 
-      // m10: Keynote-Calm Floating Director Mode Pill (anchored safely above bottom HUD!)
+      // Bottom Centered Floating Quick Tool Dock (hide when expanded bottom-left pill needs space on portrait)
+      let showQuick = !hideHud && (vpCollapsed || canvas.width >= 760)
+      quickDock.isHidden = !showQuick
+      if showQuick {
+        let qFit = quickDock.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width
+        let qw = min(max(240, qFit), canvas.width - (vpCollapsed ? 128 : 24))
+        quickDock.frame = CGRect(x: canvas.midX - qw / 2, y: hudBottom - 44, width: qw, height: 44)
+      }
+
+      // m10: Keynote-Calm Floating Director Mode Pill (centered cleanly above quickDock!)
       let showDirector = directorEnabled && !directorBeats.isEmpty && !hideHud
       directorBar.isHidden = !showDirector
       if showDirector {
         let fitW = directorBar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width
-        let dw = min(max(220, fitW), canvas.width - 24)
-        let dy = foot.frame.minY - 48
-        directorBar.frame = CGRect(x: canvas.midX - dw / 2, y: dy, width: dw, height: 40)
+        let dw = min(max(260, fitW), canvas.width - 24)
+        let dy = (showQuick ? quickDock.frame.minY : foot.frame.minY) - 52
+        directorBar.frame = CGRect(x: canvas.midX - dw / 2, y: dy, width: dw, height: 44)
       }
 
       // Dark toolStatusBar only during active construction / playback
@@ -1997,18 +2072,173 @@ import UniformTypeIdentifiers
     }
 
     private func showPage(_ tools: Bool) {
-      toolPage = tools
+      selectTab(tools ? 1 : 0)
+    }
+
+    private func selectTab(_ index: Int) {
+      activeTab = index
       view.endEditing(true)
-      algebra.isHidden = tools
-      palette.isHidden = !tools
-      for i in 0..<2 {
-        let btn = pages.arrangedSubviews[i] as! UIButton
-        let on = tools == (i == 1)
-        btn.tintColor = on ? accent : ink3
-        btn.setTitleColor(btn.tintColor, for: .normal)
-        btn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: on ? .semibold : .medium)
+      algebra.isHidden = (index != 0)
+      palette.isHidden = (index != 1)
+      layersScroll.isHidden = (index != 2)
+      if index == 2 { rebuildLayersTab() }
+      for i in 0..<pages.arrangedSubviews.count {
+        guard let btn = pages.arrangedSubviews[i] as? UIButton else { continue }
+        let on = (i == index)
+        btn.backgroundColor = on ? cardBg : .clear
+        btn.tintColor = on ? ink : ink2
+        btn.setTitleColor(on ? ink : ink2, for: .normal)
+        btn.titleLabel?.font = .systemFont(ofSize: 12, weight: on ? .semibold : .medium)
+        btn.layer.shadowColor = shadowInk.cgColor
+        btn.layer.shadowOpacity = on ? (isDarkTheme ? 0.25 : 0.08) : 0
+        btn.layer.shadowRadius = 2
+        btn.layer.shadowOffset = CGSize(width: 0, height: 1)
       }
       view.setNeedsLayout()
+    }
+
+    private func rebuildLayersTab() {
+      layersStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      func sectionLabel(_ text: String) -> UILabel {
+        let l = UILabel()
+        l.text = text
+        l.font = .systemFont(ofSize: 11, weight: .semibold)
+        l.textColor = ink2
+        return l
+      }
+      func flatRow(title: String, subtitle: String, checked: Bool, action: @escaping () -> Void) -> UIButton {
+        let b = SFDesignTokens.button()
+        b.contentHorizontalAlignment = .leading
+        b.layer.cornerRadius = 10
+        b.layer.cornerCurve = .continuous
+        b.backgroundColor = checked ? accentSoft : .clear
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 1.5
+        stack.isUserInteractionEnabled = false
+        let t = UILabel()
+        t.text = title
+        t.font = .systemFont(ofSize: 13.5, weight: checked ? .semibold : .regular)
+        t.textColor = checked ? accent : ink
+        let s = UILabel()
+        s.text = subtitle
+        s.font = .systemFont(ofSize: 11)
+        s.textColor = ink2
+        stack.addArrangedSubview(t)
+        stack.addArrangedSubview(s)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        b.addSubview(stack)
+        NSLayoutConstraint.activate([
+          b.heightAnchor.constraint(greaterThanOrEqualToConstant: 46),
+          stack.leadingAnchor.constraint(equalTo: b.leadingAnchor, constant: 10),
+          stack.trailingAnchor.constraint(equalTo: b.trailingAnchor, constant: -32),
+          stack.topAnchor.constraint(equalTo: b.topAnchor, constant: 7),
+          stack.bottomAnchor.constraint(equalTo: b.bottomAnchor, constant: -7),
+        ])
+        if checked {
+          let ck = UIImageView(image: UIImage(systemName: "checkmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)))
+          ck.tintColor = accent
+          ck.translatesAutoresizingMaskIntoConstraints = false
+          b.addSubview(ck)
+          NSLayoutConstraint.activate([
+            ck.trailingAnchor.constraint(equalTo: b.trailingAnchor, constant: -10),
+            ck.centerYAnchor.constraint(equalTo: b.centerYAnchor),
+          ])
+        }
+        b.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        return b
+      }
+      func switchRow(title: String, isOn: Bool, onChange: @escaping (Bool) -> Void) -> UIStackView {
+        let r = UIStackView()
+        r.alignment = .center
+        r.spacing = 8
+        let l = UILabel()
+        l.text = title
+        l.font = .systemFont(ofSize: 13.5, weight: .regular)
+        l.textColor = ink
+        let sw = UISwitch()
+        sw.isOn = isOn
+        sw.onTintColor = accent
+        sw.transform = CGAffineTransform(scaleX: 0.85, y: 0.85)
+        sw.addAction(UIAction { _ in onChange(sw.isOn) }, for: .valueChanged)
+        r.addArrangedSubview(l)
+        r.addArrangedSubview(sw)
+        r.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        return r
+      }
+
+      layersStack.addArrangedSubview(sectionLabel("当前绘制图层"))
+      layersStack.addArrangedSubview(flatRow(title: "正式层", subtitle: "导出、推演与主呈现对象", checked: drawLayer == "formal") { [weak self] in
+        guard let self, self.exec(["action": "set_draw_layer", "layer": "formal"]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      })
+      layersStack.addArrangedSubview(flatRow(title: "草图构造层", subtitle: "辅助圆、辅助线（受删除保护）", checked: drawLayer == "construction") { [weak self] in
+        guard let self, self.exec(["action": "set_draw_layer", "layer": "construction"]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      })
+
+      layersStack.addArrangedSubview(hairlineView())
+      layersStack.addArrangedSubview(sectionLabel("草图可见性"))
+      let visSeg = UISegmentedControl(items: ["显示", "淡化", "隐藏"])
+      visSeg.selectedSegmentIndex = constructionVis == "hidden" ? 2 : (constructionVis == "ghost" ? 1 : 0)
+      visSeg.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        let val = ["visible", "ghost", "hidden"][visSeg.selectedSegmentIndex]
+        if self.exec(["action": "set_construction_vis", "vis": val]) != nil {
+          self.updateMenu(); self.plot.refresh()
+        }
+      }, for: .valueChanged)
+      layersStack.addArrangedSubview(visSeg)
+
+      layersStack.addArrangedSubview(hairlineView())
+      layersStack.addArrangedSubview(sectionLabel("解析与符号"))
+      layersStack.addArrangedSubview(switchRow(title: "导数同步双视口", isOn: dualView) { [weak self] on in
+        guard let self, self.exec(["action": "set_m11_options", "dualView": on]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      })
+      layersStack.addArrangedSubview(switchRow(title: "精确符号值", isOn: exactLabels) { [weak self] on in
+        guard let self, self.exec(["action": "set_m11_options", "exactLabels": on]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      })
+
+      layersStack.addArrangedSubview(hairlineView())
+      layersStack.addArrangedSubview(sectionLabel("导演模式分步脚本"))
+      let autoBtn = SFDesignTokens.button()
+      autoBtn.setTitle(directorBeats.isEmpty ? "自动拆分并启动分步推演" : "重新拆分步骤", for: .normal)
+      autoBtn.setTitleColor(.white, for: .normal)
+      autoBtn.backgroundColor = accent
+      autoBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+      autoBtn.layer.cornerRadius = 10
+      autoBtn.layer.cornerCurve = .continuous
+      autoBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
+      autoBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "director_auto_split"]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .touchUpInside)
+      layersStack.addArrangedSubview(autoBtn)
+
+      for (idx, beat) in directorBeats.enumerated() {
+        let title = beat["title"] as? String ?? "第 \(idx + 1) 步"
+        let sub = beat["callout"] as? String ?? ""
+        layersStack.addArrangedSubview(flatRow(title: "\(idx + 1) / \(directorBeats.count) · \(title)", subtitle: sub, checked: directorEnabled && directorBeat == idx) { [weak self] in
+          guard let self, self.exec(["action": "director_set", "enabled": true, "beat": idx]) != nil else { return }
+          self.updateMenu(); self.plot.refresh()
+        })
+      }
+      if !directorBeats.isEmpty {
+        let exitBtn = SFDesignTokens.button()
+        exitBtn.setTitle(directorEnabled ? "退出导演模式" : "恢复导演模式", for: .normal)
+        exitBtn.setTitleColor(accent, for: .normal)
+        exitBtn.backgroundColor = accentSoft
+        exitBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        exitBtn.layer.cornerRadius = 10
+        exitBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        exitBtn.addAction(UIAction { [weak self] _ in
+          guard let self, self.exec(["action": "director_set", "enabled": !self.directorEnabled]) != nil else { return }
+          self.updateMenu(); self.plot.refresh()
+        }, for: .touchUpInside)
+        layersStack.addArrangedSubview(exitBtn)
+      }
     }
 
     @objc private func resizeDock(_ g: UIPanGestureRecognizer) {
@@ -2450,6 +2680,17 @@ import UniformTypeIdentifiers
       redoTopBtn.alpha = canRedo ? 1 : 0.35
       plot.axesVisible = showAxes
       brandLogoBtn.menu = buildBrandMenu()
+      for (id, btn) in quickToolButtons {
+        let active = (selectedTool == id)
+        btn.backgroundColor = active ? accent : .clear
+        btn.tintColor = active ? .white : ink2
+      }
+      let isConstr = (drawLayer == "construction")
+      quickLayerBtn.setTitle(isConstr ? " 草图" : " 正式", for: .normal)
+      quickLayerBtn.backgroundColor = isConstr ? accentSoft : .clear
+      quickLayerBtn.tintColor = isConstr ? accent : ink2
+      quickLayerBtn.setTitleColor(isConstr ? accent : ink2, for: .normal)
+      if activeTab == 2 { rebuildLayersTab() }
       updateDirectorBar()
       syncDerivSurface()
     }
@@ -2463,14 +2704,23 @@ import UniformTypeIdentifiers
       let beat = directorBeats[idx]
       let title = beat["title"] as? String ?? "第 \(idx + 1) 步"
       let callout = beat["callout"] as? String ?? ""
-      directorTitleLabel.text = callout.isEmpty
-        ? "\(idx + 1)/\(directorBeats.count) · \(title)"
-        : "\(idx + 1)/\(directorBeats.count) · \(title) · \(callout)"
+      directorTitleLabel.text = "\(idx + 1) / \(directorBeats.count) · \(title)"
+      directorSubLabel.text = callout.isEmpty ? (directorAutoDimming ? "自动淡化历史步骤" : "演示中") : callout
+      directorDotsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      for i in 0..<min(directorBeats.count, 6) {
+        let dot = UIView()
+        let on = (i == idx)
+        dot.backgroundColor = on ? accent : ink3.withAlphaComponent(0.45)
+        dot.layer.cornerRadius = 3
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.widthAnchor.constraint(equalToConstant: on ? 16 : 6).isActive = true
+        dot.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        directorDotsStack.addArrangedSubview(dot)
+      }
       directorPrevBtn.isEnabled = idx > 0
-      directorPrevBtn.alpha = idx > 0 ? 1 : 0.35
+      directorPrevBtn.alpha = idx > 0 ? 1 : 0.3
       directorNextBtn.isEnabled = idx + 1 < directorBeats.count
-      directorNextBtn.alpha = idx + 1 < directorBeats.count ? 1 : 0.35
-      mark(directorDimBtn, directorAutoDimming)
+      directorNextBtn.alpha = idx + 1 < directorBeats.count ? 1 : 0.3
     }
 
     private func syncDerivSurface() {
@@ -2995,16 +3245,26 @@ import UniformTypeIdentifiers
         cell.titleLabel.accessibilityLabel = disp
         cell.titleLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
         cell.titleLabel.textColor = (hidden || isConstr) ? ink3 : ink
-        var subParts: [String] = []
-        if !eq.isEmpty { subParts.append(eq) }
-        if exactLabels && !exactPt.isEmpty { subParts.append("= \(exactPt)") }
-        else if exactLabels && !exactM.isEmpty { subParts.append("= \(exactM)") }
-        if isConstr {
-          subParts.append(refCount > 0 ? "草图 · 引用 \(refCount)" : "草图")
+        let subAttr = NSMutableAttributedString()
+        if !eq.isEmpty {
+          subAttr.append(NSAttributedString(string: eq + "  ", attributes: [.foregroundColor: ink2, .font: UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)]))
         }
-        let sub = subParts.joined(separator: " · ")
-        cell.eqLabel.text = sub
-        cell.eqLabel.isHidden = sub.isEmpty
+        let exVal = !exactPt.isEmpty ? exactPt : exactM
+        if exactLabels && !exVal.isEmpty {
+          let violet = UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: 1)
+          let violetBg = UIColor(red: 0.49, green: 0.23, blue: 0.93, alpha: isDarkTheme ? 0.22 : 0.10)
+          subAttr.append(NSAttributedString(string: " = \(exVal) ", attributes: [
+            .foregroundColor: violet,
+            .backgroundColor: violetBg,
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+          ]))
+        }
+        if isConstr {
+          let badge = refCount > 0 ? "  草图 · 引用 \(refCount)" : "  草图"
+          subAttr.append(NSAttributedString(string: badge, attributes: [.foregroundColor: ink3, .font: UIFont.systemFont(ofSize: 10.5, weight: .semibold)]))
+        }
+        cell.eqLabel.attributedText = subAttr
+        cell.eqLabel.isHidden = (subAttr.length == 0)
       }
 
       cell.kebabButton.accessibilityLabel = isCurve ? "函数选项 \(i + 1)" : "对象选项 \(i - curvesState.count + 1)"
@@ -3253,8 +3513,12 @@ import UniformTypeIdentifiers
       if isViewLoaded { view.setNeedsLayout() }
     }
     func showDebugToolsTab() {
-      if isViewLoaded { showPage(true) }
-      else { toolPage = true }
+      if isViewLoaded { selectTab(1) }
+      else { activeTab = 1 }
+    }
+    func showDebugLayersTab() {
+      if isViewLoaded { selectTab(2) }
+      else { activeTab = 2 }
     }
     #endif
 
