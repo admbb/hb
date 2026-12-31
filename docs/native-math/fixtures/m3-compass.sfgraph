@@ -1,0 +1,102 @@
+{
+  "format": "sfgraph",
+  "version": 1,
+  "mode": "graphing",
+  "axes": true,
+  "box": [
+    -6,
+    4,
+    6,
+    -4
+  ],
+  "params": {
+    "a": 1,
+    "b": 1,
+    "c": 0,
+    "d": 1,
+    "k": 1,
+    "m": 1,
+    "n": 1,
+    "r": 1
+  },
+  "nodes": [
+    [
+      "point",
+      -3,
+      -1.6
+    ],
+    [
+      "point",
+      3,
+      -1.6
+    ],
+    [
+      "point",
+      0.7,
+      2.6
+    ],
+    [
+      "polygon",
+      0,
+      1,
+      2
+    ],
+    [
+      "incircle",
+      0,
+      1,
+      2
+    ],
+    [
+      "centerPoint",
+      4
+    ],
+    [
+      "glider",
+      4,
+      -1,
+      0.15
+    ],
+    [
+      "segment",
+      5,
+      6
+    ],
+    [
+      "measureArea",
+      3
+    ],
+    [
+      "angle",
+      1,
+      0,
+      2
+    ]
+  ],
+  "curves": [],
+  "styles": {
+    "n3": [
+      "#2858bb",
+      2,
+      false,
+      false,
+      0,
+      0.08
+    ],
+    "n4": [
+      "#039383",
+      2,
+      false,
+      false,
+      0,
+      0.09
+    ],
+    "n7": [
+      "#dd6142",
+      2,
+      false,
+      false,
+      1
+    ]
+  }
+}

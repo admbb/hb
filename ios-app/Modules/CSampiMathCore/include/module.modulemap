@@ -1,0 +1,4 @@
+module CSampiMathCore {
+    header "CSampiMathBridge.h"
+    export *
+}

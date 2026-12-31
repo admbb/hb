@@ -1,0 +1,3937 @@
+use super::SFBytesResult;
+use crate::json::{parse, JsonValue as J};
+use smapimath_core::{
+    board::{
+        is_arc_kind, is_chain_kind, is_circle_kind, is_conic_kind, is_finite_line_kind,
+        is_fit_kind, is_line_kind, is_point_kind, is_poly_kind, node_pattern, Board, Document,
+        Node, Pick, Style, Target,
+    },
+    command::parse_command,
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const LIMIT: usize = 2 * 1024 * 1024;
+const BASE: &str = r#"{"format":"sfgraph","smParallel":1,"version":1,"mode":"graphing","axes":true,"params":{"a":1,"b":1,"c":0,"d":1,"k":1,"m":1,"n":1,"r":1}}"#;
+const DEFAULT_CURVE_COLORS: [[f32; 3]; 5] = [
+    [0.145, 0.388, 0.922], // #2563eb
+    [0.882, 0.114, 0.282], // #e11d48
+    [0.051, 0.580, 0.533], // #0d9488
+    [0.486, 0.227, 0.929], // #7c3aed
+    [0.851, 0.467, 0.024], // #d97706
+];
+
+#[derive(Clone, Default)]
+struct DraftPreview {
+    tool: String,
+    anchors: Vec<[f64; 2]>,
+    cursor: Option<[f64; 2]>,
+    stroke: Vec<[f64; 2]>,
+}
+
+struct Session {
+    board: Board,
+    rev: u64,
+    view: [f64; 4],
+    fixed_view: bool,
+    orbit: bool,
+    trail: VecDeque<[f64; 2]>,
+    selected: Option<String>,
+    draft: Option<DraftPreview>,
+    table_overlay: Option<(Vec<[f64; 2]>, [f32; 3])>,
+}
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static LIVE: RefCell<BTreeMap<u64, Session>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn access<T: Default>(h: u64, f: impl FnOnce(&mut Session) -> T) -> T {
+    LIVE.with(|map| map.borrow_mut().get_mut(&h).map(f).unwrap_or_default())
+}
+
+fn owned_bytes(bytes: Vec<u8>) -> SFBytesResult {
+    let data = bytes.into_boxed_slice();
+    let len = data.len();
+    let ptr = if len == 0 {
+        std::ptr::null_mut()
+    } else {
+        Box::into_raw(data).cast()
+    };
+    SFBytesResult { ptr, len }
+}
+
+fn json_vec(v: J) -> Vec<u8> {
+    v.to_json_string().into_bytes()
+}
+
+fn ok_vec(mut map: BTreeMap<String, J>) -> Vec<u8> {
+    map.insert("ok".into(), J::Bool(true));
+    json_vec(J::Object(map))
+}
+
+fn err_vec(msg: &str) -> Vec<u8> {
+    json_vec(J::Object(BTreeMap::from([
+        ("ok".into(), J::Bool(false)),
+        ("error".into(), J::String(msg.into())),
+    ])))
+}
+
+fn err_json(msg: &str) -> SFBytesResult {
+    owned_bytes(err_vec(msg))
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_abi_version() -> u32 {
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_create() -> u64 {
+    #[allow(deprecated)]
+    let Ok(h) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) else {
+        return 0;
+    };
+    LIVE.with(|map| {
+        map.borrow_mut().insert(
+            h,
+            Session {
+                board: Board::default(),
+                rev: 1,
+                fixed_view: false,
+                orbit: false,
+                trail: VecDeque::new(),
+                view: [-6., 4., 6., -4.],
+                selected: None,
+                draft: None,
+                table_overlay: None,
+            },
+        )
+    });
+    h
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_destroy(h: u64) {
+    LIVE.with(|map| map.borrow_mut().remove(&h));
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_revision(h: u64) -> u64 {
+    access(h, |s| s.rev)
+}
+
+fn strings(j: &J) -> Option<Vec<String>> {
+    j.as_array()?
+        .iter()
+        .map(|v| Some(v.as_str()?.into()))
+        .collect()
+}
+
+fn decode_node(arr: &[J]) -> Option<Node> {
+    let kind = arr.first()?.as_str()?;
+    let rest = &arr[1..];
+    match kind {
+        "noteText" => {
+            if rest.len() != 3 {
+                return None;
+            }
+            Some(Node::note(
+                rest[0].as_f64()?,
+                rest[1].as_f64()?,
+                rest[2].as_str()?,
+            ))
+        }
+        "pen" => {
+            if rest.len() != 1 {
+                return None;
+            }
+            let pts = rest[0]
+                .as_array()?
+                .iter()
+                .map(|p| {
+                    let pair = p.as_array()?;
+                    if pair.len() != 2 {
+                        return None;
+                    }
+                    Some([pair[0].as_f64()?, pair[1].as_f64()?])
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(Node::pen(pts))
+        }
+        "point" => {
+            if rest.len() != 2 {
+                return None;
+            }
+            Some(Node::new(
+                "point",
+                vec![rest[0].as_f64()?, rest[1].as_f64()?],
+            ))
+        }
+        "exprPoint" => {
+            if rest.len() != 2 {
+                return None;
+            }
+            Some(Node::with_exprs(
+                "exprPoint",
+                vec![],
+                vec![rest[0].as_str()?.into(), rest[1].as_str()?.into()],
+            ))
+        }
+        "exprLine" | "exprCircle" => {
+            if rest.len() != 3 {
+                return None;
+            }
+            Some(Node::with_exprs(
+                kind,
+                vec![],
+                vec![
+                    rest[0].as_str()?.into(),
+                    rest[1].as_str()?.into(),
+                    rest[2].as_str()?.into(),
+                ],
+            ))
+        }
+        "exprScalar" => {
+            if rest.len() != 1 {
+                return None;
+            }
+            Some(Node::with_exprs(
+                "exprScalar",
+                vec![],
+                vec![rest[0].as_str()?.into()],
+            ))
+        }
+        "dynTangent" => {
+            if rest.len() != 2 {
+                return None;
+            }
+            Some(Node::with_exprs(
+                "dynTangent",
+                vec![rest[0].as_f64()?],
+                vec![rest[1].as_str()?.into()],
+            ))
+        }
+        "dynArea" => {
+            if rest.len() != 3 {
+                return None;
+            }
+            Some(Node::with_exprs(
+                "dynArea",
+                vec![rest[0].as_f64()?],
+                vec![rest[1].as_str()?.into(), rest[2].as_str()?.into()],
+            ))
+        }
+        "areaBetween" => {
+            if rest.len() != 4 {
+                return None;
+            }
+            Some(Node::with_exprs(
+                "areaBetween",
+                vec![rest[0].as_f64()?, rest[1].as_f64()?],
+                vec![rest[2].as_str()?.into(), rest[3].as_str()?.into()],
+            ))
+        }
+        _ => {
+            let pat = node_pattern(kind)?;
+            if rest.len() != pat.len() {
+                return None;
+            }
+            let nums = rest.iter().map(J::as_f64).collect::<Option<Vec<_>>>()?;
+            Some(Node::new(kind, nums))
+        }
+    }
+}
+
+fn encode_node(node: &Node) -> J {
+    let mut a = Vec::with_capacity(1 + node.nums.len() + node.exprs.len());
+    a.push(J::String(node.kind.clone()));
+    match node.kind.as_str() {
+        "noteText" => {
+            a.push(J::Number(node.nums.first().copied().unwrap_or(0.)));
+            a.push(J::Number(node.nums.get(1).copied().unwrap_or(0.)));
+            a.push(J::String(node.exprs.first().cloned().unwrap_or_default()));
+        }
+        "pen" => {
+            a.push(J::Array(
+                node.stroke
+                    .iter()
+                    .map(|p| J::Array(vec![J::Number(p[0]), J::Number(p[1])]))
+                    .collect(),
+            ));
+        }
+        _ => {
+            for &n in &node.nums {
+                a.push(J::Number(n));
+            }
+            for e in &node.exprs {
+                a.push(J::String(e.clone()));
+            }
+        }
+    }
+    J::Array(a)
+}
+
+fn decode(text: &str) -> Option<(Document, [f64; 4])> {
+    if text.len() > LIMIT {
+        return None;
+    }
+    let j = parse(text).ok()?;
+    let base = parse(BASE).ok()?;
+    for (k, v) in j.as_object()? {
+        if !matches!(
+            k.as_str(),
+            "mode"
+                | "curves"
+                | "grid"
+                | "snapGrid"
+                | "angleUnit"
+                | "axes"
+                | "nodes"
+                | "smIds"
+                | "smParallel"
+                | "box"
+                | "version"
+                | "names"
+                | "ranges"
+                | "sliders"
+                | "styles"
+                | "labelModes"
+                | "labelOffsets"
+                | "eqForms"
+                | "params"
+                | "format"
+        ) && base.get(k) != Some(v)
+        {
+            return None;
+        }
+    }
+    if j.get("format") != base.get("format") {
+        return None;
+    }
+    let mode = j.get("mode")?.as_str()?;
+    if !matches!(mode, "graphing" | "geometry") {
+        return None;
+    }
+    if !matches!(j.get("version")?.as_i64()?, 1 | 2) {
+        return None;
+    }
+    let mut view = [0.; 4];
+    let bounds = j.get("box")?.as_array()?;
+    if bounds.len() != 4 {
+        return None;
+    }
+    for (a, v) in view.iter_mut().zip(bounds) {
+        *a = v.as_f64()?;
+        if !a.is_finite() || a.abs() > 1e7 {
+            return None;
+        }
+    }
+    if view[2] - view[0] < 1e-6 || view[1] - view[3] < 1e-6 {
+        return None;
+    }
+    let mut d = Document {
+        mode: mode.into(),
+        curves: strings(j.get("curves")?)?,
+        hide_axes: !j.get("axes")?.as_bool()?,
+        sm_parallel: true,
+        version_two: j.get("version")?.as_i64()? == 2,
+        ..Default::default()
+    };
+    if let Some(v) = j.get("grid") {
+        d.grid = Some(v.as_bool()?);
+    }
+    if let Some(v) = j.get("snapGrid") {
+        d.snap_grid = Some(v.as_bool()?);
+    }
+    if let Some(v) = j.get("angleUnit") {
+        d.angle_deg = Some(match v.as_str()? {
+            "deg" => true,
+            "rad" => false,
+            _ => return None,
+        });
+    }
+    let nodes = j.get("nodes")?.as_array()?;
+    if nodes.len() > 4096 || d.curves.len() > 256 {
+        return None;
+    }
+    for node in nodes {
+        d.nodes.push(decode_node(node.as_array()?)?);
+    }
+    // Older files use a different parameterization for parallel-line gliders.
+    if j.get("smParallel").is_none()
+        && d.nodes.iter().any(|n| {
+            n.kind == "glider"
+                && n.nums
+                    .first()
+                    .and_then(|&p| d.nodes.get(p as usize))
+                    .is_some_and(|p| p.kind == "parallel")
+        })
+    {
+        return None;
+    }
+    if let Some(ids) = j.get("smIds") {
+        if ids.as_object()?.len() != 2 {
+            return None;
+        }
+        d.ids = strings(ids.get("n")?)?;
+        d.functions = strings(ids.get("f")?)?;
+    } else {
+        d.ids = (0..nodes.len()).map(|i| format!("n{i}")).collect();
+        d.functions = (0..d.curves.len()).map(|i| format!("f{i}")).collect();
+    }
+    for (key, value) in j.get("params")?.as_object()? {
+        d.params.insert(key.clone(), value.as_f64()?);
+    }
+    if let Some(sliders) = j.get("sliders") {
+        d.sliders = strings(sliders)?;
+    }
+    if let Some(ranges) = j.get("ranges") {
+        for (key, value) in ranges.as_object()? {
+            let [a, b, c] = value.as_array()? else {
+                return None;
+            };
+            d.ranges
+                .insert(key.clone(), [a.as_f64()?, b.as_f64()?, c.as_f64()?]);
+        }
+    }
+    if let Some(styles) = j.get("styles") {
+        for (key, value) in styles.as_object()? {
+            let a = value.as_array()?;
+            if !matches!(a.len(), 2 | 4 | 5 | 6) {
+                return None;
+            }
+            let hidden = if a.len() >= 4 { a[2].as_bool()? } else { false };
+            let hide_label = if a.len() >= 4 { a[3].as_bool()? } else { false };
+            let dash = if a.len() >= 5 {
+                u8::try_from(a[4].as_i64()?).ok()?
+            } else {
+                0
+            };
+            let fill_opacity = if a.len() == 6 {
+                Some(a[5].as_f64()?)
+            } else {
+                None
+            };
+            d.styles.insert(
+                key.clone(),
+                Style {
+                    color: a[0].as_str()?.into(),
+                    width: u8::try_from(a[1].as_i64()?).ok()?,
+                    hidden,
+                    hide_label,
+                    dash,
+                    fill_opacity,
+                    len: a.len(),
+                },
+            );
+        }
+    }
+    if let Some(modes) = j.get("labelModes") {
+        for (key, value) in modes.as_object()? {
+            d.label_modes
+                .insert(key.clone(), u8::try_from(value.as_i64()?).ok()?);
+        }
+    }
+    if let Some(offsets) = j.get("labelOffsets") {
+        for (key, value) in offsets.as_object()? {
+            let [dx, dy] = value.as_array()? else {
+                return None;
+            };
+            d.label_offsets
+                .insert(key.clone(), [dx.as_f64()?, dy.as_f64()?]);
+        }
+    }
+    if let Some(eqs) = j.get("eqForms") {
+        for (key, value) in eqs.as_object()? {
+            d.eq_forms
+                .insert(key.clone(), u8::try_from(value.as_i64()?).ok()?);
+        }
+    }
+    if let Some(names) = j.get("names") {
+        if names.as_object()?.len() != 2 {
+            return None;
+        }
+        d.names = Some((strings(names.get("n")?)?, strings(names.get("f")?)?));
+    }
+    Some((d, view))
+}
+
+fn encode(s: &Session) -> Option<Vec<u8>> {
+    let J::Object(mut map) = parse(BASE).ok()? else {
+        return None;
+    };
+    let d = s.board.document();
+    map.insert("mode".into(), J::String(d.mode.clone()));
+    map.insert("axes".into(), J::Bool(!d.hide_axes));
+    if let Some(on) = d.grid {
+        map.insert("grid".into(), J::Bool(on));
+    }
+    if let Some(on) = d.snap_grid {
+        map.insert("snapGrid".into(), J::Bool(on));
+    }
+    if let Some(deg) = d.angle_deg {
+        map.insert(
+            "angleUnit".into(),
+            J::String(if deg { "deg" } else { "rad" }.into()),
+        );
+    }
+    let list = |a: &[String]| J::Array(a.iter().cloned().map(J::String).collect());
+    let J::Object(params) = map.get_mut("params")? else {
+        return None;
+    };
+    for (key, value) in &d.params {
+        params.insert(key.clone(), J::Number(*value));
+    }
+    if !d.sliders.is_empty() {
+        map.insert("sliders".into(), list(&d.sliders));
+    }
+    if !d.ranges.is_empty() {
+        map.insert(
+            "ranges".into(),
+            J::Object(
+                d.ranges
+                    .iter()
+                    .map(|(k, r)| {
+                        (
+                            k.clone(),
+                            J::Array(r.iter().copied().map(J::Number).collect()),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !d.styles.is_empty() {
+        map.insert(
+            "styles".into(),
+            J::Object(
+                d.styles
+                    .iter()
+                    .map(|(k, st)| {
+                        let mut row = vec![
+                            J::String(st.color.clone()),
+                            J::Number(st.width as f64),
+                            J::Bool(st.hidden),
+                            J::Bool(st.hide_label),
+                            J::Number(st.dash as f64),
+                        ];
+                        if let Some(op) = st.fill_opacity {
+                            row.push(J::Number(op));
+                            (k.clone(), J::Array(row))
+                        } else {
+                            let target_len = st.len.clamp(2, 5);
+                            row.truncate(target_len);
+                            (k.clone(), J::Array(row))
+                        }
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !d.label_modes.is_empty() {
+        map.insert(
+            "labelModes".into(),
+            J::Object(
+                d.label_modes
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), J::Number(v as f64)))
+                    .collect(),
+            ),
+        );
+    }
+    if !d.label_offsets.is_empty() {
+        map.insert(
+            "labelOffsets".into(),
+            J::Object(
+                d.label_offsets
+                    .iter()
+                    .map(|(k, v)| (k.clone(), J::Array(vec![J::Number(v[0]), J::Number(v[1])])))
+                    .collect(),
+            ),
+        );
+    }
+    if !d.eq_forms.is_empty() {
+        map.insert(
+            "eqForms".into(),
+            J::Object(
+                d.eq_forms
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), J::Number(v as f64)))
+                    .collect(),
+            ),
+        );
+    }
+    if d.version_two {
+        map.insert("version".into(), J::Number(2.));
+    }
+    if let Some((nodes, curves)) = &d.names {
+        map.insert(
+            "names".into(),
+            J::Object(BTreeMap::from([
+                ("n".into(), list(nodes)),
+                ("f".into(), list(curves)),
+            ])),
+        );
+    }
+    map.insert("curves".into(), list(&d.curves));
+    map.insert(
+        "box".into(),
+        J::Array(s.view.into_iter().map(J::Number).collect()),
+    );
+    map.insert(
+        "smIds".into(),
+        J::Object(BTreeMap::from([
+            ("n".into(), list(&d.ids)),
+            ("f".into(), list(&d.functions)),
+        ])),
+    );
+    map.insert(
+        "nodes".into(),
+        J::Array(d.nodes.iter().map(encode_node).collect()),
+    );
+    let bytes = J::Object(map).to_json_string().into_bytes();
+    (bytes.len() <= LIMIT).then_some(bytes)
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_save(h: u64) -> SFBytesResult {
+    owned_bytes(access(h, |s| encode(s)).unwrap_or_default())
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_analysis(h: u64, slot: u32) -> SFBytesResult {
+    let data = access(h, |s| {
+        let b = &s.board;
+        let k = slot as usize;
+        if k >= b.document().curves.len() {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        let derivative = b.world().symbolic_derivative(k, 1);
+        if !derivative.is_empty() {
+            lines.push(format!("f′(x) = {derivative}"));
+        }
+        for (i, nd) in b.document().nodes.iter().enumerate() {
+            if !matches!(
+                nd.kind.as_str(),
+                "root" | "extreme" | "tangent" | "area" | "dynTangent" | "dynArea"
+            ) {
+                continue;
+            }
+            if nd.nums.first().copied().unwrap_or(-1.) != k as f64 {
+                continue;
+            }
+            if lines.len() >= 48 {
+                lines.push("…".into());
+                break;
+            }
+            let [status, x, y, _, _] = b.value(i);
+            if status != 0. {
+                lines.push("未定义或无解".into());
+                continue;
+            }
+            match nd.kind.as_str() {
+                "root" => lines.push(format!("零点  x ≈ {x:.6}")),
+                "extreme" => lines.push(format!("极值点  ({x:.6}, {y:.6})")),
+                "tangent" => {
+                    let m = b.world().metric(i);
+                    let c = y - m * x;
+                    lines.push(format!("切线  y ≈ {m:.6}x {c:+.6}"));
+                }
+                "dynTangent" => {
+                    let m = b.world().metric(i);
+                    let c = y - m * x;
+                    lines.push(format!("切线  y ≈ {m:.6}x {c:+.6}"));
+                }
+                "area" => lines.push(format!(
+                    "∫ [{}, {}] ≈ {:.8}",
+                    nd.nums[1],
+                    nd.nums[2],
+                    b.world().metric(i)
+                )),
+                "dynArea" => lines.push(format!("∫ [{x:.4}, {y:.4}] ≈ {:.8}", b.world().metric(i))),
+                _ => {}
+            }
+        }
+        lines.join("\n").into_bytes()
+    });
+    owned_bytes(data)
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_sliders(h: u64) -> SFBytesResult {
+    owned_bytes(access(h, |s| {
+        J::Array(
+            s.board
+                .sliders()
+                .iter()
+                .map(|name| {
+                    let mut row = vec![
+                        J::String(name.clone()),
+                        J::Number(s.board.world().get_param(name)),
+                    ];
+                    row.extend(s.board.document().range(name).into_iter().map(J::Number));
+                    J::Array(row)
+                })
+                .collect(),
+        )
+        .to_json_string()
+        .into_bytes()
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_tick(h: u64, rev: u64, seconds: f64) -> f64 {
+    access(h, |s| {
+        if s.rev == rev {
+            if s.orbit {
+                let (i, t) = s.board.orbit(seconds).ok()?;
+                let [status, x, y, ..] = s.board.value(i);
+                if status != 0. {
+                    return None;
+                }
+                if s.trail.len() >= 512 {
+                    s.trail.pop_front();
+                }
+                s.trail.push_back([x, y]);
+                Some(t)
+            } else {
+                s.board.animate_slider(seconds).ok()
+            }
+        } else {
+            None
+        }
+    })
+    .unwrap_or(f64::NAN)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sf_math_object_value(h: u64, index: u32, out: *mut f64) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    access(h, |s| {
+        if index as usize >= s.board.document().nodes.len() {
+            return 0;
+        }
+        let row = s.board.value(index as usize);
+        if row[0] != 0. {
+            return 0;
+        }
+        std::ptr::copy_nonoverlapping(row.as_ptr().add(1), out, 4);
+        1
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_eval(h: u64, index: u32, x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    access(h, |s| Some(s.board.world().eval(index as usize, x))).unwrap_or(f64::NAN)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sf_math_apply(
+    h: u64,
+    rev: u64,
+    op: u32,
+    id: i32,
+    x: f64,
+    y: f64,
+    u: f64,
+    v: f64,
+    r: f64,
+    ptr: *const u8,
+    len: u32,
+) -> i32 {
+    if ![x, y, u, v, r]
+        .iter()
+        .all(|x| x.is_finite() && x.abs() <= 1e9)
+        || r <= 0.
+        || len as usize > LIMIT
+        || len != 0 && ptr.is_null()
+    {
+        return -1;
+    }
+    let text = if len == 0 {
+        ""
+    } else {
+        let Ok(t) = std::str::from_utf8(std::slice::from_raw_parts(ptr, len as usize)) else {
+            return -1;
+        };
+        t
+    };
+    access(h, |s| {
+        if s.rev != rev {
+            return -2;
+        }
+        let b = &mut s.board;
+        if s.orbit && !matches!(op, 33 | 34) {
+            return -3;
+        }
+        let res = match op {
+            31 if x >= 0. && x.fract() == 0. && id >= 0 => b.add_locus(x as usize, id as usize),
+            32 if id >= 0 => {
+                if b.begin_orbit(id as usize).is_err() {
+                    return -3;
+                }
+                s.orbit = true;
+                s.trail.clear();
+                return 1;
+            }
+            33 if s.orbit => {
+                s.orbit = false;
+                b.end_drag(true)
+            }
+            34 => {
+                s.trail.clear();
+                return 1;
+            }
+            36..=38 => b.construct((op - 30) as usize, [x, y, u, v], r),
+            39..=41 => b.toggle_display((op - 39) as usize),
+            1..=5 | 14 | 15 => b.construct(op as usize, [x, y, u, v], r),
+            6 | 7 => {
+                let Some(i) = b.point_at(x, y, r) else {
+                    return -3;
+                };
+                b.move_point(i, u, v, r, op == 7)
+            }
+            16 => return if b.begin_drag(x, y, r).is_ok() { 1 } else { -3 },
+            17 => {
+                return if b.preview_drag(x, y, r).is_ok() {
+                    1
+                } else {
+                    -3
+                }
+            }
+            18 => b.end_drag(true),
+            19 => return if b.end_drag(false).is_ok() { 1 } else { -3 },
+            20..=23 if id >= 0 => b.analyze(id as usize, op as usize - 4, x, y),
+            24 => {
+                return if b.begin_slider(id as usize).is_ok() {
+                    1
+                } else {
+                    -3
+                }
+            }
+            25 => return if b.slide(x).is_ok() { 1 } else { -3 },
+            26 => b.end_slider(true),
+            27 => return if b.end_slider(false).is_ok() { 1 } else { -3 },
+            28 if u - x >= 1e-6 && y - v >= 1e-6 && [x, y, u, v].iter().all(|a| a.abs() <= 1e7) => {
+                s.view = [x, y, u, v];
+                s.fixed_view = true;
+                Ok(())
+            }
+            35 if id >= 0 => b.analyze(id as usize, 21, 0., 0.),
+            29 => b.configure_slider(id as usize, [x, y, u], v),
+            30 if x.fract() == 0. => b.set_curve_style(id as usize, text, x as u8),
+            8 | 9 => b.history(op == 9),
+            10 => b.curve(usize::try_from(id).ok(), text),
+            11 => {
+                let Some((d, view)) = decode(text) else {
+                    return -4;
+                };
+                let mut fresh = Board::default();
+                if fresh.replace(d).is_err() {
+                    return -4;
+                }
+                s.board = fresh;
+                s.view = view;
+                s.fixed_view = true;
+                s.selected = None;
+                s.draft = None;
+                s.table_overlay = None;
+                Ok(())
+            }
+            _ => return -5,
+        };
+        if res.is_err() {
+            return -3;
+        }
+        if !matches!(op, 28 | 33) {
+            s.trail.clear();
+        }
+        s.rev += 1;
+        1
+    })
+}
+
+fn parse_target_key(key: &str) -> Option<Target> {
+    if let Some(rest) = key.strip_prefix('n') {
+        Some(Target::Node(rest.parse().ok()?))
+    } else if let Some(rest) = key.strip_prefix('f') {
+        Some(Target::Curve(rest.parse().ok()?))
+    } else {
+        None
+    }
+}
+
+fn parse_pick(v: &J) -> Option<Pick> {
+    let kind = v.get("kind")?.as_str()?;
+    match kind {
+        "world" => Some(Pick::World(v.get("x")?.as_f64()?, v.get("y")?.as_f64()?)),
+        "node" => Some(Pick::Node(usize::try_from(v.get("index")?.as_i64()?).ok()?)),
+        "curve" => Some(Pick::Curve(
+            usize::try_from(v.get("index")?.as_i64()?).ok()?,
+        )),
+        "xAxis" => Some(Pick::XAxis),
+        "yAxis" => Some(Pick::YAxis),
+        _ => None,
+    }
+}
+
+fn parse_view(v: Option<&J>, fallback: [f64; 4]) -> [f64; 4] {
+    let Some(arr) = v.and_then(J::as_array) else {
+        return fallback;
+    };
+    if arr.len() != 4 {
+        return fallback;
+    }
+    let mut out = fallback;
+    for (dst, item) in out.iter_mut().zip(arr) {
+        let Some(f) = item.as_f64().filter(|x| x.is_finite() && x.abs() <= 1e7) else {
+            return fallback;
+        };
+        *dst = f;
+    }
+    if out[2] - out[0] >= 1e-6 && out[1] - out[3] >= 1e-6 {
+        out
+    } else {
+        fallback
+    }
+}
+
+fn hex_to_rgb(hex: &str) -> [f32; 3] {
+    if hex.len() == 7 && hex.starts_with('#') {
+        if let Ok(rgb) = u32::from_str_radix(&hex[1..], 16) {
+            return [16, 8, 0].map(|shift| ((rgb >> shift) & 255) as f32 / 255.);
+        }
+    }
+    [0.145, 0.388, 0.922]
+}
+
+fn rgb_to_hex(c: [f32; 3]) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (c[0].clamp(0., 1.) * 255.).round() as u8,
+        (c[1].clamp(0., 1.) * 255.).round() as u8,
+        (c[2].clamp(0., 1.) * 255.).round() as u8
+    )
+}
+
+fn fmt_num(x: f64) -> String {
+    if !x.is_finite() {
+        return "未定义".into();
+    }
+    let s = format!("{x:.5}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" || s.is_empty() {
+        "0".into()
+    } else {
+        s.into()
+    }
+}
+
+fn node_type_label(k: &str) -> &'static str {
+    if is_poly_kind(k) {
+        return "多边形";
+    }
+    if is_chain_kind(k) {
+        return "折线";
+    }
+    if is_fit_kind(k) {
+        return "拟合直线";
+    }
+    match k {
+        "point" => "点",
+        "glider" => "对象上的点",
+        "curvePoint" => "曲线动点",
+        "segment" => "线段",
+        "line" | "exprLine" => "直线",
+        "ray" => "射线",
+        "arrow" => "向量",
+        "circle" | "exprCircle" => "圆",
+        "circleRadius" => "定半径圆",
+        "midpoint" => "中点",
+        "parallel" => "平行线",
+        "perpendicular" => "垂线",
+        "normalBisector" => "中垂线",
+        "bisector" => "角平分线",
+        "intersection" => "交点",
+        "cross" => "函数交点",
+        "meet" => "曲线交点",
+        "axisCross" | "curveAxis" => "交点",
+        "circumcircle" => "外接圆",
+        "incircle" => "内切圆",
+        "compass" => "圆规",
+        "semicircle" => "半圆",
+        "arc" => "圆弧",
+        "sector" => "扇形",
+        "circumcirclearc" => "三点弧",
+        "circumcirclesector" => "三点扇形",
+        "ellipse" => "椭圆",
+        "hyperbola" => "双曲线",
+        "parabola" => "抛物线",
+        "conic" => "五点曲线",
+        "distance" => "距离",
+        "angle" => "角度",
+        "measureArea" => "面积",
+        "slopeMark" => "斜率",
+        "noteText" => "文字",
+        "pen" => "画笔",
+        "polarLine" => "极线",
+        "inverse" => "反演",
+        "centerPoint" => "圆心",
+        "contactLine" => "圆切线",
+        "contactPoint" => "切点",
+        "translated" => "向量平移",
+        "shift" => "平移",
+        "rotate" => "旋转",
+        "scale" => "位似",
+        "reflect" => "轴对称",
+        "locus" => "轨迹",
+        "root" => "零点",
+        "extreme" => "极值点",
+        "deriv" => "导函数",
+        "area" | "dynArea" => "定积分",
+        "areaBetween" => "区域积分",
+        "tangent" | "dynTangent" => "切线",
+        "exprPoint" => "点",
+        "exprScalar" => "数值",
+        "conicFocus" => "焦点",
+        "conicVertex" => "顶点",
+        "conicAsymptote" => "渐近线",
+        "conicDirectrix" => "准线",
+        "conicEccentricity" => "离心率",
+        _ => "对象",
+    }
+}
+
+fn node_color(doc: &Document, i: usize, nd: &Node) -> [f32; 3] {
+    if let Some(st) = doc.styles.get(&format!("n{i}")) {
+        return hex_to_rgb(&st.color);
+    }
+    let k = nd.kind.as_str();
+    if k == "locus" {
+        return [0.49, 0.23, 0.84];
+    }
+    if k == "deriv" {
+        return [0.55, 0.18, 0.78];
+    }
+    if k == "area" || k == "dynArea" || k == "areaBetween" {
+        return [0.0, 0.514, 0.447];
+    }
+    if k == "tangent" || k == "dynTangent" {
+        return [0.608, 0.282, 0.671];
+    }
+    if matches!(k, "distance" | "measureArea" | "slopeMark") {
+        return [0.706, 0.278, 0.063];
+    }
+    if is_point_kind(k) {
+        return match k {
+            "point" => [0.078, 0.459, 0.859],
+            "glider" | "curvePoint" => [0.0, 0.514, 0.447],
+            _ => [0.863, 0.345, 0.141],
+        };
+    }
+    [0.157, 0.310, 0.502]
+}
+
+fn curve_color(doc: &Document, i: usize) -> [f32; 3] {
+    if let Some(st) = doc.styles.get(&format!("f{i}")) {
+        return hex_to_rgb(&st.color);
+    }
+    DEFAULT_CURVE_COLORS[i % DEFAULT_CURVE_COLORS.len()]
+}
+
+fn node_display_name(doc: &Document, i: usize) -> String {
+    if let Some((names, _)) = &doc.names {
+        if let Some(nm) = names.get(i).filter(|s| !s.is_empty()) {
+            return nm.clone();
+        }
+    }
+    let nd = &doc.nodes[i];
+    if is_point_kind(&nd.kind) {
+        let count = doc.nodes[..i]
+            .iter()
+            .filter(|n| is_point_kind(&n.kind))
+            .count();
+        let ch = (b'A' + (count % 26) as u8) as char;
+        if count < 26 {
+            ch.to_string()
+        } else {
+            format!("{ch}{}", count / 26)
+        }
+    } else {
+        let count = doc.nodes[..i]
+            .iter()
+            .filter(|n| is_line_kind(&n.kind))
+            .count();
+        let ch = (b'a' + (count % 26) as u8) as char;
+        ch.to_string()
+    }
+}
+
+fn curve_display_name(doc: &Document, world: &smapimath_core::World, i: usize) -> String {
+    if let Some((_, names)) = &doc.names {
+        if let Some(nm) = names.get(i).filter(|s| !s.is_empty()) {
+            return nm.clone();
+        }
+    }
+    let wn = world.curve_name(i);
+    if !wn.is_empty() {
+        wn
+    } else {
+        format!("f{}", i + 1)
+    }
+}
+
+fn error_label(code: f64) -> &'static str {
+    match code as i32 {
+        1 => "无解",
+        2 => "非唯一",
+        3 => "退化（未定义）",
+        _ => "未定义",
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sf_math_exec(
+    h: u64,
+    rev: u64,
+    json_ptr: *const u8,
+    json_len: u32,
+) -> SFBytesResult {
+    if json_len == 0 || json_len as usize > LIMIT || json_ptr.is_null() {
+        return err_json("请求无效");
+    }
+    let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(json_ptr, json_len as usize))
+    else {
+        return err_json("编码无效");
+    };
+    let Ok(req) = parse(text) else {
+        return err_json("JSON 无效");
+    };
+    let Some(action) = req.get("action").and_then(J::as_str) else {
+        return err_json("缺少 action");
+    };
+    owned_bytes(access(h, |s| {
+        let read_only = matches!(
+            action,
+            "hit"
+                | "draft"
+                | "clear_draft"
+                | "select"
+                | "fit_all"
+                | "value_table"
+                | "clear_table_overlay"
+                | "export_tikz"
+        );
+        if !read_only && s.rev != rev {
+            return err_vec("画板状态已变化，请重试");
+        }
+        if s.orbit && !read_only {
+            return err_vec("请先暂停动画");
+        }
+        let view = parse_view(req.get("view"), s.view);
+        let radius = req
+            .get("radius")
+            .and_then(J::as_f64)
+            .unwrap_or(0.2)
+            .max(1e-6);
+        let mut mutated = false;
+        let res: Result<BTreeMap<String, J>, String> = match action {
+            "command" => {
+                let raw = req.get("text").and_then(J::as_str).unwrap_or("").trim();
+                if raw.is_empty() {
+                    Err("请输入表达式".into())
+                } else {
+                    let doc = s.board.document();
+                    let kinds: Vec<String> = doc.nodes.iter().map(|n| n.kind.clone()).collect();
+                    let cnames: Vec<String> = (0..doc.curves.len())
+                        .map(|i| curve_display_name(doc, s.board.world(), i))
+                        .collect();
+                    let parsed_str = parse_command(raw, s.board.world(), &kinds, &cnames);
+                    let Ok(parsed) = parse(&parsed_str) else {
+                        return err_vec("指令解析失败");
+                    };
+                    if parsed.get("ok").and_then(J::as_bool) != Some(true) {
+                        Err(parsed
+                            .get("error")
+                            .and_then(J::as_str)
+                            .unwrap_or("表达式格式无效")
+                            .to_owned())
+                    } else {
+                        let act = parsed.get("action").and_then(J::as_str).unwrap_or("");
+                        let opt_label = |v: Option<&J>| {
+                            v.and_then(J::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        };
+                        let r = match act {
+                            "param" => {
+                                let name = parsed.get("name").and_then(J::as_str).unwrap_or("");
+                                let val = parsed.get("value").and_then(J::as_f64).unwrap_or(0.);
+                                s.board
+                                    .add_command_items(vec![], None, Some((name.into(), val)))
+                            }
+                            "curve" => {
+                                let expr = parsed.get("expr").and_then(J::as_str).unwrap_or("");
+                                let name = opt_label(parsed.get("name"));
+                                s.board
+                                    .add_command_items(vec![], Some((expr.into(), name)), None)
+                            }
+                            "nodes" => {
+                                let arr = parsed.get("nodes").and_then(J::as_array).unwrap_or(&[]);
+                                let narr = parsed.get("names").and_then(J::as_array).unwrap_or(&[]);
+                                let mut items = Vec::with_capacity(arr.len());
+                                for (idx, nj) in arr.iter().enumerate() {
+                                    let Some(nd) = nj.as_array().and_then(decode_node) else {
+                                        return err_vec("指令生成对象无效");
+                                    };
+                                    let nm = opt_label(narr.get(idx));
+                                    items.push((nd, nm));
+                                }
+                                s.board.add_command_items(items, None, None)
+                            }
+                            "intersectCurves" => {
+                                let kind =
+                                    parsed.get("kind").and_then(J::as_str).unwrap_or("cross");
+                                let f =
+                                    parsed.get("curve").and_then(J::as_i64).unwrap_or(0) as usize;
+                                let o =
+                                    parsed.get("other").and_then(J::as_i64).unwrap_or(0) as usize;
+                                let lbl = opt_label(parsed.get("label"));
+                                let xs = s.board.world().crossings(kind, f, o, view[0], view[2]);
+                                let mut items = Vec::new();
+                                for (idx, x) in xs.into_iter().enumerate() {
+                                    let y = s.board.world().eval(f, x);
+                                    if y.is_finite() && y >= view[3] - 1e-8 && y <= view[1] + 1e-8 {
+                                        let nd = if kind == "cross" {
+                                            Node::new("cross", vec![f as f64, o as f64, x])
+                                        } else {
+                                            Node::new("meet", vec![o as f64, f as f64, x, -1.])
+                                        };
+                                        let nm = lbl.as_ref().map(|l| {
+                                            if idx == 0 {
+                                                l.clone()
+                                            } else {
+                                                format!("{l}_{idx}")
+                                            }
+                                        });
+                                        items.push((nd, nm));
+                                    }
+                                }
+                                if items.is_empty() {
+                                    Err("no_intersection")
+                                } else {
+                                    s.board.add_command_items(items, None, None)
+                                }
+                            }
+                            "intersectAxisCurve" => {
+                                let f =
+                                    parsed.get("curve").and_then(J::as_i64).unwrap_or(0) as usize;
+                                let axis =
+                                    parsed.get("axis").and_then(J::as_i64).unwrap_or(0) as usize;
+                                let lbl = opt_label(parsed.get("label"));
+                                let (lo, hi) = if axis == 0 {
+                                    (view[0], view[2])
+                                } else {
+                                    (view[3], view[1])
+                                };
+                                let ck = s.board.world().metadata(f).first().copied().unwrap_or(0.)
+                                    as i32;
+                                let seeds = s.board.world().axis_crossings(f, axis, lo, hi);
+                                let mut items = Vec::new();
+                                if ck == 0 {
+                                    if axis == 0 {
+                                        for (idx, x) in seeds.into_iter().enumerate() {
+                                            let nm = lbl.as_ref().map(|l| {
+                                                if idx == 0 {
+                                                    l.clone()
+                                                } else {
+                                                    format!("{l}_{idx}")
+                                                }
+                                            });
+                                            items.push((Node::new("root", vec![f as f64, x]), nm));
+                                        }
+                                    } else if !seeds.is_empty()
+                                        && s.board.world().eval(f, 0.).is_finite()
+                                    {
+                                        items.push((
+                                            Node::new("curveAxis", vec![f as f64, 1., 0.]),
+                                            lbl,
+                                        ));
+                                    }
+                                } else {
+                                    for (idx, seed) in seeds.into_iter().enumerate() {
+                                        let ok = if ck == 3 {
+                                            seed >= lo - 1e-8 && seed <= hi + 1e-8
+                                        } else {
+                                            let xy = s.board.world().curve_at(f, seed);
+                                            xy.len() == 2
+                                                && xy[0] >= view[0] - 1e-8
+                                                && xy[0] <= view[2] + 1e-8
+                                                && xy[1] >= view[3] - 1e-8
+                                                && xy[1] <= view[1] + 1e-8
+                                        };
+                                        if ok {
+                                            let nm = lbl.as_ref().map(|l| {
+                                                if idx == 0 {
+                                                    l.clone()
+                                                } else {
+                                                    format!("{l}_{idx}")
+                                                }
+                                            });
+                                            items.push((
+                                                Node::new(
+                                                    "curveAxis",
+                                                    vec![f as f64, axis as f64, seed],
+                                                ),
+                                                nm,
+                                            ));
+                                        }
+                                    }
+                                }
+                                if items.is_empty() {
+                                    Err("no_intersection")
+                                } else {
+                                    s.board.add_command_items(items, None, None)
+                                }
+                            }
+                            "roots" => {
+                                let f =
+                                    parsed.get("curve").and_then(J::as_i64).unwrap_or(0) as usize;
+                                let ext =
+                                    parsed.get("extreme").and_then(J::as_bool).unwrap_or(false);
+                                let lbl = opt_label(parsed.get("label"));
+                                let xs = s.board.world().roots(f, view[0], view[2], ext);
+                                if xs.is_empty() {
+                                    Err("solutions")
+                                } else {
+                                    let kind = if ext { "extreme" } else { "root" };
+                                    let items = xs
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(idx, x)| {
+                                            let nm = lbl.as_ref().map(|l| {
+                                                if idx == 0 {
+                                                    l.clone()
+                                                } else {
+                                                    format!("{l}_{idx}")
+                                                }
+                                            });
+                                            (Node::new(kind, vec![f as f64, x]), nm)
+                                        })
+                                        .collect();
+                                    s.board.add_command_items(items, None, None)
+                                }
+                            }
+                            _ => Err("unsupported"),
+                        };
+                        r.map(|_| {
+                            mutated = true;
+                            BTreeMap::new()
+                        })
+                        .map_err(|e| match e {
+                            "duplicate_name" => "名称已被占用".into(),
+                            "no_intersection" => "当前视图内未找到孤立交点".into(),
+                            "solutions" => "当前横轴范围内未找到孤立解".into(),
+                            _ => format!("无法添加对象（{e}）"),
+                        })
+                    }
+                }
+            }
+            "tool" => {
+                let tool = req.get("tool").and_then(J::as_str).unwrap_or("");
+                let picks: Vec<Pick> = req
+                    .get("picks")
+                    .and_then(J::as_array)
+                    .map(|a| a.iter().filter_map(parse_pick).collect())
+                    .unwrap_or_default();
+                let value = req.get("value").and_then(J::as_f64).unwrap_or(0.);
+                let note = req.get("text").and_then(J::as_str).unwrap_or("");
+                let stroke: Vec<[f64; 2]> = req
+                    .get("stroke")
+                    .and_then(J::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|p| {
+                                let pair = p.as_array()?;
+                                if pair.len() == 2 {
+                                    Some([pair[0].as_f64()?, pair[1].as_f64()?])
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                s.board
+                    .construct_tool(tool, &picks, value, note, &stroke, radius, view)
+                    .map(|_| {
+                        mutated = true;
+                        s.draft = None;
+                        BTreeMap::new()
+                    })
+                    .map_err(|e| match e {
+                        "inside_circle" => "圆内的点没有实切线".into(),
+                        "locus" => "请先选从动点，再选先于它创建的路径动点".into(),
+                        "sides" => "边数应为 3 到 32 的整数".into(),
+                        "no_intersection" => "未找到交点".into(),
+                        "intersection" => "请点选两条图形的交叉处".into(),
+                        "duplicate_point" | "degenerate" => "请选择不同的对象".into(),
+                        "noteText" => "请输入 1 到 80 字且不含 < > & 的文字".into(),
+                        "pen" => "画笔轨迹点过少或过多".into(),
+                        _ => "构造无效，请按提示选择对象".into(),
+                    })
+            }
+            "hit" => {
+                let filter = req.get("filter").and_then(J::as_str).unwrap_or("any");
+                let x = req.get("x").and_then(J::as_f64).unwrap_or(0.);
+                let y = req.get("y").and_then(J::as_f64).unwrap_or(0.);
+                let pick = s.board.hit_test(filter, x, y, radius, view);
+                let val = match pick {
+                    None => J::Null,
+                    Some(Pick::Node(i)) => J::Object(BTreeMap::from([
+                        ("kind".into(), J::String("node".into())),
+                        ("index".into(), J::Number(i as f64)),
+                        ("key".into(), J::String(format!("n{i}"))),
+                    ])),
+                    Some(Pick::Curve(i)) => J::Object(BTreeMap::from([
+                        ("kind".into(), J::String("curve".into())),
+                        ("index".into(), J::Number(i as f64)),
+                        ("key".into(), J::String(format!("f{i}"))),
+                    ])),
+                    Some(Pick::XAxis) => {
+                        J::Object(BTreeMap::from([("kind".into(), J::String("xAxis".into()))]))
+                    }
+                    Some(Pick::YAxis) => {
+                        J::Object(BTreeMap::from([("kind".into(), J::String("yAxis".into()))]))
+                    }
+                    Some(Pick::World(wx, wy)) => J::Object(BTreeMap::from([
+                        ("kind".into(), J::String("world".into())),
+                        ("x".into(), J::Number(wx)),
+                        ("y".into(), J::Number(wy)),
+                    ])),
+                };
+                Ok(BTreeMap::from([("pick".into(), val)]))
+            }
+            "draft" => {
+                let tool = req.get("tool").and_then(J::as_str).unwrap_or("").to_owned();
+                let mut anchors = Vec::new();
+                if let Some(arr) = req.get("picks").and_then(J::as_array) {
+                    for p in arr.iter().filter_map(parse_pick) {
+                        match p {
+                            Pick::World(x, y) => anchors.push([x, y]),
+                            Pick::Node(i) => {
+                                let row = s.board.value(i);
+                                if row[0] == 0. && is_point_kind(&s.board.document().nodes[i].kind)
+                                {
+                                    anchors.push([row[1], row[2]]);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let cursor = req.get("cursor").and_then(J::as_array).and_then(|a| {
+                    if a.len() == 2 {
+                        Some([a[0].as_f64()?, a[1].as_f64()?])
+                    } else {
+                        None
+                    }
+                });
+                let stroke = req
+                    .get("stroke")
+                    .and_then(J::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|p| {
+                                let pair = p.as_array()?;
+                                if pair.len() == 2 {
+                                    Some([pair[0].as_f64()?, pair[1].as_f64()?])
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                s.draft = Some(DraftPreview {
+                    tool,
+                    anchors,
+                    cursor,
+                    stroke,
+                });
+                Ok(BTreeMap::new())
+            }
+            "clear_draft" => {
+                s.draft = None;
+                Ok(BTreeMap::new())
+            }
+            "select" => {
+                s.selected = req.get("key").and_then(J::as_str).map(str::to_owned);
+                Ok(BTreeMap::new())
+            }
+            "delete" => {
+                let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                let Some(target) = parse_target_key(key) else {
+                    return err_vec("对象无效");
+                };
+                s.board
+                    .delete_object(target)
+                    .map(|_| {
+                        mutated = true;
+                        s.selected = None;
+                        BTreeMap::new()
+                    })
+                    .map_err(|e| match e {
+                        "CURVE_IN_USE" => "请先删除或修改引用此函数的表达式".into(),
+                        _ => "无法删除对象".into(),
+                    })
+            }
+            "rename" => {
+                let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                let name = req.get("name").and_then(J::as_str).unwrap_or("");
+                let Some(target) = parse_target_key(key) else {
+                    return err_vec("对象无效");
+                };
+                s.board
+                    .rename_object(target, name)
+                    .map(|_| {
+                        mutated = true;
+                        BTreeMap::new()
+                    })
+                    .map_err(|_| "名称无效或已被占用".into())
+            }
+            "style" => {
+                let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                let color = req.get("color").and_then(J::as_str);
+                let width = req
+                    .get("width")
+                    .and_then(J::as_i64)
+                    .and_then(|v| u8::try_from(v).ok());
+                let hidden = req.get("hidden").and_then(J::as_bool);
+                let hide_label = req.get("hideLabel").and_then(J::as_bool);
+                let dash = req
+                    .get("dash")
+                    .and_then(J::as_i64)
+                    .and_then(|v| u8::try_from(v).ok());
+                let fill_opacity = req.get("fillOpacity").and_then(J::as_f64);
+                s.board
+                    .update_style(key, color, width, hidden, hide_label, dash, fill_opacity)
+                    .map(|_| {
+                        mutated = true;
+                        BTreeMap::new()
+                    })
+                    .map_err(|_| "样式参数无效".into())
+            }
+            "label_mode" => {
+                let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                let mode = req.get("mode").and_then(J::as_i64).unwrap_or(0) as u8;
+                s.board
+                    .set_label_mode(key, mode)
+                    .map(|_| {
+                        mutated = true;
+                        BTreeMap::new()
+                    })
+                    .map_err(|_| "标签模式无效".into())
+            }
+            "toggle_eq_form" => {
+                let idx = req.get("index").and_then(J::as_i64).unwrap_or(-1) as usize;
+                s.board
+                    .toggle_eq_form(idx)
+                    .map(|_| {
+                        mutated = true;
+                        BTreeMap::new()
+                    })
+                    .map_err(|_| "无法切换方程形式".into())
+            }
+            "toggle_angle_unit" => s
+                .board
+                .toggle_angle_unit()
+                .map(|_| {
+                    mutated = true;
+                    BTreeMap::new()
+                })
+                .map_err(|_| "无法切换角度制".into()),
+            "set_point" => {
+                let idx = req.get("index").and_then(J::as_i64).unwrap_or(-1) as usize;
+                let x = req.get("x").and_then(J::as_f64).unwrap_or(f64::NAN);
+                let y = req.get("y").and_then(J::as_f64).unwrap_or(f64::NAN);
+                s.board
+                    .update_point_coords(idx, x, y)
+                    .map(|_| {
+                        mutated = true;
+                        BTreeMap::new()
+                    })
+                    .map_err(|_| "仅自由点可修改坐标".into())
+            }
+            "set_analysis" => {
+                let idx = req.get("index").and_then(J::as_i64).unwrap_or(-1) as usize;
+                let a = req.get("a").and_then(J::as_f64).unwrap_or(f64::NAN);
+                let b = req.get("b").and_then(J::as_f64).unwrap_or(0.);
+                s.board
+                    .update_analysis_params(idx, a, b)
+                    .map(|_| {
+                        mutated = true;
+                        BTreeMap::new()
+                    })
+                    .map_err(|_| "分析参数无效".into())
+            }
+            "attach" => {
+                let idx = req.get("index").and_then(J::as_i64).unwrap_or(-1) as usize;
+                let x = req.get("x").and_then(J::as_f64).unwrap_or(0.);
+                let y = req.get("y").and_then(J::as_f64).unwrap_or(0.);
+                s.board
+                    .attach_point(idx, x, y, radius)
+                    .map(|_| {
+                        mutated = true;
+                        BTreeMap::new()
+                    })
+                    .map_err(|e| match e {
+                        "CYCLE" => "无法附着到依赖此点的对象".into(),
+                        _ => "请点选要附着的曲线、直线或圆".into(),
+                    })
+            }
+            "detach" => {
+                let idx = req.get("index").and_then(J::as_i64).unwrap_or(-1) as usize;
+                s.board
+                    .move_point(idx, 0., 0., radius, true)
+                    .map(|_| {
+                        mutated = true;
+                        BTreeMap::new()
+                    })
+                    .map_err(|_| "仅路径或曲线动点可脱离".into())
+            }
+            "clear" => s
+                .board
+                .clear()
+                .map(|_| {
+                    mutated = true;
+                    s.selected = None;
+                    s.draft = None;
+                    s.table_overlay = None;
+                    BTreeMap::new()
+                })
+                .map_err(|_| "无法清空画板".into()),
+            "fit_all" => {
+                let aspect = req.get("aspect").and_then(J::as_f64).unwrap_or(1.5);
+                let b = s.board.fit_bounds(view, aspect);
+                s.view = b;
+                s.fixed_view = true;
+                Ok(BTreeMap::from([(
+                    "box".into(),
+                    J::Array(b.into_iter().map(J::Number).collect()),
+                )]))
+            }
+            "value_table" => {
+                let ci = req.get("curve").and_then(J::as_i64).unwrap_or(-1) as usize;
+                let start = req.get("start").and_then(J::as_f64).unwrap_or(-2.);
+                let end = req.get("end").and_then(J::as_f64).unwrap_or(2.);
+                let step = req.get("step").and_then(J::as_f64).unwrap_or(1.);
+                let color = req
+                    .get("color")
+                    .and_then(J::as_str)
+                    .map(hex_to_rgb)
+                    .unwrap_or_else(|| curve_color(s.board.document(), ci));
+                let raw = s.board.world().value_table(ci, start, end, step);
+                let mut rows = Vec::new();
+                let mut pts = Vec::new();
+                for pair in raw.as_chunks::<2>().0 {
+                    rows.push(J::Array(vec![
+                        if pair[0].is_finite() {
+                            J::Number(pair[0])
+                        } else {
+                            J::Null
+                        },
+                        if pair[1].is_finite() {
+                            J::Number(pair[1])
+                        } else {
+                            J::Null
+                        },
+                    ]));
+                    if pair[0].is_finite() && pair[1].is_finite() {
+                        pts.push([pair[0], pair[1]]);
+                    }
+                }
+                s.table_overlay = Some((pts, color));
+                Ok(BTreeMap::from([("rows".into(), J::Array(rows))]))
+            }
+            "clear_table_overlay" => {
+                s.table_overlay = None;
+                Ok(BTreeMap::new())
+            }
+            "export_tikz" => {
+                let doc = s.board.document();
+                let names: Vec<String> = (0..doc.nodes.len())
+                    .map(|i| node_display_name(doc, i))
+                    .collect();
+                let kinds: Vec<String> = doc.nodes.iter().map(|n| n.kind.clone()).collect();
+                let tikz = s.board.world().export_tikz(
+                    &view,
+                    &names,
+                    &kinds,
+                    !doc.hide_axes,
+                    doc.grid != Some(false),
+                );
+                Ok(BTreeMap::from([("tikz".into(), J::String(tikz))]))
+            }
+            _ => Err(format!("未知操作: {action}")),
+        };
+        match res {
+            Ok(mut map) => {
+                if mutated {
+                    s.trail.clear();
+                    s.rev += 1;
+                }
+                map.insert("revision".into(), J::Number(s.rev as f64));
+                ok_vec(map)
+            }
+            Err(msg) => err_vec(&msg),
+        }
+    }))
+}
+
+fn describe_node(s: &Session, i: usize, nd: &Node) -> (String, String, bool, bool) {
+    let doc = s.board.document();
+    let w = s.board.world();
+    let row = s.board.value(i);
+    let k = nd.kind.as_str();
+    let name = node_display_name(doc, i);
+    let label = node_type_label(k);
+    let metric = w.metric(i);
+    let mut eq = String::new();
+    if row[0] != 0. && !is_point_kind(k) {
+        return (
+            format!("{name} · {label} · {}", error_label(row[0])),
+            eq,
+            false,
+            false,
+        );
+    }
+    let display = if is_point_kind(k) {
+        if row[0] != 0. {
+            format!("{name} · {label} · {}", error_label(row[0]))
+        } else {
+            format!(
+                "{name} = ({}, {})  {label}",
+                fmt_num(row[1]),
+                fmt_num(row[2])
+            )
+        }
+    } else {
+        match k {
+            "noteText" => format!(
+                "文字 · {}",
+                nd.exprs.first().map(String::as_str).unwrap_or("")
+            ),
+            "pen" => format!("画笔 · {} 点", nd.stroke.len()),
+            "exprScalar" => format!("{name} = {}", fmt_num(metric)),
+            "conicEccentricity" => format!("{name} · e = {}", fmt_num(metric)),
+            "locus" => {
+                let a = nd.nums.first().copied().unwrap_or(0.) as usize;
+                let b = nd.nums.get(1).copied().unwrap_or(0.) as usize;
+                format!(
+                    "{name} · 轨迹({}, {})",
+                    node_display_name(doc, a),
+                    node_display_name(doc, b)
+                )
+            }
+            "area" => format!(
+                "∫ {} → {} ≈ {}",
+                fmt_num(nd.nums[1]),
+                fmt_num(nd.nums[2]),
+                fmt_num(metric)
+            ),
+            "dynArea" => format!(
+                "∫ {} → {} ≈ {}",
+                fmt_num(row[1]),
+                fmt_num(row[2]),
+                fmt_num(metric)
+            ),
+            "areaBetween" => format!(
+                "∫(f−g) {} → {} ≈ {}",
+                fmt_num(row[1]),
+                fmt_num(row[2]),
+                fmt_num(metric)
+            ),
+            "deriv" => {
+                let f = nd.nums[0] as usize;
+                let sym = w.symbolic_derivative(f, 1);
+                if sym.is_empty() {
+                    format!("{name} = f{}′(x)", f + 1)
+                } else {
+                    format!("f{}′(x) = {sym}", f + 1)
+                }
+            }
+            "tangent" => format!(
+                "切点 x = {}  斜率 ≈ {}",
+                fmt_num(nd.nums[1]),
+                fmt_num(metric)
+            ),
+            "dynTangent" => format!("切点 x = {}  斜率 ≈ {}", fmt_num(row[1]), fmt_num(metric)),
+            "angle" => format!("{label} {}°", fmt_num(metric)),
+            "distance" => format!("{name} · 距离 {}", fmt_num(metric)),
+            "measureArea" => format!("{name} · S = {}", fmt_num(metric)),
+            "slopeMark" => format!("{name} · k = {}", fmt_num(metric)),
+            "segment" => format!("{name} · 长度 {}", fmt_num(metric)),
+            "arrow" => format!(
+                "向量 ({}, {})",
+                fmt_num(row[3] - row[1]),
+                fmt_num(row[4] - row[2])
+            ),
+            _ if is_poly_kind(k) => format!("{name} · 多边形 S = {}", fmt_num(metric)),
+            _ if is_fit_kind(k) => format!("{name} · 拟合直线 k = {}", fmt_num(metric)),
+            _ if is_chain_kind(k) => format!("{name} · 折线 {} 点", nd.nums.len()),
+            _ if is_circle_kind(k) => format!("{name} · {label} r = {}", fmt_num(row[3])),
+            _ => format!("{name} · {label}"),
+        }
+    };
+    let form = doc.eq_forms.get(&format!("n{i}")).copied().unwrap_or(0) as usize;
+    let can_toggle_eq =
+        !is_conic_kind(k) && (is_circle_kind(k) || (is_line_kind(k) && !is_finite_line_kind(k)));
+    if is_circle_kind(k) || is_conic_kind(k) || is_line_kind(k) {
+        eq = w.format_equation(i, form);
+    }
+    let editable = matches!(
+        k,
+        "point" | "area" | "tangent" | "dynTangent" | "dynArea" | "areaBetween"
+    );
+    (display, eq, editable, can_toggle_eq)
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_state(
+    h: u64,
+    _left: f64,
+    _top: f64,
+    _right: f64,
+    _bottom: f64,
+) -> SFBytesResult {
+    owned_bytes(access(h, |s| {
+        let doc = s.board.document();
+        let w = s.board.world();
+        let curves: Vec<J> = doc
+            .curves
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                let key = format!("f{i}");
+                let st = doc.styles.get(&key);
+                let ck = w.metadata(i).first().copied().unwrap_or(0.) as i32;
+                let color = rgb_to_hex(curve_color(doc, i));
+                let lm = doc.label_modes.get(&key).copied().unwrap_or(0);
+                J::Object(BTreeMap::from([
+                    ("id".into(), J::String(key)),
+                    ("index".into(), J::Number(i as f64)),
+                    ("name".into(), J::String(curve_display_name(doc, w, i))),
+                    ("raw".into(), J::String(raw.clone())),
+                    ("kind".into(), J::Number(ck as f64)),
+                    ("color".into(), J::String(color)),
+                    ("width".into(), J::Number(st.map_or(2, |x| x.width) as f64)),
+                    ("hidden".into(), J::Bool(st.is_some_and(|x| x.hidden))),
+                    (
+                        "dash".into(),
+                        J::Number(
+                            st.map_or(if ck == 4 && w.curve_strict(i) { 1 } else { 0 }, |x| x.dash)
+                                as f64,
+                        ),
+                    ),
+                    (
+                        "fillOpacity".into(),
+                        st.and_then(|x| x.fill_opacity)
+                            .map(J::Number)
+                            .unwrap_or(J::Null),
+                    ),
+                    ("labelMode".into(), J::Number(lm as f64)),
+                    ("strict".into(), J::Bool(ck == 4 && w.curve_strict(i))),
+                ]))
+            })
+            .collect();
+        let nodes: Vec<J> = doc
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, nd)| {
+                let key = format!("n{i}");
+                let st = doc.styles.get(&key);
+                let (display, eq, editable, can_toggle_eq) = describe_node(s, i, nd);
+                let color = rgb_to_hex(node_color(doc, i, nd));
+                let row = s.board.value(i);
+                let default_lm = if is_point_kind(&nd.kind) {
+                    if st.is_some_and(|x| x.hide_label) {
+                        0
+                    } else {
+                        1
+                    }
+                } else if nd.kind == "angle" {
+                    2
+                } else {
+                    0
+                };
+                let lm = doc.label_modes.get(&key).copied().unwrap_or(default_lm);
+                let is_circle_driver = s.board.circle_driver(i);
+                let nums = J::Array(nd.nums.iter().copied().map(J::Number).collect());
+                let exprs = J::Array(nd.exprs.iter().cloned().map(J::String).collect());
+                let default_dash = if matches!(
+                    nd.kind.as_str(),
+                    "deriv" | "conicAsymptote" | "conicDirectrix"
+                ) {
+                    1
+                } else {
+                    0
+                };
+                J::Object(BTreeMap::from([
+                    ("id".into(), J::String(key)),
+                    ("index".into(), J::Number(i as f64)),
+                    ("type".into(), J::String(nd.kind.clone())),
+                    ("name".into(), J::String(node_display_name(doc, i))),
+                    ("display".into(), J::String(display)),
+                    ("equation".into(), J::String(eq)),
+                    ("color".into(), J::String(color)),
+                    ("width".into(), J::Number(st.map_or(2, |x| x.width) as f64)),
+                    ("hidden".into(), J::Bool(st.is_some_and(|x| x.hidden))),
+                    (
+                        "dash".into(),
+                        J::Number(st.map_or(default_dash, |x| x.dash) as f64),
+                    ),
+                    (
+                        "fillOpacity".into(),
+                        st.and_then(|x| x.fill_opacity)
+                            .map(J::Number)
+                            .unwrap_or(J::Null),
+                    ),
+                    ("labelMode".into(), J::Number(lm as f64)),
+                    ("editable".into(), J::Bool(editable)),
+                    ("canToggleEq".into(), J::Bool(can_toggle_eq)),
+                    (
+                        "eqForm".into(),
+                        J::Number(doc.eq_forms.get(&format!("n{i}")).copied().unwrap_or(0) as f64),
+                    ),
+                    ("isPoint".into(), J::Bool(is_point_kind(&nd.kind))),
+                    ("isConic".into(), J::Bool(is_conic_kind(&nd.kind))),
+                    ("isCircle".into(), J::Bool(is_circle_kind(&nd.kind))),
+                    ("isPoly".into(), J::Bool(is_poly_kind(&nd.kind))),
+                    (
+                        "isFillable".into(),
+                        J::Bool(
+                            is_poly_kind(&nd.kind)
+                                || is_circle_kind(&nd.kind)
+                                || matches!(
+                                    nd.kind.as_str(),
+                                    "angle"
+                                        | "sector"
+                                        | "circumcirclesector"
+                                        | "area"
+                                        | "dynArea"
+                                        | "areaBetween"
+                                ),
+                        ),
+                    ),
+                    ("isDriver".into(), J::Bool(is_circle_driver)),
+                    ("nums".into(), nums),
+                    ("exprs".into(), exprs),
+                    (
+                        "x".into(),
+                        if row[0] == 0. && row[1].is_finite() {
+                            J::Number(row[1])
+                        } else {
+                            J::Null
+                        },
+                    ),
+                    (
+                        "y".into(),
+                        if row[0] == 0. && row[2].is_finite() {
+                            J::Number(row[2])
+                        } else {
+                            J::Null
+                        },
+                    ),
+                    (
+                        "metric".into(),
+                        if w.metric(i).is_finite() {
+                            J::Number(w.metric(i))
+                        } else {
+                            J::Null
+                        },
+                    ),
+                ]))
+            })
+            .collect();
+        let sliders: Vec<J> = s
+            .board
+            .sliders()
+            .iter()
+            .map(|name| {
+                let mut row = vec![J::String(name.clone()), J::Number(w.get_param(name))];
+                row.extend(doc.range(name).into_iter().map(J::Number));
+                J::Array(row)
+            })
+            .collect();
+        json_vec(J::Object(BTreeMap::from([
+            ("revision".into(), J::Number(s.rev as f64)),
+            ("canUndo".into(), J::Bool(s.board.can_undo())),
+            ("canRedo".into(), J::Bool(s.board.can_redo())),
+            ("mode".into(), J::String(doc.mode.clone())),
+            ("grid".into(), J::Bool(doc.grid != Some(false))),
+            ("snapGrid".into(), J::Bool(doc.snap_grid == Some(true))),
+            ("axes".into(), J::Bool(!doc.hide_axes)),
+            (
+                "angleUnit".into(),
+                J::String(
+                    if doc.angle_deg == Some(true) {
+                        "deg"
+                    } else {
+                        "rad"
+                    }
+                    .into(),
+                ),
+            ),
+            (
+                "selected".into(),
+                s.selected.clone().map(J::String).unwrap_or(J::Null),
+            ),
+            (
+                "box".into(),
+                J::Array(s.view.into_iter().map(J::Number).collect()),
+            ),
+            ("curves".into(), J::Array(curves)),
+            ("nodes".into(), J::Array(nodes)),
+            ("sliders".into(), J::Array(sliders)),
+        ])))
+    }))
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Stroke {
+    endpoints: [f32; 4],
+    style: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<Stroke>() == 32);
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct FillVertex {
+    pos: [f32; 2],
+    pad: [f32; 2],
+    color: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<FillVertex>() == 32);
+
+#[no_mangle]
+pub unsafe extern "C" fn sf_math_view(h: u64, p: *mut f64) -> i32 {
+    if p.is_null() || !p.is_aligned() {
+        return -1;
+    }
+    access(h, |s| {
+        std::ptr::copy_nonoverlapping(s.view.as_ptr(), p, 4);
+        1
+    })
+}
+
+fn dash_pattern(dash: u8) -> &'static [f64] {
+    match dash {
+        1 => &[8., 5.],
+        2 => &[2., 4.],
+        3 => &[10., 4., 2., 4.],
+        _ => &[],
+    }
+}
+
+fn emit_dashed_polyline(
+    samples: &[f64],
+    closed: bool,
+    dash: u8,
+    z: f64,
+    bounds: [f64; 4],
+    mut draw: impl FnMut(f64, f64, f64, f64),
+) {
+    let [l, t, r, bot] = bounds;
+    let pattern = dash_pattern(dash);
+    let mut remaining = 65536usize;
+    let mut emit_seg = |x: f64, y: f64, u: f64, v: f64, phase: &mut f64| {
+        if remaining == 0 {
+            return;
+        }
+        let (dx, dy) = (u - x, v - y);
+        let length = dx.hypot(dy) * z;
+        if !length.is_finite() || length == 0. {
+            *phase = 0.;
+            return;
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        for (d, a_min, a_max, start) in [(dx, l - 1., r + 1., x), (dy, bot - 1., t + 1., y)] {
+            if d == 0. {
+                if start < a_min || start > a_max {
+                    *phase = 0.;
+                    return;
+                }
+            } else {
+                let a = (a_min - start) / d;
+                let b = (a_max - start) / d;
+                lo = lo.max(a.min(b));
+                hi = hi.min(a.max(b));
+            }
+        }
+        if hi <= lo {
+            *phase = 0.;
+            return;
+        }
+        if pattern.is_empty() {
+            draw(x + lo * dx, y + lo * dy, x + hi * dx, y + hi * dy);
+            remaining -= 1;
+            return;
+        }
+        let period: f64 = pattern.iter().sum();
+        let start = lo * length;
+        let span = (hi - lo) * length;
+        let mut pos = (*phase + start).rem_euclid(period);
+        let mut d = 0.0_f64;
+        while d < span && remaining > 0 {
+            let mut acc = 0.0;
+            let mut idx = 0usize;
+            for (k, &seg_len) in pattern.iter().enumerate() {
+                if pos < acc + seg_len {
+                    idx = k;
+                    break;
+                }
+                acc += seg_len;
+            }
+            let step = (acc + pattern[idx] - pos).min(span - d);
+            if idx % 2 == 0 && step > 0. {
+                let a = lo + d / length;
+                let b = lo + (d + step) / length;
+                draw(x + a * dx, y + a * dy, x + b * dx, y + b * dy);
+                remaining -= 1;
+            }
+            d += step;
+            pos = (pos + step).rem_euclid(period);
+        }
+        *phase = (*phase + length).rem_euclid(period);
+    };
+
+    let mut phase = 0.0;
+    let mut first: Option<[f64; 2]> = None;
+    let mut prev: Option<[f64; 2]> = None;
+    for pair in samples.as_chunks::<2>().0 {
+        let (x, y) = (pair[0], pair[1]);
+        if !x.is_finite() || !y.is_finite() {
+            if closed {
+                if let (Some(a), Some(b)) = (prev, first) {
+                    emit_seg(a[0], a[1], b[0], b[1], &mut phase);
+                }
+            }
+            first = None;
+            prev = None;
+            phase = 0.;
+            continue;
+        }
+        if first.is_none() {
+            first = Some([x, y]);
+        }
+        if let Some(p) = prev {
+            emit_seg(p[0], p[1], x, y, &mut phase);
+        }
+        prev = Some([x, y]);
+    }
+    if closed {
+        if let (Some(a), Some(b)) = (prev, first) {
+            emit_seg(a[0], a[1], b[0], b[1], &mut phase);
+        }
+    }
+}
+
+fn draw_draft(
+    draft: &DraftPreview,
+    z: f64,
+    bounds: [f64; 4],
+    mut emit: impl FnMut(f64, f64, f64, f64, f32, [f32; 3]),
+) {
+    let blue = [0.035, 0.427, 0.820];
+    let mut emit_circle = |cx: f64, cy: f64, r: f64, dash: u8| {
+        if !r.is_finite() || r <= 1e-6 {
+            return;
+        }
+        let steps = ((r * z).sqrt() * 6.).ceil().clamp(24., 256.) as usize;
+        let mut pts = Vec::with_capacity((steps + 1) * 2);
+        for j in 0..=steps {
+            let (s, c) = (std::f64::consts::TAU * j as f64 / steps as f64).sin_cos();
+            pts.push(cx + r * c);
+            pts.push(cy + r * s);
+        }
+        emit_dashed_polyline(&pts, false, dash, z, bounds, |x, y, u, v| {
+            emit(x, y, u, v, 0.9, blue)
+        });
+    };
+    if draft.tool == "pen" && draft.stroke.len() >= 2 {
+        let flat: Vec<f64> = draft.stroke.iter().flat_map(|p| [p[0], p[1]]).collect();
+        emit_dashed_polyline(&flat, false, 0, z, bounds, |x, y, u, v| {
+            emit(x, y, u, v, 1.0, [0.157, 0.310, 0.502])
+        });
+        return;
+    }
+    for &[x, y] in &draft.anchors {
+        emit_circle(x, y, 9. / z, 0);
+    }
+    let mut pts = draft.anchors.clone();
+    if let Some(c) = draft.cursor {
+        pts.push(c);
+    }
+    if pts.len() < 2 {
+        return;
+    }
+    let (a, b) = (pts[0], pts[1]);
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let d = dx.hypot(dy);
+    match draft.tool.as_str() {
+        "circle" | "compass" if pts.len() == 2 && draft.tool == "circle" => {
+            emit_circle(a[0], a[1], d, 1);
+            emit_dashed_polyline(
+                &[a[0], a[1], b[0], b[1]],
+                false,
+                1,
+                z,
+                bounds,
+                |x, y, u, v| emit(x, y, u, v, 0.9, blue),
+            );
+        }
+        "compass" if pts.len() >= 3 => emit_circle(pts[2][0], pts[2][1], d, 1),
+        "semicircle" => {
+            let (mx, my) = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5);
+            let start = dy.atan2(dx) + std::f64::consts::PI;
+            let mut poly = Vec::with_capacity(66);
+            for j in 0..=32 {
+                let ang = start + std::f64::consts::PI * j as f64 / 32.;
+                poly.extend([mx + 0.5 * d * ang.cos(), my + 0.5 * d * ang.sin()]);
+            }
+            emit_dashed_polyline(&poly, false, 1, z, bounds, |x, y, u, v| {
+                emit(x, y, u, v, 0.9, blue)
+            });
+        }
+        "ellipse" if pts.len() >= 3 && d > 1e-4 => {
+            let c = d * 0.5;
+            let p = pts[2];
+            let semi_a =
+                ((p[0] - a[0]).hypot(p[1] - a[1]) + (p[0] - b[0]).hypot(p[1] - b[1])) * 0.5;
+            if semi_a > c + 1e-4 {
+                let semi_b = (semi_a * semi_a - c * c).sqrt();
+                let (ux, uy) = (dx / d, dy / d);
+                let (nx, ny) = (-uy, ux);
+                let (mx, my) = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5);
+                let mut poly = Vec::with_capacity(130);
+                for j in 0..=64 {
+                    let (s, cs) = (std::f64::consts::TAU * j as f64 / 64.).sin_cos();
+                    poly.extend([
+                        mx + semi_a * cs * ux + semi_b * s * nx,
+                        my + semi_a * cs * uy + semi_b * s * ny,
+                    ]);
+                }
+                emit_dashed_polyline(&poly, false, 1, z, bounds, |x, y, u, v| {
+                    emit(x, y, u, v, 0.9, blue)
+                });
+            }
+        }
+        _ => {
+            let flat: Vec<f64> = pts.iter().flat_map(|p| [p[0], p[1]]).collect();
+            let closed = matches!(draft.tool.as_str(), "polygon" | "many") && pts.len() >= 3;
+            // Match the final stroke for direct drawing. Keep construction guides dashed.
+            let guide = !matches!(
+                draft.tool.as_str(),
+                "segment" | "line" | "ray" | "arrow" | "polygon" | "many" | "chain"
+            );
+            emit_dashed_polyline(&flat, closed, u8::from(guide), z, bounds, |x, y, u, v| {
+                emit(x, y, u, v, 0.9, blue)
+            });
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sf_math_frame(
+    h: u64,
+    w: f64,
+    height: f64,
+    cx: f64,
+    cy: f64,
+    z: f64,
+    hx: f64,
+    hy: f64,
+    r: f64,
+    p: *mut Stroke,
+    cap: u32,
+) -> i32 {
+    if !(1.0..=16384.).contains(&w)
+        || !(1.0..=16384.).contains(&height)
+        || !(1.0..=1e6).contains(&z)
+        || ![cx, cy, hx, hy, r]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1e7)
+        || cap > 2_000_000
+        || p.is_null()
+        || !p.is_aligned()
+    {
+        return -1;
+    }
+    access(h, |s| {
+        s.board.set_grid_scale(sf_math_grid_step(z), 10. / z);
+        let b = &s.board;
+        let doc = b.document();
+        let (l, t, right, bot) = (
+            cx - w / (2. * z),
+            cy + height / (2. * z),
+            cx + w / (2. * z),
+            cy - height / (2. * z),
+        );
+        let bounds = [l, t, right, bot];
+        let mut count = 0usize;
+        let mut emit = |x: f64, y: f64, u: f64, v: f64, radius: f32, color: [f32; 3]| {
+            let (sx, sy, su, sv) = (
+                (x - cx) * z + w * 0.5,
+                (cy - y) * z + height * 0.5,
+                (u - cx) * z + w * 0.5,
+                (cy - v) * z + height * 0.5,
+            );
+            if ![sx, sy, su, sv].iter().all(|a| a.is_finite()) {
+                return;
+            }
+            let (mut a, mut bb) = (0.0_f64, 1.0_f64);
+            for (d, start, end) in [
+                (su - sx, -10. - sx, w + 10. - sx),
+                (sv - sy, -10. - sy, height + 10. - sy),
+            ] {
+                if d == 0. {
+                    if start > 0. || end < 0. {
+                        return;
+                    }
+                } else {
+                    let (i, j) = (start / d, end / d);
+                    a = a.max(i.min(j));
+                    bb = bb.min(i.max(j));
+                }
+            }
+            if a > bb {
+                return;
+            }
+            let end = [
+                sx + a * (su - sx),
+                sy + a * (sv - sy),
+                sx + bb * (su - sx),
+                sy + bb * (sv - sy),
+            ];
+            if end.iter().any(|v| !v.is_finite() || v.abs() > 2e4) {
+                return;
+            }
+            if count < cap as usize {
+                p.add(count).write(Stroke {
+                    endpoints: end.map(|x| x as f32),
+                    style: [color[0], color[1], color[2], radius],
+                });
+            }
+            count += 1;
+        };
+        let step = sf_math_grid_step(z);
+        let grid = [0.91, 0.935, 0.968];
+        let axis = [0.55, 0.61, 0.69];
+        if doc.grid != Some(false) {
+            for i in (l / step).ceil() as i64..=(right / step).floor() as i64 {
+                let x = i as f64 * step;
+                emit(x, t, x, bot, 0.4, grid);
+            }
+            for i in (bot / step).ceil() as i64..=(t / step).floor() as i64 {
+                let y = i as f64 * step;
+                emit(l, y, right, y, 0.4, grid);
+            }
+        }
+        if !doc.hide_axes {
+            emit(0., t, 0., bot, 0.65, axis);
+            emit(l, 0., right, 0., 0.65, axis);
+            // Crisp axis arrowheads matching svg.js
+            let arr = 8. / z;
+            let wing = 4. / z;
+            emit(right - arr, wing, right, 0., 0.65, axis);
+            emit(right - arr, -wing, right, 0., 0.65, axis);
+            emit(-wing, t - arr, 0., t, 0.65, axis);
+            emit(wing, t - arr, 0., t, 0.65, axis);
+        }
+        let preview = (r > 0.).then(|| b.snap(hx, hy, r));
+        let orange = [0.96, 0.45, 0.07];
+        let halo = [0.58, 0.77, 0.99];
+        let sel_key = s.selected.as_deref();
+
+        // Curves (all 5 kinds: explicit, parametric, polar, implicit, inequality boundaries)
+        for i in 0..doc.curves.len() {
+            if doc.is_hidden_curve(i) {
+                continue;
+            }
+            let key = format!("f{i}");
+            let st = doc.styles.get(&key);
+            let ck = b.world().metadata(i).first().copied().unwrap_or(0.) as i32;
+            let radius = st.map_or(1.25, |x| x.width as f32 * 0.5);
+            let dash = st.map_or(
+                if ck == 4 && b.world().curve_strict(i) {
+                    1
+                } else {
+                    0
+                },
+                |x| x.dash,
+            );
+            let color = if preview.is_some_and(|(n, _)| match n[0] as i32 {
+                10 => n[1] == i as f64,
+                12 => n[1] == i as f64 || n[2] == i as f64,
+                13 => n[2] == i as f64,
+                _ => false,
+            }) {
+                orange
+            } else {
+                curve_color(doc, i)
+            };
+            let samples = b.world().plot(i, &bounds, z * 2., false);
+            if sel_key == Some(key.as_str()) {
+                emit_dashed_polyline(&samples, false, dash, z, bounds, |x, y, u, v| {
+                    emit(x, y, u, v, radius + 3.0, halo);
+                });
+            }
+            emit_dashed_polyline(&samples, false, dash, z, bounds, |x, y, u, v| {
+                emit(x, y, u, v, radius, color);
+            });
+        }
+
+        // Orbit trail
+        for (p, q) in s.trail.iter().zip(s.trail.iter().skip(1)) {
+            emit(p[0], p[1], q[0], q[1], 1.65, [0.97, 0.42, 0.12]);
+        }
+
+        // Non-point nodes first, then points on top
+        for points in [false, true] {
+            for (i, nd) in doc.nodes.iter().enumerate() {
+                if doc.is_hidden_node(i) {
+                    continue;
+                }
+                let k = nd.kind.as_str();
+                if matches!(
+                    k,
+                    "exprScalar"
+                        | "conicEccentricity"
+                        | "noteText"
+                        | "area"
+                        | "dynArea"
+                        | "areaBetween"
+                        | "distance"
+                        | "measureArea"
+                        | "slopeMark"
+                ) {
+                    continue;
+                }
+                let is_pt = is_point_kind(k);
+                if points != is_pt {
+                    continue;
+                }
+                let [status, x, y, u, v] = b.value(i);
+                if status != 0. {
+                    continue;
+                }
+                let key = format!("n{i}");
+                let st = doc.styles.get(&key);
+                let is_selected = sel_key == Some(key.as_str());
+                let width_rad = st.map_or(if k == "locus" { 1.1 } else { 1.0 }, |x| {
+                    x.width as f32 * 0.5
+                });
+                let default_dash = if matches!(k, "deriv" | "conicAsymptote" | "conicDirectrix") {
+                    1
+                } else {
+                    0
+                };
+                let dash = st.map_or(default_dash, |x| x.dash);
+                let color = if preview.is_some_and(|(m, _)| match m[0] as i32 {
+                    9 | 13 => m[1] == i as f64,
+                    8 => m[1] == i as f64 || m[2] == i as f64,
+                    _ => false,
+                }) {
+                    orange
+                } else {
+                    node_color(doc, i, nd)
+                };
+                if is_pt {
+                    let pr = st.map_or(
+                        match k {
+                            "point" => 4.5,
+                            "glider" | "curvePoint" => 5.0,
+                            _ => 4.0,
+                        },
+                        |x| x.width as f32 + 2.5,
+                    );
+                    if is_selected {
+                        emit(x, y, x, y, pr + 3.5, halo);
+                    }
+                    emit(x, y, x, y, pr, color);
+                    if matches!(k, "glider" | "curvePoint") {
+                        emit(x, y, x, y, (pr - 2.2).max(1.5), [1.; 3]);
+                    }
+                    continue;
+                }
+                match k {
+                    "deriv" => {
+                        let samples = b.world().plot(nd.nums[0] as usize, &bounds, z * 2., true);
+                        if is_selected {
+                            emit_dashed_polyline(&samples, false, dash, z, bounds, |a, b, c, d| {
+                                emit(a, b, c, d, width_rad + 3., halo)
+                            });
+                        }
+                        emit_dashed_polyline(&samples, false, dash, z, bounds, |a, b, c, d| {
+                            emit(a, b, c, d, width_rad, color)
+                        });
+                    }
+                    "locus" => {
+                        let samples = b.locus_samples(i);
+                        if is_selected {
+                            emit_dashed_polyline(samples, false, dash, z, bounds, |a, b, c, d| {
+                                emit(a, b, c, d, width_rad + 3., halo)
+                            });
+                        }
+                        emit_dashed_polyline(samples, false, dash, z, bounds, |a, b, c, d| {
+                            emit(a, b, c, d, 1.4, color)
+                        });
+                    }
+                    "pen" => {
+                        let flat: Vec<f64> = nd.stroke.iter().flat_map(|q| [q[0], q[1]]).collect();
+                        if is_selected {
+                            emit_dashed_polyline(&flat, false, dash, z, bounds, |a, b, c, d| {
+                                emit(a, b, c, d, width_rad + 3., halo)
+                            });
+                        }
+                        emit_dashed_polyline(&flat, false, dash, z, bounds, |a, b, c, d| {
+                            emit(a, b, c, d, width_rad, color)
+                        });
+                    }
+                    "segment" => {
+                        if is_selected {
+                            emit_dashed_polyline(
+                                &[x, y, u, v],
+                                false,
+                                dash,
+                                z,
+                                bounds,
+                                |a, b, c, d| emit(a, b, c, d, width_rad + 3., halo),
+                            );
+                        }
+                        emit_dashed_polyline(
+                            &[x, y, u, v],
+                            false,
+                            dash,
+                            z,
+                            bounds,
+                            |a, b, c, d| emit(a, b, c, d, width_rad, color),
+                        );
+                    }
+                    "arrow" => {
+                        if is_selected {
+                            emit(x, y, u, v, width_rad + 3., halo);
+                        }
+                        emit_dashed_polyline(
+                            &[x, y, u, v],
+                            false,
+                            dash,
+                            z,
+                            bounds,
+                            |a, b, c, d| emit(a, b, c, d, width_rad, color),
+                        );
+                        let (dx, dy) = (u - x, v - y);
+                        let len = dx.hypot(dy);
+                        if len > 1e-9 {
+                            let scale = 10. / (len * z);
+                            for j in [-0.42_f64, 0.42_f64] {
+                                emit(
+                                    u,
+                                    v,
+                                    u + (-dx + j * dy) * scale,
+                                    v + (-dy - j * dx) * scale,
+                                    width_rad,
+                                    color,
+                                );
+                            }
+                        }
+                    }
+                    _ if is_line_kind(k) => {
+                        let (dx, dy) = (u - x, v - y);
+                        let denom = dx * dx + dy * dy;
+                        if denom < 1e-20 {
+                            continue;
+                        }
+                        let a = ((cx - x) * dx + (cy - y) * dy) / denom;
+                        let span = w.hypot(height) / (z * denom.sqrt());
+                        let lo = if k == "ray" {
+                            (a - span).max(0.)
+                        } else {
+                            a - span
+                        };
+                        if lo > a + span {
+                            continue;
+                        }
+                        let pts = [
+                            x + lo * dx,
+                            y + lo * dy,
+                            x + (a + span) * dx,
+                            y + (a + span) * dy,
+                        ];
+                        if is_selected {
+                            emit_dashed_polyline(&pts, false, dash, z, bounds, |a, b, c, d| {
+                                emit(a, b, c, d, width_rad + 3., halo)
+                            });
+                        }
+                        emit_dashed_polyline(&pts, false, dash, z, bounds, |a, b, c, d| {
+                            emit(a, b, c, d, width_rad, color)
+                        });
+                    }
+                    _ if is_circle_kind(k) => {
+                        let steps = ((u * z).sqrt() * 7.).ceil().clamp(32., 4096.) as usize;
+                        let mut poly = Vec::with_capacity((steps + 1) * 2);
+                        for j in 0..=steps {
+                            let (sn, cs) =
+                                (std::f64::consts::TAU * j as f64 / steps as f64).sin_cos();
+                            poly.extend([x + u * cs, y + u * sn]);
+                        }
+                        if is_selected {
+                            emit_dashed_polyline(&poly, false, dash, z, bounds, |a, b, c, d| {
+                                emit(a, b, c, d, width_rad + 3., halo)
+                            });
+                        }
+                        emit_dashed_polyline(&poly, false, dash, z, bounds, |a, b, c, d| {
+                            emit(a, b, c, d, width_rad, color)
+                        });
+                    }
+                    _ if is_poly_kind(k)
+                        || is_chain_kind(k)
+                        || is_arc_kind(k)
+                        || is_conic_kind(k)
+                        || k == "angle" =>
+                    {
+                        let raw_path = b.world().path(i);
+                        let is_sector = matches!(k, "sector" | "circumcirclesector" | "angle")
+                            && !(k == "angle" && (b.world().metric(i) - 90.).abs() < 1e-3);
+                        let mut poly =
+                            Vec::with_capacity(raw_path.len() + if is_sector { 2 } else { 0 });
+                        if is_sector {
+                            poly.extend([x, y]);
+                        }
+                        poly.extend(raw_path);
+                        let closed = is_poly_kind(k) || is_sector;
+                        if is_selected {
+                            emit_dashed_polyline(&poly, closed, dash, z, bounds, |a, b, c, d| {
+                                emit(a, b, c, d, width_rad + 3., halo)
+                            });
+                        }
+                        emit_dashed_polyline(&poly, closed, dash, z, bounds, |a, b, c, d| {
+                            emit(a, b, c, d, width_rad, color)
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Value-table overlay markers
+        if let Some((pts, color)) = &s.table_overlay {
+            for &[x, y] in pts {
+                emit(x, y, x, y, 5.0, *color);
+                emit(x, y, x, y, 3.0, [1.; 3]);
+            }
+        }
+
+        // Live draft preview
+        if let Some(draft) = &s.draft {
+            draw_draft(draft, z, bounds, &mut emit);
+        }
+
+        // Snap hover ring
+        if let Some((_, [x, y])) = preview {
+            emit(x, y, x, y, 7., orange);
+        }
+        if count > cap as usize {
+            return -(count as i32);
+        }
+        if !s.fixed_view {
+            s.view = [l, t, right, bot];
+        }
+        count as i32
+    })
+}
+
+struct FillTarget {
+    out: *mut FillVertex,
+    cap: usize,
+    count: usize,
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+    z: f64,
+}
+
+impl FillTarget {
+    fn push_tri(&mut self, a: [f64; 2], b: [f64; 2], c: [f64; 2], color: [f32; 4]) {
+        let to_scr = |p: [f64; 2]| {
+            [
+                (p[0] - self.cx) * self.z + self.w * 0.5,
+                (self.cy - p[1]) * self.z + self.h * 0.5,
+            ]
+        };
+        let (sa, sb, sc) = (to_scr(a), to_scr(b), to_scr(c));
+        if [sa, sb, sc]
+            .iter()
+            .flatten()
+            .any(|v| !v.is_finite() || v.abs() > 1e5)
+        {
+            return;
+        }
+        if self.count + 3 <= self.cap {
+            unsafe {
+                self.out.add(self.count).write(FillVertex {
+                    pos: [sa[0] as f32, sa[1] as f32],
+                    pad: [0.; 2],
+                    color,
+                });
+                self.out.add(self.count + 1).write(FillVertex {
+                    pos: [sb[0] as f32, sb[1] as f32],
+                    pad: [0.; 2],
+                    color,
+                });
+                self.out.add(self.count + 2).write(FillVertex {
+                    pos: [sc[0] as f32, sc[1] as f32],
+                    pad: [0.; 2],
+                    color,
+                });
+            }
+        }
+        self.count += 3;
+    }
+}
+
+fn signed_area(pts: &[[f64; 2]]) -> f64 {
+    let mut s = 0.;
+    let n = pts.len();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        s += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1];
+    }
+    s * 0.5
+}
+
+fn point_in_tri(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let cross = |o: [f64; 2], u: [f64; 2], v: [f64; 2]| {
+        (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+    };
+    cross(a, b, p) >= -1e-12 && cross(b, c, p) >= -1e-12 && cross(c, a, p) >= -1e-12
+}
+
+fn triangulate_poly(raw: &[[f64; 2]], mut emit_tri: impl FnMut([f64; 2], [f64; 2], [f64; 2])) {
+    let n = raw.len();
+    if n < 3 {
+        return;
+    }
+    // Convex cell polygons from marching squares (<= 6 vertices)
+    if n <= 6 {
+        for i in 1..(n - 1) {
+            emit_tri(raw[0], raw[i], raw[i + 1]);
+        }
+        return;
+    }
+    // ExplicitY inequality ribbons end with (last_x, cap), (first_x, cap)
+    let cap_y = raw[n - 1][1];
+    if n >= 6
+        && (raw[n - 1][1] - raw[n - 2][1]).abs() < 1e-12
+        && (raw[n - 1][0] - raw[0][0]).abs() < 1e-9
+        && (raw[n - 2][0] - raw[n - 3][0]).abs() < 1e-9
+    {
+        for i in 0..(n - 3) {
+            let a = raw[i];
+            let b = raw[i + 1];
+            let ac = [a[0], cap_y];
+            let bc = [b[0], cap_y];
+            emit_tri(a, b, bc);
+            emit_tri(a, bc, ac);
+        }
+        return;
+    }
+    // General simple polygon: ear clipping with bounded safety loop
+    let mut pts: Vec<[f64; 2]> = raw.to_vec();
+    if signed_area(&pts) < 0. {
+        pts.reverse();
+    }
+    let mut guard = pts.len() * pts.len() + 16;
+    while pts.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = pts.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let prev = pts[(i + m - 1) % m];
+            let cur = pts[i];
+            let next = pts[(i + 1) % m];
+            let cross =
+                (cur[0] - prev[0]) * (next[1] - prev[1]) - (cur[1] - prev[1]) * (next[0] - prev[0]);
+            if cross <= 1e-12 {
+                continue;
+            }
+            let ear = (0..m).all(|j| {
+                j == i
+                    || j == (i + m - 1) % m
+                    || j == (i + 1) % m
+                    || !point_in_tri(pts[j], prev, cur, next)
+            });
+            if ear {
+                emit_tri(prev, cur, next);
+                pts.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if pts.len() == 3 {
+        emit_tri(pts[0], pts[1], pts[2]);
+    } else {
+        for i in 1..(pts.len().saturating_sub(1)) {
+            emit_tri(pts[0], pts[i], pts[i + 1]);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sf_math_fills(
+    h: u64,
+    w: f64,
+    height: f64,
+    cx: f64,
+    cy: f64,
+    z: f64,
+    vertices: *mut FillVertex,
+    cap: u32,
+) -> i32 {
+    if !(1.0..=16384.).contains(&w)
+        || !(1.0..=16384.).contains(&height)
+        || !(1.0..=1e6).contains(&z)
+        || ![cx, cy].iter().all(|v| v.is_finite() && v.abs() <= 1e7)
+        || cap > 4_000_000
+        || (cap > 0 && (vertices.is_null() || !vertices.is_aligned()))
+    {
+        return -1;
+    }
+    access(h, |s| {
+        let b = &s.board;
+        let doc = b.document();
+        let (l, t, right, bot) = (
+            cx - w / (2. * z),
+            cy + height / (2. * z),
+            cx + w / (2. * z),
+            cy - height / (2. * z),
+        );
+        let bounds = [l, t, right, bot];
+        let mut target = FillTarget {
+            out: vertices,
+            cap: cap as usize,
+            count: 0,
+            cx,
+            cy,
+            w,
+            h: height,
+            z,
+        };
+
+        // 1. Inequality fills
+        for i in 0..doc.curves.len() {
+            if doc.is_hidden_curve(i)
+                || b.world().metadata(i).first().copied().unwrap_or(0.) as i32 != 4
+            {
+                continue;
+            }
+            let key = format!("f{i}");
+            let op = doc
+                .styles
+                .get(&key)
+                .and_then(|st| st.fill_opacity)
+                .unwrap_or(0.22) as f32;
+            if op <= 0. {
+                continue;
+            }
+            let rgb = curve_color(doc, i);
+            let rgba = [rgb[0], rgb[1], rgb[2], op];
+            let raw = b.world().fill_region(i, &bounds, z * 2.);
+            let mut poly = Vec::new();
+            let mut flush = |poly: &mut Vec<[f64; 2]>| {
+                triangulate_poly(poly, |a, bb, c| {
+                    target.push_tri(a, bb, c, rgba);
+                });
+                poly.clear();
+            };
+            for pair in raw.as_chunks::<2>().0 {
+                if pair[0].is_finite() && pair[1].is_finite() {
+                    poly.push([pair[0], pair[1]]);
+                } else if !poly.is_empty() {
+                    flush(&mut poly);
+                }
+            }
+            if !poly.is_empty() {
+                flush(&mut poly);
+            }
+        }
+
+        // 2. Node fills (areas, polygons, sectors, angles, filled circles)
+        for (i, nd) in doc.nodes.iter().enumerate() {
+            if doc.is_hidden_node(i) {
+                continue;
+            }
+            let [status, x, y, u, _] = b.value(i);
+            if status != 0. {
+                continue;
+            }
+            let key = format!("n{i}");
+            let st = doc.styles.get(&key);
+            let k = nd.kind.as_str();
+            let rgb = if st.is_some() {
+                node_color(doc, i, nd)
+            } else if matches!(k, "area" | "dynArea" | "areaBetween") {
+                [0.188, 0.686, 0.612]
+            } else {
+                [0.271, 0.553, 0.929]
+            };
+            match k {
+                "area" | "dynArea" => {
+                    let op = st.and_then(|x| x.fill_opacity).unwrap_or(0.24) as f32;
+                    let (a_x, b_x) = if k == "area" {
+                        (nd.nums[1].min(nd.nums[2]), nd.nums[1].max(nd.nums[2]))
+                    } else {
+                        (x.min(y), x.max(y))
+                    };
+                    let lo = a_x.max(l);
+                    let hi = b_x.min(right);
+                    if hi <= lo || op <= 0. {
+                        continue;
+                    }
+                    let f_idx = nd.nums[0] as usize;
+                    let steps = (((hi - lo) * z / 3.).ceil() as usize).clamp(16, 320);
+                    let rgba = [rgb[0], rgb[1], rgb[2], op];
+                    let mut px = lo;
+                    let mut py = b.world().eval(f_idx, px).clamp(bot - 2., t + 2.);
+                    for j in 1..=steps {
+                        let nx = lo + (hi - lo) * j as f64 / steps as f64;
+                        let ny = b.world().eval(f_idx, nx);
+                        if py.is_finite() && ny.is_finite() {
+                            let nyc = ny.clamp(bot - 2., t + 2.);
+                            target.push_tri([px, 0.], [nx, 0.], [nx, nyc], rgba);
+                            target.push_tri([px, 0.], [nx, nyc], [px, py], rgba);
+                            py = nyc;
+                        } else {
+                            py = ny;
+                        }
+                        px = nx;
+                    }
+                }
+                "areaBetween" => {
+                    let op = st.and_then(|x| x.fill_opacity).unwrap_or(0.24) as f32;
+                    let lo = x.min(y).max(l);
+                    let hi = x.max(y).min(right);
+                    if hi <= lo || op <= 0. {
+                        continue;
+                    }
+                    let f_idx = nd.nums[0] as usize;
+                    let g_idx = nd.nums[1] as usize;
+                    let steps = (((hi - lo) * z / 3.).ceil() as usize).clamp(16, 240);
+                    let rgba = [rgb[0], rgb[1], rgb[2], op];
+                    let mut px = lo;
+                    let mut p1 = b.world().eval(f_idx, px);
+                    let mut p2 = b.world().eval(g_idx, px);
+                    for j in 1..=steps {
+                        let nx = lo + (hi - lo) * j as f64 / steps as f64;
+                        let n1 = b.world().eval(f_idx, nx);
+                        let n2 = b.world().eval(g_idx, nx);
+                        if [p1, p2, n1, n2].iter().all(|v| v.is_finite()) {
+                            target.push_tri([px, p1], [nx, n1], [nx, n2], rgba);
+                            target.push_tri([px, p1], [nx, n2], [px, p2], rgba);
+                        }
+                        px = nx;
+                        p1 = n1;
+                        p2 = n2;
+                    }
+                }
+                _ if is_poly_kind(k) => {
+                    let op = st.and_then(|x| x.fill_opacity).unwrap_or(0.18) as f32;
+                    if op <= 0. {
+                        continue;
+                    }
+                    let pts: Vec<[f64; 2]> = b.world().path(i).as_chunks::<2>().0.to_vec();
+                    let rgba = [rgb[0], rgb[1], rgb[2], op];
+                    triangulate_poly(&pts, |a, bb, c| {
+                        target.push_tri(a, bb, c, rgba);
+                    });
+                }
+                "sector" | "circumcirclesector" | "angle" => {
+                    if k == "angle" && (b.world().metric(i) - 90.).abs() < 1e-3 {
+                        continue;
+                    }
+                    let op = st.and_then(|x| x.fill_opacity).unwrap_or(0.18) as f32;
+                    if op <= 0. {
+                        continue;
+                    }
+                    let pts: Vec<[f64; 2]> = b.world().path(i).as_chunks::<2>().0.to_vec();
+                    let rgba = [rgb[0], rgb[1], rgb[2], op];
+                    for pair in pts.windows(2) {
+                        target.push_tri([x, y], pair[0], pair[1], rgba);
+                    }
+                }
+                _ if is_circle_kind(k) => {
+                    let Some(op) = st.and_then(|x| x.fill_opacity).map(|v| v as f32) else {
+                        continue;
+                    };
+                    if op <= 0. || u <= 1e-6 {
+                        continue;
+                    }
+                    let steps = ((u * z).sqrt() * 5.).ceil().clamp(24., 180.) as usize;
+                    let rgba = [rgb[0], rgb[1], rgb[2], op];
+                    let mut prev = [x + u, y];
+                    for j in 1..=steps {
+                        let (sn, cs) = (std::f64::consts::TAU * j as f64 / steps as f64).sin_cos();
+                        let next = [x + u * cs, y + u * sn];
+                        target.push_tri([x, y], prev, next, rgba);
+                        prev = next;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if target.count > target.cap {
+            -(target.count as i32)
+        } else {
+            target.count as i32
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_labels(
+    h: u64,
+    w: f64,
+    height: f64,
+    cx: f64,
+    cy: f64,
+    z: f64,
+) -> SFBytesResult {
+    owned_bytes(access(h, |s| {
+        if !(1.0..=16384.).contains(&w)
+            || !(1.0..=16384.).contains(&height)
+            || !(1.0..=1e6).contains(&z)
+        {
+            return json_vec(J::Array(vec![]));
+        }
+        let b = &s.board;
+        let doc = b.document();
+        let world = b.world();
+        let (l, t, right, bot) = (
+            cx - w / (2. * z),
+            cy + height / (2. * z),
+            cx + w / (2. * z),
+            cy - height / (2. * z),
+        );
+        let bounds = [l, t, right, bot];
+        let to_scr = |wx: f64, wy: f64| ((wx - cx) * z + w * 0.5, (cy - wy) * z + height * 0.5);
+        let mut items = Vec::new();
+        let mut push_label =
+            |key: String, text: String, sx: f64, sy: f64, color: String, size: f64| {
+                if text.is_empty()
+                    || !sx.is_finite()
+                    || !sy.is_finite()
+                    || sx < -40.
+                    || sx > w + 40.
+                    || sy < -24.
+                    || sy > height + 24.
+                {
+                    return;
+                }
+                items.push(J::Object(BTreeMap::from([
+                    ("key".into(), J::String(key)),
+                    ("text".into(), J::String(text)),
+                    ("x".into(), J::Number(sx)),
+                    ("y".into(), J::Number(sy)),
+                    ("color".into(), J::String(color)),
+                    ("size".into(), J::Number(size)),
+                ])));
+            };
+
+        for (i, nd) in doc.nodes.iter().enumerate() {
+            if doc.is_hidden_node(i)
+                || matches!(nd.kind.as_str(), "exprScalar" | "conicEccentricity")
+            {
+                continue;
+            }
+            let [status, x, y, u, v] = b.value(i);
+            if status != 0. {
+                continue;
+            }
+            let key = format!("n{i}");
+            let st = doc.styles.get(&key);
+            let k = nd.kind.as_str();
+            let metric = world.metric(i);
+            let (ox, oy) = doc
+                .label_offsets
+                .get(&key)
+                .map_or((0., 0.), |o| (o[0], o[1]));
+            let (px, py) = to_scr(x, y);
+            if matches!(k, "noteText" | "distance" | "measureArea" | "slopeMark") {
+                let text = match k {
+                    "noteText" => nd.exprs.first().cloned().unwrap_or_default(),
+                    "distance" => fmt_num(metric),
+                    "slopeMark" => format!("k = {}", fmt_num(metric)),
+                    _ => format!("S = {}", fmt_num(metric)),
+                };
+                let color = rgb_to_hex(node_color(doc, i, nd));
+                let size = if k == "noteText" { 17. } else { 14. };
+                push_label(key, text, px + 4. + ox, py - 14. + oy, color, size);
+                continue;
+            }
+            let default_lm = if is_point_kind(k) {
+                if st.is_some_and(|x| x.hide_label) {
+                    0
+                } else {
+                    1
+                }
+            } else if k == "angle" {
+                2
+            } else {
+                0
+            };
+            let lm = doc.label_modes.get(&key).copied().unwrap_or(default_lm);
+            if lm == 0 {
+                continue;
+            }
+            let name = node_display_name(doc, i);
+            let val = if is_point_kind(k) {
+                format!("({}, {})", fmt_num(x), fmt_num(y))
+            } else if k == "angle" {
+                format!("{}°", fmt_num(metric))
+            } else if k == "segment" {
+                fmt_num(metric)
+            } else if is_circle_kind(k) {
+                format!("r = {}", fmt_num(u))
+            } else if is_poly_kind(k) {
+                format!("S = {}", fmt_num(metric))
+            } else if is_line_kind(k) && metric.is_finite() {
+                format!("k = {}", fmt_num(metric))
+            } else {
+                String::new()
+            };
+            let text = match lm {
+                1 => name,
+                2 => {
+                    if val.is_empty() {
+                        name
+                    } else {
+                        val
+                    }
+                }
+                _ => {
+                    if val.is_empty() {
+                        name
+                    } else {
+                        format!("{name} = {val}")
+                    }
+                }
+            };
+            let (mut lx, mut ly) = (px + 8., py - 18.);
+            if is_finite_line_kind(k) {
+                let (qx, qy) = to_scr(u, v);
+                lx = (px + qx) * 0.5 + 6.;
+                ly = (py + qy) * 0.5 - 12.;
+            } else if is_circle_kind(k) {
+                let r_px = u * z;
+                lx = px + r_px * 0.72 + 6.;
+                ly = py - r_px * 0.72 - 12.;
+            } else if is_poly_kind(k) {
+                let path = world.path(i);
+                let mut sx = 0.;
+                let mut sy = 0.;
+                let mut cnt = 0usize;
+                for q in path.as_chunks::<2>().0 {
+                    if q[0].is_finite() && q[1].is_finite() {
+                        sx += q[0];
+                        sy += q[1];
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    let c = to_scr(sx / cnt as f64, sy / cnt as f64);
+                    lx = c.0 - 16.;
+                    ly = c.1 - 8.;
+                }
+            }
+            push_label(
+                key,
+                text,
+                lx + ox,
+                ly + oy,
+                "#142136".into(),
+                if is_point_kind(k) { 14. } else { 13. },
+            );
+        }
+
+        for (i, raw) in doc.curves.iter().enumerate() {
+            if doc.is_hidden_curve(i) {
+                continue;
+            }
+            let key = format!("f{i}");
+            let lm = doc.label_modes.get(&key).copied().unwrap_or(0);
+            if lm == 0 {
+                continue;
+            }
+            let samples = world.plot(i, &bounds, z, false);
+            let cname = curve_display_name(doc, world, i);
+            let (ox, oy) = doc
+                .label_offsets
+                .get(&key)
+                .map_or((0., 0.), |o| (o[0], o[1]));
+            for q in samples.as_chunks::<2>().0 {
+                if !q[0].is_finite() || !q[1].is_finite() {
+                    continue;
+                }
+                let (sx, sy) = to_scr(q[0], q[1]);
+                if sx > 18. && sx < w - 80. && sy > 20. && sy < height - 24. {
+                    let text = match lm {
+                        1 => cname,
+                        2 => raw.clone(),
+                        _ => format!("{cname}: {raw}"),
+                    };
+                    push_label(
+                        key,
+                        text,
+                        sx + 6. + ox,
+                        sy - 16. + oy,
+                        rgb_to_hex(curve_color(doc, i)),
+                        13.,
+                    );
+                    break;
+                }
+            }
+        }
+        json_vec(J::Array(items))
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_grid_step(z: f64) -> f64 {
+    if !(1.0..=1e6).contains(&z) {
+        return 0.;
+    }
+    let base = 10f64.powf((40. / z).log10().floor());
+    [1., 2., 5., 10.]
+        .into_iter()
+        .map(|x| x * base)
+        .find(|x| x * z >= 40.)
+        .unwrap_or(10. * base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exec_json(h: u64, payload: &str) -> J {
+        unsafe {
+            let res = sf_math_exec(
+                h,
+                sf_math_revision(h),
+                payload.as_ptr(),
+                payload.len() as u32,
+            );
+            let bytes = std::slice::from_raw_parts(res.ptr, res.len);
+            let out = parse(std::str::from_utf8(bytes).unwrap()).unwrap();
+            super::super::sf_bytes_free(res);
+            out
+        }
+    }
+
+    #[test]
+    fn segment_preview_and_restored_solid_are_continuous() {
+        let draft = DraftPreview {
+            tool: "segment".into(),
+            anchors: vec![[-2., 1.]],
+            cursor: Some([2., 1.]),
+            stroke: vec![],
+        };
+        let mut spans = vec![];
+        draw_draft(&draft, 60., [-5., 4., 5., -4.], |x, y, u, v, _, _| {
+            if y == 1. && v == 1. {
+                spans.push((x, u));
+            }
+        });
+        assert_eq!(spans, [(-2., 2.)]);
+        let h = sf_math_create();
+        let ok = |cmd| assert_eq!(exec_json(h, cmd).get("ok"), Some(&J::Bool(true)));
+        ok(
+            r#"{"action":"tool","tool":"segment","picks":[{"kind":"world","x":-2,"y":1},{"kind":"world","x":2,"y":1}],"radius":0.1}"#,
+        );
+        let strokes = || {
+            let mut buf = vec![Stroke::default(); 4096];
+            let n = unsafe {
+                sf_math_frame(
+                    h,
+                    600.,
+                    480.,
+                    0.,
+                    0.,
+                    60.,
+                    0.,
+                    0.,
+                    0.,
+                    buf.as_mut_ptr(),
+                    4096,
+                )
+            };
+            assert!(n > 0);
+            buf[..n as usize]
+                .iter()
+                .filter(|s| s.style[..3] == [1., 0., 0.])
+                .map(|s| s.endpoints)
+                .collect::<Vec<_>>()
+        };
+        ok(r##"{"action":"style","key":"n2","color":"#ff0000","dash":1}"##);
+        assert!(strokes().len() > 10);
+        ok(r#"{"action":"style","key":"n2","dash":0}"#);
+        assert_eq!(strokes(), [[180., 180., 420., 180.]]);
+        access(h, |s| {
+            let raw = encode(s).unwrap();
+            let (doc, _) = decode(std::str::from_utf8(&raw).unwrap()).unwrap();
+            assert_eq!(doc.styles["n2"].dash, 0);
+        });
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn chrome_reexport_preserves_names_and_geometry() {
+        for (text, k) in [
+            (
+                include_str!("../../../../docs/native-math/web-lesson.sfgraph"),
+                1.0_f64,
+            ),
+            (
+                include_str!("../../../../docs/native-math/web-edited.sfgraph"),
+                2.0_f64,
+            ),
+        ] {
+            let (d, view) = decode(text).unwrap();
+            let mut board = Board::default();
+            board.replace(d).unwrap();
+            for (i, x, y) in [
+                (0, -1. / k.sqrt(), 1.),
+                (1, 1. / k.sqrt(), 1.),
+                (2, 1.5, 2.25 * k),
+                (9, 3., -1.),
+            ] {
+                let v = board.value(i);
+                assert!((v[1] - x).hypot(v[2] - y) < 1e-9);
+            }
+            let mut s = Session {
+                board,
+                view,
+                rev: 1,
+                fixed_view: false,
+                orbit: false,
+                trail: Default::default(),
+                selected: None,
+                draft: None,
+                table_overlay: None,
+            };
+            assert_eq!(
+                parse(std::str::from_utf8(&encode(&s).unwrap()).unwrap()),
+                parse(text)
+            );
+            s.board.construct(14, [-4., -2., 1., -3.], 0.1).unwrap();
+            s.board.history(false).unwrap();
+            assert_eq!(
+                parse(std::str::from_utf8(&encode(&s).unwrap()).unwrap()),
+                parse(text)
+            );
+        }
+    }
+
+    #[test]
+    fn simulator_lesson_roundtrip() {
+        let (d, view) =
+            decode(include_str!("../../../../docs/native-math/lesson.sfgraph")).unwrap();
+        let mut board = Board::default();
+        board.replace(d.clone()).unwrap();
+        for (i, x, y) in [(0, -1., 1.), (1, 1., 1.), (2, 1.5, 2.25), (9, 3., -1.)] {
+            let v = board.value(i);
+            assert!((v[1] - x).hypot(v[2] - y) < 1e-9);
+        }
+        board.curve(Some(0), "y=2x^2").unwrap();
+        assert!((board.value(2)[2] - 4.5).abs() < 1e-9);
+        board.history(false).unwrap();
+        let bytes = encode(&Session {
+            board,
+            view,
+            rev: 1,
+            fixed_view: false,
+            orbit: false,
+            trail: Default::default(),
+            selected: None,
+            draft: None,
+            table_overlay: None,
+        })
+        .unwrap();
+        assert_eq!(
+            decode(std::str::from_utf8(&bytes).unwrap()),
+            Some((d, view))
+        );
+    }
+
+    #[test]
+    fn analysis_contract() {
+        unsafe {
+            let h = sf_math_create();
+            let run = |op, slot, x, y, t: &[u8]| {
+                sf_math_apply(
+                    h,
+                    sf_math_revision(h),
+                    op,
+                    slot,
+                    x,
+                    y,
+                    0.,
+                    0.,
+                    0.1,
+                    t.as_ptr(),
+                    t.len() as u32,
+                )
+            };
+            assert_eq!(run(10, -1, 0., 0., b"x^2-4x+3"), 1);
+            for (op, a, b) in [(20, -2., 5.), (21, -2., 5.), (22, 1., 0.), (23, 0., 2.)] {
+                assert_eq!(run(op, 0, a, b, b""), 1);
+            }
+            let saved = sf_math_save(h);
+            assert_eq!(
+                run(
+                    11,
+                    0,
+                    0.,
+                    0.,
+                    std::slice::from_raw_parts(saved.ptr, saved.len)
+                ),
+                1
+            );
+            super::super::sf_bytes_free(saved);
+            let text = sf_math_analysis(h, 0);
+            let label =
+                std::str::from_utf8(std::slice::from_raw_parts(text.ptr, text.len)).unwrap();
+            assert!(
+                label.contains("0.66666667")
+                    && label.contains("-2.000000x +2.000000")
+                    && label.matches("零点").count() == 2,
+                "{label}"
+            );
+            super::super::sf_bytes_free(text);
+            sf_math_destroy(h);
+        }
+    }
+
+    #[test]
+    fn windows_orbit() {
+        let text = include_str!("../../../../docs/native-math/paused.sfgraph");
+        let h = sf_math_create();
+        access(h, |s| {
+            let (d, view) = decode(text).unwrap();
+            s.board.replace(d).unwrap();
+            s.view = view;
+            s.fixed_view = true;
+            assert_eq!(s.board.locus_samples(5).len(), 322);
+            assert_eq!(
+                parse(std::str::from_utf8(&encode(s).unwrap()).unwrap()),
+                parse(text)
+            );
+            s.board.begin_orbit(3).unwrap();
+            s.orbit = true;
+        });
+        for i in 0..1200 {
+            let t = sf_math_tick(h, 1, i as f64 / 60.);
+            assert!((t - 0.12463333333333332 - i as f64 / 360.).abs() < 1e-12);
+        }
+        access(h, |s| assert_eq!(s.trail.len(), 512));
+        let render = || unsafe {
+            let mut buf = vec![Stroke::default(); 4096];
+            let n = sf_math_frame(
+                h,
+                800.,
+                600.,
+                0.,
+                0.,
+                60.,
+                0.,
+                0.,
+                0.,
+                buf.as_mut_ptr(),
+                4096,
+            );
+            assert!(n > 0);
+            buf.truncate(n as usize);
+            assert_eq!(
+                buf.iter()
+                    .filter(|r| r.style[..3] == [0.49, 0.23, 0.84])
+                    .count(),
+                160
+            );
+            buf.len()
+        };
+        let with_trail = render();
+        let command = |op| unsafe {
+            sf_math_apply(
+                h,
+                sf_math_revision(h),
+                op,
+                3,
+                0.,
+                0.,
+                0.,
+                0.,
+                0.1,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(command(33), 1);
+        let saved = access(h, |s| encode(s).unwrap());
+        assert_eq!(command(34), 1);
+        assert_eq!(access(h, |s| encode(s).unwrap()), saved);
+        assert_eq!(with_trail - render(), 511);
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn historical_fixtures() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/native-math/fixtures");
+        let mut paths = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "sfgraph"))
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(paths.len(), 12);
+        for p in paths {
+            let raw = std::fs::read_to_string(&p).unwrap();
+            let h = sf_math_create();
+            let load = |data: &[u8]| unsafe {
+                sf_math_apply(
+                    h,
+                    sf_math_revision(h),
+                    11,
+                    -1,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.1,
+                    data.as_ptr(),
+                    data.len() as u32,
+                )
+            };
+            let name = p.file_stem().unwrap().to_str().unwrap();
+            let ok = load(raw.as_bytes()) == 1;
+            assert!(ok, "fixture {name} must load");
+            let mut buf = vec![Stroke::default(); 32768];
+            let count = unsafe {
+                sf_math_frame(
+                    h,
+                    800.,
+                    600.,
+                    0.,
+                    0.,
+                    60.,
+                    0.,
+                    0.,
+                    0.,
+                    buf.as_mut_ptr(),
+                    32768,
+                )
+            };
+            assert!(count > 0, "{name} frame");
+            assert!(buf[..count as usize]
+                .iter()
+                .flat_map(|s| s.endpoints)
+                .all(f32::is_finite));
+            let mut fills = vec![FillVertex::default(); 32768];
+            let fc =
+                unsafe { sf_math_fills(h, 800., 600., 0., 0., 60., fills.as_mut_ptr(), 32768) };
+            assert!(fc >= 0 && fc % 3 == 0, "{name} fills={fc}");
+            let labels = sf_math_labels(h, 800., 600., 0., 0., 60.);
+            unsafe {
+                super::super::sf_bytes_free(labels);
+            }
+            if name == "m4-analysis" {
+                let mut dashed = 0;
+                for stroke in buf
+                    .iter()
+                    .take(count as usize)
+                    .filter(|s| s.style[0..3] == [0.55, 0.18, 0.78])
+                {
+                    let [x, y, u, v] = stroke.endpoints;
+                    assert!((x + y - 700.).abs() < 0.001 && (u + v - 700.).abs() < 0.001);
+                    assert!((x - u).hypot(y - v) <= 8.001);
+                    dashed += 1;
+                }
+                assert!(dashed > 30);
+            }
+            let round = access(h, |s| encode(s).unwrap());
+            let output = parse(std::str::from_utf8(&round).unwrap()).unwrap();
+            let original = parse(&raw).unwrap();
+            for (k, v) in original.as_object().unwrap() {
+                assert_eq!(output.get(k), Some(v), "{name}: {k}");
+            }
+            assert_eq!(load(&round), 1);
+            assert_eq!(access(h, |s| encode(s).unwrap()), round);
+            sf_math_destroy(h);
+        }
+    }
+
+    #[test]
+    fn windows_import_is_atomic() {
+        let source = include_str!("../../../../docs/native-math/windows-step.sfgraph");
+        let h = sf_math_create();
+        let run = |op, x, input: &[u8]| unsafe {
+            sf_math_apply(
+                h,
+                sf_math_revision(h),
+                op,
+                0,
+                x,
+                0.,
+                0.,
+                0.,
+                0.1,
+                input.as_ptr(),
+                input.len() as u32,
+            )
+        };
+        assert_eq!(run(11, 0., source.as_bytes()), 1);
+        assert_eq!(sf_math_eval(h, 0, 2.), 9.);
+        let saved = || access(h, |s| encode(s).unwrap());
+        let original = saved();
+        assert_eq!(
+            parse(std::str::from_utf8(&original).unwrap()),
+            parse(source)
+        );
+        assert_eq!(run(24, 0., &[]), 1);
+        assert_eq!(run(25, 2.5, &[]), 1);
+        assert_eq!(run(26, 0., &[]), 1);
+        let edited = saved();
+        let topology = |node: &str| {
+            source
+                .replace("\"nodes\":[]", &format!("\"nodes\":[{node}]"))
+                .replace("\"n\":[]", "\"n\":[\"A\"]")
+                .into_bytes()
+        };
+        let invalid = [
+            source
+                .replace("\"version\":1", "\"version\":3")
+                .into_bytes(),
+            topology(r#"["unknown",0,0]"#),
+            source.as_bytes()[..source.len() - 1].to_vec(),
+            vec![0xff],
+            vec![b' '; LIMIT + 1],
+            topology(r#"["midpoint",0,0]"#),
+            topology(r#"["segment",0,14]"#),
+            b"PK\x03\x04legacy".to_vec(),
+            source
+                .replace("\"axes\":true", "\"axes\":true,\"axes\":false")
+                .into_bytes(),
+            source
+                .replace(
+                    "\"nodes\":[]",
+                    &format!("\"nodes\":{}{}", "[".repeat(256), "]".repeat(256)),
+                )
+                .into_bytes(),
+        ];
+        for input in invalid {
+            let rev = sf_math_revision(h);
+            assert!(run(11, 0., &input) < 0);
+            assert_eq!(sf_math_revision(h), rev);
+            assert_eq!(sf_math_eval(h, 0, 2.), 10.);
+            assert_eq!(saved(), edited);
+            assert_eq!(run(8, 0., &[]), 1);
+            assert_eq!(saved(), original);
+            assert!(run(11, 0., &input) < 0);
+            assert_eq!(run(9, 0., &[]), 1);
+            assert_eq!(saved(), edited);
+        }
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn windows_slider() {
+        unsafe {
+            let h = sf_math_create();
+            let run = |op, x, text: &str| {
+                sf_math_apply(
+                    h,
+                    sf_math_revision(h),
+                    op,
+                    0,
+                    x,
+                    0.,
+                    0.,
+                    0.,
+                    0.1,
+                    text.as_ptr(),
+                    text.len() as u32,
+                )
+            };
+            let input = include_str!("../../../../docs/native-math/slider.sfgraph");
+            assert_eq!(run(11, 0., input), 1);
+            assert_eq!(sf_math_eval(h, 0, 2.), 7.);
+            let saved = sf_math_save(h);
+            assert_eq!(
+                parse(
+                    std::str::from_utf8(std::slice::from_raw_parts(saved.ptr, saved.len)).unwrap()
+                ),
+                parse(input)
+            );
+            super::super::sf_bytes_free(saved);
+            let mut out = vec![Stroke::default(); 4096];
+            let n = sf_math_frame(
+                h,
+                800.,
+                600.,
+                0.,
+                0.,
+                60.,
+                0.,
+                0.,
+                0.,
+                out.as_mut_ptr(),
+                4096,
+            );
+            assert!(n > 0);
+            assert!(out[..n as usize]
+                .iter()
+                .any(|s| s.style == [220. / 255., 38. / 255., 38. / 255., 1.]));
+            assert_eq!(run(24, 0., ""), 1);
+            assert_eq!(sf_math_tick(h, sf_math_revision(h), 0.125), 2.);
+            assert_eq!(run(27, 0., ""), 1);
+            assert_eq!(sf_math_eval(h, 0, 2.), 7.);
+            for op in [24, 25, 26] {
+                assert_eq!(run(op, 2., ""), 1);
+            }
+            assert_eq!(sf_math_eval(h, 0, 2.), 8.);
+            for bad in [
+                input.replace("0.25", "0"),
+                input.replace("#dc2626", "#gggggg"),
+                input.replace("1.75", "6"),
+            ] {
+                assert_eq!(run(11, 0., &bad), -4);
+                assert_eq!(sf_math_eval(h, 0, 2.), 8.);
+            }
+            assert_eq!(run(8, 0., ""), 1);
+            assert_eq!(sf_math_eval(h, 0, 2.), 7.);
+            sf_math_destroy(h);
+        }
+    }
+
+    #[test]
+    fn exec_state_fills_labels_and_commands() {
+        let h = sf_math_create();
+        assert_eq!(
+            exec_json(h, r#"{"action":"command","text":"y > x^2"}"#).get("ok"),
+            Some(&J::Bool(true))
+        );
+        assert_eq!(
+            exec_json(h, r#"{"action":"command","text":"Polar(2cos(3t),0,2π)"}"#).get("ok"),
+            Some(&J::Bool(true))
+        );
+        assert_eq!(
+            exec_json(h, r#"{"action":"command","text":"x^2+y^2=9"}"#).get("ok"),
+            Some(&J::Bool(true))
+        );
+        assert_eq!(
+            exec_json(h, r#"{"action":"tool","tool":"regular","picks":[{"kind":"world","x":0,"y":0},{"kind":"world","x":2,"y":0}],"value":5,"radius":0.2}"#).get("ok"),
+            Some(&J::Bool(true))
+        );
+        assert_eq!(
+            exec_json(
+                h,
+                r##"{"action":"style","key":"f0","color":"#7c3aed","dash":2,"fillOpacity":0.3}"##
+            )
+            .get("ok"),
+            Some(&J::Bool(true))
+        );
+        let st_bytes = sf_math_state(h, -6., 4., 6., -4.);
+        let st = unsafe {
+            let s = parse(
+                std::str::from_utf8(std::slice::from_raw_parts(st_bytes.ptr, st_bytes.len))
+                    .unwrap(),
+            )
+            .unwrap();
+            super::super::sf_bytes_free(st_bytes);
+            s
+        };
+        assert_eq!(st.get("curves").and_then(J::as_array).unwrap().len(), 3);
+        assert_eq!(st.get("nodes").and_then(J::as_array).unwrap().len(), 6);
+        let mut fills = vec![FillVertex::default(); 16384];
+        let fc = unsafe { sf_math_fills(h, 800., 600., 0., 0., 60., fills.as_mut_ptr(), 16384) };
+        assert!(fc > 0 && fc % 3 == 0);
+        let vt = exec_json(
+            h,
+            r#"{"action":"value_table","curve":0,"start":-2,"end":2,"step":1}"#,
+        );
+        assert_eq!(vt.get("ok"), Some(&J::Bool(true)));
+        let tikz = exec_json(h, r#"{"action":"export_tikz","view":[-6,4,6,-4]}"#);
+        assert!(tikz
+            .get("tikz")
+            .and_then(J::as_str)
+            .unwrap()
+            .contains("tikzpicture"));
+        assert_eq!(
+            exec_json(h, r#"{"action":"delete","key":"n5"}"#).get("ok"),
+            Some(&J::Bool(true))
+        );
+        assert_eq!(
+            exec_json(h, r#"{"action":"rename","key":"n0","name":"P0"}"#).get("ok"),
+            Some(&J::Bool(true))
+        );
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn alltools_roundtrip() {
+        let text = include_str!("../../../../docs/native-math/alltools.sfgraph");
+        let (d, view) = decode(text).unwrap();
+        let mut board = Board::default();
+        board.replace(d).unwrap();
+        assert_eq!(board.document().curves.len(), 4);
+        assert_eq!(board.document().nodes.len(), 11);
+
+        let h = sf_math_create();
+        let loaded = unsafe {
+            sf_math_apply(
+                h,
+                sf_math_revision(h),
+                11,
+                -1,
+                0.,
+                0.,
+                0.,
+                0.,
+                0.1,
+                text.as_ptr(),
+                text.len() as u32,
+            )
+        };
+        assert_eq!(loaded, 1);
+        let round_before = access(h, |s| {
+            assert_eq!(s.view, view);
+            encode(s).unwrap()
+        });
+        assert_eq!(
+            parse(std::str::from_utf8(&round_before).unwrap()),
+            parse(text)
+        );
+
+        let mut strokes = vec![Stroke::default(); 32768];
+        let sc = unsafe {
+            sf_math_frame(
+                h,
+                800.,
+                600.,
+                0.,
+                0.,
+                60.,
+                0.,
+                0.,
+                0.,
+                strokes.as_mut_ptr(),
+                32768,
+            )
+        };
+        assert!(sc > 0);
+        assert!(strokes[..sc as usize]
+            .iter()
+            .flat_map(|s| s.endpoints)
+            .all(f32::is_finite));
+        let mut fills = vec![FillVertex::default(); 32768];
+        let fc = unsafe { sf_math_fills(h, 800., 600., 0., 0., 60., fills.as_mut_ptr(), 32768) };
+        assert!(fc > 0 && fc % 3 == 0);
+        let labels = sf_math_labels(h, 800., 600., 0., 0., 60.);
+        let label_json = unsafe {
+            let s = parse(
+                std::str::from_utf8(std::slice::from_raw_parts(labels.ptr, labels.len)).unwrap(),
+            )
+            .unwrap();
+            super::super::sf_bytes_free(labels);
+            s
+        };
+        assert!(label_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.get("text").and_then(J::as_str) == Some("示例")));
+
+        let round_after = access(h, |s| encode(s).unwrap());
+        assert_eq!(
+            parse(std::str::from_utf8(&round_after).unwrap()),
+            parse(text)
+        );
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn session_contract() {
+        unsafe {
+            let h = sf_math_create();
+            let other = sf_math_create();
+            let run = |rev, op, bytes: &[u8]| {
+                sf_math_apply(
+                    h,
+                    rev,
+                    op,
+                    -1,
+                    1.,
+                    1.,
+                    0.,
+                    0.,
+                    0.1,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                )
+            };
+            assert_eq!(run(1, 10, b"x^2"), 1);
+            assert_eq!(run(1, 10, b"1"), -2);
+            assert_eq!(run(2, 10, b"1"), 1);
+            assert_eq!(run(3, 1, b""), 1);
+            let data = sf_math_save(h);
+            let bytes = std::slice::from_raw_parts(data.ptr, data.len);
+            assert_eq!(run(4, 11, bytes), 1);
+            let saved = sf_math_save(h);
+            assert_eq!(std::slice::from_raw_parts(saved.ptr, saved.len), bytes);
+            super::super::sf_bytes_free(data);
+            super::super::sf_bytes_free(saved);
+            assert_eq!(run(5, 11, b"{}"), -4);
+            assert_eq!(sf_math_revision(h), 5);
+            let mut out = vec![Stroke::default(); 4096];
+            let frame = |cap, p| sf_math_frame(h, 800., 600., 0., 0., 60., 0., 0., 0., p, cap);
+            let required = -frame(1, out.as_mut_ptr());
+            assert!(required > 1);
+            assert_eq!(required, frame(4096, out.as_mut_ptr()));
+            assert!(out.iter().flat_map(|s| s.endpoints).all(f32::is_finite));
+            assert_eq!(frame(1, std::ptr::null_mut()), -1);
+            sf_math_destroy(h);
+            sf_math_destroy(h);
+            assert_eq!(sf_math_revision(h), 0);
+            assert_eq!(sf_math_revision(other), 1);
+            sf_math_destroy(other);
+        }
+    }
+}

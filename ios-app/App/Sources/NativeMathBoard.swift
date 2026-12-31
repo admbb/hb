@@ -1,0 +1,3409 @@
+import UIKit
+import CSampiMathCore
+import UniformTypeIdentifiers
+
+  private final class PlotPress: UILongPressGestureRecognizer {
+    var pencil = false
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+      pencil = touches.first?.type == .pencil
+      super.touchesBegan(touches, with: event)
+      if numberOfTouches > 1 { state = .cancelled }
+    }
+  }
+
+  private final class AlgebraRowCell: UITableViewCell {
+    static let reuseID = "AlgebraRow"
+    let dotButton = SFDesignTokens.button()
+    let gutterLine = UIView()
+    let titleLabel = UILabel()
+    let eqLabel = UILabel()
+    let textStack = UIStackView()
+    let kebabButton = SFDesignTokens.button()
+    var onToggleVisibility: (() -> Void)?
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+      super.init(style: style, reuseIdentifier: reuseIdentifier)
+      selectionStyle = .none
+      backgroundColor = .clear
+      let sep = UIColor.black.withAlphaComponent(0.08)
+      gutterLine.backgroundColor = sep
+      gutterLine.translatesAutoresizingMaskIntoConstraints = false
+      dotButton.translatesAutoresizingMaskIntoConstraints = false
+      dotButton.addAction(UIAction { [weak self] _ in self?.onToggleVisibility?() }, for: .touchUpInside)
+
+      titleLabel.numberOfLines = 1
+      titleLabel.lineBreakMode = .byTruncatingMiddle
+      eqLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+      eqLabel.textColor = UIColor(red: 0.39, green: 0.45, blue: 0.55, alpha: 1)
+      eqLabel.numberOfLines = 1
+      eqLabel.lineBreakMode = .byTruncatingMiddle
+      textStack.axis = .vertical
+      textStack.spacing = 1
+      textStack.translatesAutoresizingMaskIntoConstraints = false
+      textStack.addArrangedSubview(titleLabel)
+      textStack.addArrangedSubview(eqLabel)
+
+      kebabButton.setImage(
+        UIImage(systemName: "ellipsis", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)),
+        for: .normal)
+      kebabButton.tintColor = UIColor(red: 0.58, green: 0.64, blue: 0.72, alpha: 1)
+      kebabButton.showsMenuAsPrimaryAction = true
+      kebabButton.translatesAutoresizingMaskIntoConstraints = false
+
+      contentView.addSubview(dotButton)
+      contentView.addSubview(gutterLine)
+      contentView.addSubview(textStack)
+      contentView.addSubview(kebabButton)
+      NSLayoutConstraint.activate([
+        dotButton.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+        dotButton.topAnchor.constraint(equalTo: contentView.topAnchor),
+        dotButton.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+        dotButton.widthAnchor.constraint(equalToConstant: 38),
+        gutterLine.leadingAnchor.constraint(equalTo: dotButton.trailingAnchor),
+        gutterLine.topAnchor.constraint(equalTo: contentView.topAnchor),
+        gutterLine.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+        gutterLine.widthAnchor.constraint(equalToConstant: 0.7),
+        kebabButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -2),
+        kebabButton.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+        kebabButton.widthAnchor.constraint(equalToConstant: 34),
+        kebabButton.heightAnchor.constraint(equalToConstant: 40),
+        textStack.leadingAnchor.constraint(equalTo: gutterLine.trailingAnchor, constant: 10),
+        textStack.trailingAnchor.constraint(equalTo: kebabButton.leadingAnchor, constant: -4),
+        textStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+      ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+  }
+
+  final class NativeMathBoard: UIViewController, UITextFieldDelegate, UIGestureRecognizerDelegate,
+    UITableViewDelegate, UITableViewDataSource, UIDocumentPickerDelegate
+  {
+    func gestureRecognizer(
+      _ gestureRecognizer: UIGestureRecognizer,
+      shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+      gestureRecognizer is PlotPress || otherGestureRecognizer is PlotPress
+    }
+
+    // MARK: - Public Host / Demo Hooks
+    typealias CardWriter = (MathCardPayload, @escaping (String) -> Void) -> Void
+    struct NativeMathProjectionInput: Sendable {
+      let graphData: Data
+      let size: CGSize
+      let center: CGPoint
+      let zoom: Double
+      let theme: MathPaperTheme
+    }
+    var prepareCard: ((Bool) -> CardWriter?)?
+    var undoCard: (() -> String)?
+    var onFileReplacement: (() -> Void)?
+    var cardSource: (() -> String?)?
+    var useDebugSandboxFile = false
+    private enum DocumentPickerMode {
+      case open
+      case export(URL)
+    }
+    private var activePickerMode: DocumentPickerMode?
+
+    // MARK: - Sampi Ecosystem Liquid Glass Theme (aligned with sampimath 412ab10)
+    private var paperTheme: MathPaperTheme = .pureWhite
+    private var topLeftCollapsed = false
+    private var vpCollapsed = false
+    private var cornerTimeout: DispatchWorkItem?
+    private var focusMode = false
+
+    private var isDarkTheme: Bool { paperTheme.isDark }
+    private var ink: UIColor {
+      isDarkTheme ? UIColor(red: 0.953, green: 0.957, blue: 0.965, alpha: 1) : UIColor(red: 0.067, green: 0.094, blue: 0.153, alpha: 1)
+    }
+    private var ink2: UIColor {
+      isDarkTheme ? UIColor(red: 0.820, green: 0.835, blue: 0.859, alpha: 1) : UIColor(red: 0.216, green: 0.255, blue: 0.318, alpha: 1)
+    }
+    private var ink3: UIColor {
+      isDarkTheme ? UIColor(red: 0.612, green: 0.639, blue: 0.686, alpha: 1) : UIColor(red: 0.420, green: 0.447, blue: 0.502, alpha: 1)
+    }
+    private var accent: UIColor {
+      isDarkTheme ? UIColor(red: 0.251, green: 0.612, blue: 1.0, alpha: 1) : UIColor(red: 0, green: 0.478, blue: 1.0, alpha: 1)
+    }
+    private var accentSoft: UIColor {
+      isDarkTheme ? UIColor(red: 0.251, green: 0.612, blue: 1.0, alpha: 0.20) : UIColor(red: 0, green: 0.478, blue: 1.0, alpha: 0.11)
+    }
+    private var actionFill: UIColor {
+      isDarkTheme ? UIColor(red: 0.251, green: 0.612, blue: 1.0, alpha: 1) : UIColor(red: 0.114, green: 0.153, blue: 0.231, alpha: 1)
+    }
+    private var onActionFill: UIColor {
+      isDarkTheme ? UIColor(red: 0.114, green: 0.153, blue: 0.231, alpha: 1) : .white
+    }
+    private var danger: UIColor {
+      isDarkTheme ? UIColor(red: 1.0, green: 0.412, blue: 0.380, alpha: 1) : UIColor(red: 0.800, green: 0.141, blue: 0.141, alpha: 1)
+    }
+    private var hairline: UIColor {
+      isDarkTheme ? UIColor.white.withAlphaComponent(0.11) : UIColor.black.withAlphaComponent(0.08)
+    }
+    private var dockBg: UIColor {
+      isDarkTheme ? UIColor(red: 0.071, green: 0.078, blue: 0.090, alpha: 1) : UIColor(red: 0.949, green: 0.953, blue: 0.945, alpha: 1)
+    }
+    private var cardBg: UIColor {
+      isDarkTheme ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 1) : .white
+    }
+    private var subtleBg: UIColor {
+      isDarkTheme ? UIColor.white.withAlphaComponent(0.07) : UIColor(red: 0.937, green: 0.945, blue: 0.953, alpha: 1)
+    }
+    private var hoverBg: UIColor {
+      isDarkTheme ? UIColor.white.withAlphaComponent(0.11) : UIColor(red: 0.910, green: 0.922, blue: 0.933, alpha: 1)
+    }
+    private var pillBg: UIColor {
+      isDarkTheme ? UIColor(red: 0.110, green: 0.122, blue: 0.145, alpha: 0.88) : UIColor.white.withAlphaComponent(0.88)
+    }
+    private var statusDark: UIColor { UIColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 0.91) }
+
+    override var keyCommands: [UIKeyCommand]? {
+      guard focusMode else { return nil }
+      return [UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(exitFocusMode))]
+    }
+
+    // MARK: - Core State
+    private let plot = PlotSurface()
+    private var session: MathSession { plot.session }
+    private let storage = DispatchQueue(label: "dev.sampimath.files")
+    private var url: URL {
+      FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("NativeMath-Debug.sfgraph")
+    }
+    private var exportID = UUID()
+    private var importID = UUID()
+    private var pendingFit = false
+
+    private struct Parameter {
+      let name: String
+      let value, low, high, step: Double
+    }
+    private var parameters: [Parameter] = []
+    private var selectedParameter = 0
+    private var sliding = false
+    private var driver = 0
+    private var orbiting = false
+    private var clock: CADisplayLink?
+    private var started: CFTimeInterval?
+
+    private var selectedTool = "point"
+    private var picks: [[String: Any]] = []
+    private var penPoints: [[Double]] = []
+    private var attachingNode: Int?
+    private var showExtraTools = false
+    private var selectedKey: String?
+    private var slot: Int32 = -1
+
+    private var curvesState: [[String: Any]] = []
+    private var nodesState: [[String: Any]] = []
+    private var showGrid = true
+    private var showAxes = true
+    private var snapGrid = false
+    private var angleDeg = false
+    private var canUndo = false
+    private var canRedo = false
+
+    private var panelWidth: CGFloat = 294
+    private var initialWidth: CGFloat = 294
+    private var narrow: Bool?
+    private var collapsed = false
+    private var toolPage = false
+    private var folded: Bool?
+
+    private var dragStartScreen = CGPoint.zero
+    private var dragMoved = false
+    private var savedCenter = CGPoint.zero
+    private var anchor = CGPoint.zero
+    private var zoomStart = 1.0
+
+    // MARK: - Value Table State
+    private var vtCurveIndex: Int?
+    private var vtColorHex = "#2563eb"
+    private var vtRows: [[Any]] = []
+
+    // MARK: - Views
+    private let topLeft = UIStackView()
+    private let brandLogoBtn = SFDesignTokens.button()
+    private let brandCollapseBtn = SFDesignTokens.button()
+    private let topRight = UIStackView()
+    private let undoTopBtn = SFDesignTokens.button()
+    private let redoTopBtn = SFDesignTokens.button()
+    private let focusTopBtn = SFDesignTokens.button()
+    private let toggleDockBtn = SFDesignTokens.button()
+    private let focusExitPill = SFDesignTokens.button()
+    private let vpGridBtn = SFDesignTokens.button()
+    private let vpSnapBtn = SFDesignTokens.button()
+    private let vpAxisBtn = SFDesignTokens.button()
+    private let vpAngleBtn = SFDesignTokens.button()
+    private let vpCollapseBtn = SFDesignTokens.button()
+    private let vpExpandBtn = SFDesignTokens.button()
+    private var vpExpandedViews: [UIView] = []
+    private let tabContainer = UIView()
+    private let entryWrap = UIView()
+    private let entryRow = UIStackView()
+    private let keyStrip = UIStackView()
+    private var sepViews: [UIView] = []
+    private var hairlineViews: [UIView] = []
+    private let smartScroll = UIScrollView()
+    private let smartBar = UIStackView()
+    private let statusBar = UIStackView()
+    private let pauseStatusBtn = SFDesignTokens.button()
+    private let settingWrap = UIStackView()
+    private let unitLabel = UILabel()
+    private let amountField = UITextField()
+    private let noteField = UITextField()
+    private let progressLabel = UILabel()
+    private let hint = UILabel()
+    private let stepBackBtn = SFDesignTokens.button()
+    private let doneBtn = SFDesignTokens.button()
+    private let cancelBtn = SFDesignTokens.button()
+
+    private let foot = UIStackView()
+    private let output = SFDesignTokens.button()
+    private let dock = UIStackView()
+    private let dockHandle = UIView()
+    private let pages = UIStackView()
+    private let tabUnderline = UIView()
+    private let algebra = UIStackView()
+    private let parameterBar = UIStackView()
+    private let parameterButton = SFDesignTokens.button()
+    private let slider = UISlider()
+    private let rangeBtn = SFDesignTokens.button()
+    private let playback = SFDesignTokens.button()
+    private let motion = UIStackView()
+    private let orbitButton = SFDesignTokens.button()
+    private let driverButton = SFDesignTokens.button()
+    private let phaseLabel = UILabel()
+    private let locusButton = SFDesignTokens.button()
+    private let objects = UITableView(frame: .zero, style: .plain)
+    private let selector = SFDesignTokens.button()
+    private let input = UITextField()
+    private let probeBar = UIStackView()
+    private let probe = UITextField()
+    private let readout = UILabel()
+    private let propertiesBtn = SFDesignTokens.button()
+
+    private let vtPanel = UIStackView()
+    private let vtTitle = UILabel()
+    private let vtStart = UITextField()
+    private let vtEnd = UITextField()
+    private let vtStep = UITextField()
+    private let vtTable = UITableView(frame: .zero, style: .plain)
+
+    private let palette = UIStackView()
+    private let filter = UITextField()
+    private let groups = UIStackView()
+    private let keys = UIStackView()
+    private let keypad = UISegmentedControl(items: ["123", "f(x)", "ABC", "#&¬"])
+    private let foldKey = SFDesignTokens.button()
+    private var keyHeight: NSLayoutConstraint!
+
+    @MainActor private final class ClockTarget: NSObject {
+      weak var owner: NativeMathBoard?
+      @objc func step(_ link: CADisplayLink) {
+        guard let owner else {
+          link.invalidate()
+          return
+        }
+        owner.advance(link)
+      }
+    }
+
+    // MARK: - Helpers
+    private func control(
+      _ title: String, _ icon: UIImage? = nil, _ width: CGFloat = 0,
+      _ action: @escaping (NativeMathBoard) -> Void
+    ) -> UIButton {
+      let b = SFDesignTokens.button()
+      b.setTitle(title, for: .normal)
+      b.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+      b.titleLabel?.adjustsFontSizeToFitWidth = true
+      b.titleLabel?.minimumScaleFactor = 0.72
+      b.setTitleColor(ink2, for: .normal)
+      b.tintColor = ink2
+      if let icon {
+        b.setImage(icon, for: .normal)
+        if !title.isEmpty { b.setTitle(" " + title, for: .normal) }
+      }
+      if width > 0 { b.widthAnchor.constraint(equalToConstant: width).isActive = true }
+      b.layer.cornerRadius = 6
+      b.addAction(UIAction { [weak self] _ in if let self { action(self) } }, for: .touchUpInside)
+      return b
+    }
+
+    private func sfControl(
+      _ title: String, _ symbol: String, _ width: CGFloat = 0,
+      _ action: @escaping (NativeMathBoard) -> Void
+    ) -> UIButton {
+      let img = UIImage(
+        systemName: symbol,
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium))
+      return control(title, img, width, action)
+    }
+
+    private func mark(_ b: UIButton, _ on: Bool) {
+      b.backgroundColor = on ? accentSoft : .clear
+      b.tintColor = on ? accent : ink2
+      b.setTitleColor(b.tintColor, for: .normal)
+      if on {
+        b.accessibilityTraits.insert(.selected)
+      } else {
+        b.accessibilityTraits.remove(.selected)
+      }
+    }
+
+    private func makePill(_ s: UIStackView) {
+      s.backgroundColor = pillBg
+      s.spacing = 2
+      s.isLayoutMarginsRelativeArrangement = true
+      s.layoutMargins = UIEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
+      s.layer.cornerRadius = 22
+      s.layer.cornerCurve = .continuous
+      s.layer.borderWidth = 0.7
+      s.layer.borderColor = hairline.cgColor
+      s.layer.shadowColor = UIColor.black.cgColor
+      s.layer.shadowOpacity = isDarkTheme ? 0.34 : 0.08
+      s.layer.shadowRadius = 14
+      s.layer.shadowOffset = CGSize(width: 0, height: 4)
+      view.addSubview(s)
+    }
+
+    private func hudSep() -> UIView {
+      let v = UIView()
+      v.backgroundColor = hairline
+      v.translatesAutoresizingMaskIntoConstraints = false
+      v.widthAnchor.constraint(equalToConstant: 1).isActive = true
+      v.heightAnchor.constraint(equalToConstant: 16).isActive = true
+      sepViews.append(v)
+      return v
+    }
+
+    private func hairlineView() -> UIView {
+      let v = UIView()
+      v.backgroundColor = hairline
+      v.heightAnchor.constraint(equalToConstant: 0.8).isActive = true
+      hairlineViews.append(v)
+      return v
+    }
+
+    private func makeWordmark(compact: Bool) -> NSAttributedString {
+      let out = NSMutableAttributedString(string: " ")
+      if compact {
+        out.append(NSAttributedString(string: "Sampi", attributes: [
+          .font: UIFont.systemFont(ofSize: 13.5, weight: .bold),
+          .foregroundColor: ink,
+        ]))
+      } else {
+        out.append(NSAttributedString(string: "Sampi", attributes: [
+          .font: UIFont.systemFont(ofSize: 13.5, weight: .bold),
+          .foregroundColor: ink,
+        ]))
+        out.append(NSAttributedString(string: "Math", attributes: [
+          .font: UIFont.systemFont(ofSize: 13.5, weight: .medium),
+          .foregroundColor: ink2,
+        ]))
+      }
+      out.append(NSAttributedString(string: " ⌄", attributes: [
+        .font: UIFont.systemFont(ofSize: 12, weight: .medium),
+        .foregroundColor: ink3,
+      ]))
+      return out
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+      super.traitCollectionDidChange(previousTraitCollection)
+      guard isViewLoaded, traitCollection.userInterfaceStyle != previousTraitCollection?.userInterfaceStyle else { return }
+      paperTheme = traitCollection.userInterfaceStyle == .dark ? .darkSlate : .pureWhite
+      applyThemeColors()
+      refreshTools()
+      refreshKeys()
+      objects.reloadData()
+      buildSmartBar()
+    }
+
+    private func applyThemeColors() {
+      view.backgroundColor = paperTheme.bgColor
+      view.tintColor = accent
+      plot.paperTheme = paperTheme
+
+      for p in [topLeft, topRight, foot] {
+        p.backgroundColor = pillBg
+        p.layer.borderColor = hairline.cgColor
+        p.layer.shadowOpacity = isDarkTheme ? 0.34 : 0.08
+      }
+      smartScroll.backgroundColor = pillBg
+      smartScroll.layer.borderColor = hairline.cgColor
+      smartScroll.layer.shadowOpacity = isDarkTheme ? 0.36 : 0.09
+      focusExitPill.backgroundColor = pillBg
+      focusExitPill.layer.borderColor = hairline.cgColor
+      focusExitPill.setTitleColor(ink, for: .normal)
+      focusExitPill.tintColor = accent
+
+      for v in sepViews { v.backgroundColor = hairline }
+      for v in hairlineViews { v.backgroundColor = hairline }
+
+      dock.backgroundColor = dockBg
+      dock.layer.borderColor = hairline.cgColor
+      tabContainer.backgroundColor = dockBg
+      pages.backgroundColor = subtleBg
+      pages.layer.cornerRadius = 18
+      pages.layer.cornerCurve = .continuous
+      tabUnderline.backgroundColor = accent
+      objects.backgroundColor = dockBg
+      objects.separatorColor = hairline
+      entryWrap.backgroundColor = dockBg
+      entryRow.backgroundColor = cardBg
+      entryRow.layer.borderColor = hairline.cgColor
+      input.textColor = ink
+      selector.setTitleColor(ink2, for: .normal)
+      probeBar.backgroundColor = subtleBg
+      readout.textColor = ink
+      propertiesBtn.setTitleColor(ink2, for: .normal)
+      propertiesBtn.tintColor = ink2
+      parameterBar.backgroundColor = cardBg
+      parameterButton.setTitleColor(ink, for: .normal)
+      slider.minimumTrackTintColor = accent
+      playback.tintColor = accent
+      rangeBtn.backgroundColor = subtleBg
+      rangeBtn.setTitleColor(ink2, for: .normal)
+      rangeBtn.layer.borderColor = hairline.cgColor
+      vtPanel.backgroundColor = cardBg
+      vtTitle.textColor = ink
+      vtTable.layer.borderColor = hairline.cgColor
+      filter.backgroundColor = cardBg
+      filter.textColor = ink
+      keyStrip.backgroundColor = dockBg
+      keys.backgroundColor = dockBg
+      foldKey.setTitleColor(ink3, for: .normal)
+      keypad.setTitleTextAttributes([.foregroundColor: accent, .font: UIFont.systemFont(ofSize: 11.5, weight: .semibold)], for: .selected)
+      keypad.setTitleTextAttributes([.foregroundColor: ink3, .font: UIFont.systemFont(ofSize: 11.5, weight: .medium)], for: .normal)
+      brandLogoBtn.setImage(MathSVGIcon.brandLogo(accent: accent), for: .normal)
+      brandLogoBtn.menu = buildBrandMenu()
+      brandCollapseBtn.tintColor = ink2
+      brandCollapseBtn.backgroundColor = subtleBg
+      undoTopBtn.tintColor = ink2
+      redoTopBtn.tintColor = ink2
+      focusTopBtn.tintColor = focusMode ? accent : ink2
+      output.tintColor = ink2
+      vpCollapseBtn.tintColor = ink2
+      vpCollapseBtn.backgroundColor = subtleBg
+      vpExpandBtn.tintColor = accent
+      if let doneKey = entryRow.arrangedSubviews.last as? UIButton {
+        doneKey.backgroundColor = actionFill
+        doneKey.setTitleColor(onActionFill, for: .normal)
+      }
+      for case let btn as UIButton in pages.arrangedSubviews.dropFirst(2) {
+        btn.tintColor = ink2
+      }
+      showPage(toolPage)
+      refreshDisplay()
+      view.setNeedsLayout()
+    }
+
+    @objc private func exitFocusMode() {
+      guard focusMode else { return }
+      focusMode = false
+      applyThemeColors()
+    }
+
+    // MARK: - Lifecycle
+    override func viewDidLoad() {
+      super.viewDidLoad()
+      paperTheme = traitCollection.userInterfaceStyle == .dark ? .darkSlate : .pureWhite
+      buildLayout()
+      applyThemeColors()
+      plot.failure = { [weak self] in self?.setHint($0) }
+      do { try plot.configure() } catch { setHint(error.localizedDescription) }
+      let touch = PlotPress(target: self, action: #selector(interact))
+      touch.minimumPressDuration = 0
+      touch.allowableMovement = 10000
+      touch.delegate = self
+      let pan = UIPanGestureRecognizer(target: self, action: #selector(pan))
+      pan.minimumNumberOfTouches = 2
+      plot.isMultipleTouchEnabled = true
+      plot.addGestureRecognizer(touch)
+      plot.addGestureRecognizer(pan)
+      plot.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch)))
+      plot.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover)))
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(pause), name: UIApplication.willResignActiveNotification, object: nil)
+      updateMenu()
+      syncStatusBar()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+      super.viewDidAppear(animated)
+      scheduleCornerCollapse()
+    }
+
+    @objc private func scheduleCornerCollapse() {
+      cornerTimeout?.cancel()
+      guard !topLeftCollapsed || !vpCollapsed else { return }
+      let work = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        if self.brandLogoBtn.isTracking || self.vpExpandedViews.contains(where: { ($0 as? UIControl)?.isTracking == true }) {
+          self.scheduleCornerCollapse()
+          return
+        }
+        self.topLeftCollapsed = true
+        self.vpCollapsed = true
+        self.view.setNeedsLayout()
+      }
+      cornerTimeout = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+      super.viewWillDisappear(animated)
+      cornerTimeout?.cancel()
+      invalidateExport()
+      resetDraft()
+    }
+
+    func invalidateExport() {
+      exportID = UUID()
+      importID = UUID()
+      if case .export(let dir) = activePickerMode {
+        try? FileManager.default.removeItem(at: dir)
+        activePickerMode = nil
+      }
+    }
+
+    func setHostVisible(_ visible: Bool) {
+      if !visible {
+        cornerTimeout?.cancel()
+        pause()
+      } else {
+        scheduleCornerCollapse()
+        plot.refresh()
+      }
+    }
+
+    var projectionRevision: UInt64 {
+      var hash: UInt64 = 14_695_981_039_346_656_037
+      func mix(_ value: UInt64) {
+        hash ^= value
+        hash &*= 1_099_511_628_211
+      }
+      mix(session.revision)
+      mix(Double(plot.centerWorld.x).bitPattern)
+      mix(Double(plot.centerWorld.y).bitPattern)
+      mix(plot.zoom.bitPattern)
+      mix(UInt64(max(0, Int(plot.bounds.width.rounded()))))
+      mix(UInt64(max(0, Int(plot.bounds.height.rounded()))))
+      mix(UInt64(MathPaperTheme.allCases.firstIndex(of: paperTheme) ?? 0))
+      return hash == 0 ? 1 : hash
+    }
+
+    func captureProjectionInput(targetSize: CGSize) -> NativeMathProjectionInput? {
+      guard let data = session.snapshot() else { return nil }
+      let sourceSize: CGSize
+      if plot.bounds.width > 1 && plot.bounds.height > 1 {
+        sourceSize = plot.bounds.size
+      } else if targetSize.width > 1 && targetSize.height > 1 {
+        sourceSize = targetSize
+      } else {
+        return nil
+      }
+      let boundedTarget = (targetSize.width > 1 && targetSize.height > 1) ? targetSize : sourceSize
+      let maxEdge: CGFloat = 1920
+      let fitScale = min(boundedTarget.width / sourceSize.width, boundedTarget.height / sourceSize.height)
+      let clampedScale = min(fitScale, maxEdge / max(sourceSize.width, sourceSize.height))
+      let renderW = max(1, (sourceSize.width * clampedScale).rounded())
+      let renderH = max(1, (sourceSize.height * clampedScale).rounded())
+      let renderSize = CGSize(width: renderW, height: renderH)
+      let renderZoom = max(1, plot.zoom * Double(renderSize.width / sourceSize.width))
+      return NativeMathProjectionInput(
+        graphData: data,
+        size: renderSize,
+        center: plot.centerWorld,
+        zoom: renderZoom,
+        theme: paperTheme
+      )
+    }
+
+    nonisolated static func renderProjectionImage(_ input: NativeMathProjectionInput) -> UIImage? {
+      MathCardPayload.renderProjectionImage(
+        input.graphData, size: input.size, center: input.center, zoom: input.zoom, theme: input.theme)
+    }
+
+    // MARK: - Build UI
+    private func buildLayout() {
+      plot.isAccessibilityElement = true
+      plot.accessibilityIdentifier = "plot"
+      plot.accessibilityLabel = "数学画板"
+      view.addSubview(plot)
+
+      // 1. Top-Left Collapsible Brand Pill (expands / collapses to 48×48 glass circle)
+      makePill(topLeft)
+      topLeft.alignment = .center
+      brandLogoBtn.setImage(MathSVGIcon.brandLogo(accent: accent), for: .normal)
+      brandLogoBtn.setAttributedTitle(makeWordmark(compact: false), for: .normal)
+      brandLogoBtn.accessibilityLabel = "文件"
+      brandLogoBtn.showsMenuAsPrimaryAction = true
+      brandLogoBtn.menu = buildBrandMenu()
+      brandLogoBtn.addAction(
+        UIAction { [weak self] _ in
+          guard let self, self.topLeftCollapsed else { return }
+          self.topLeftCollapsed = false
+          self.scheduleCornerCollapse()
+          self.view.setNeedsLayout()
+        }, for: .touchUpInside)
+      brandCollapseBtn.setImage(
+        UIImage(
+          systemName: "chevron.left",
+          withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)),
+        for: .normal)
+      brandCollapseBtn.accessibilityLabel = "收起左上菜单"
+      brandCollapseBtn.layer.cornerRadius = 15
+      brandCollapseBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+      brandCollapseBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
+      brandCollapseBtn.addAction(
+        UIAction { [weak self] _ in
+          guard let self else { return }
+          self.topLeftCollapsed = true
+          self.view.setNeedsLayout()
+        }, for: .touchUpInside)
+      topLeft.addArrangedSubview(brandLogoBtn)
+      topLeft.addArrangedSubview(brandCollapseBtn)
+
+      // 2. Top-Right Liquid Glass Actions Pill (Undo / Redo / Focus / Export / 代数)
+      makePill(topRight)
+      undoTopBtn.setImage(
+        UIImage(systemName: "arrow.uturn.backward", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)),
+        for: .normal)
+      undoTopBtn.accessibilityLabel = "撤销"
+      undoTopBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+      undoTopBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      undoTopBtn.addAction(UIAction { [weak self] _ in self?.undoEdit() }, for: .touchUpInside)
+
+      redoTopBtn.setImage(
+        UIImage(systemName: "arrow.uturn.forward", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)),
+        for: .normal)
+      redoTopBtn.accessibilityLabel = "重做"
+      redoTopBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+      redoTopBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      redoTopBtn.addAction(UIAction { [weak self] _ in self?.redoEdit() }, for: .touchUpInside)
+
+      focusTopBtn.setImage(
+        UIImage(systemName: "arrow.up.left.and.arrow.down.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)),
+        for: .normal)
+      focusTopBtn.accessibilityLabel = "专注模式"
+      focusTopBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
+      focusTopBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      focusTopBtn.addAction(
+        UIAction { [weak self] _ in
+          guard let self else { return }
+          self.focusMode.toggle()
+          self.applyThemeColors()
+        }, for: .touchUpInside)
+
+      toggleDockBtn.setTitle(" 代数", for: .normal)
+      toggleDockBtn.setImage(MathSVGIcon.image(path: MathSVGIcon.sidebarRight, size: 15), for: .normal)
+      toggleDockBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+      toggleDockBtn.layer.cornerRadius = 16
+      toggleDockBtn.layer.cornerCurve = .continuous
+      toggleDockBtn.widthAnchor.constraint(equalToConstant: 60).isActive = true
+      toggleDockBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      toggleDockBtn.accessibilityLabel = "代数侧栏"
+      toggleDockBtn.addAction(
+        UIAction { [weak self] _ in
+          guard let self else { return }
+          self.collapsed.toggle()
+          self.view.endEditing(true)
+          self.view.setNeedsLayout()
+        }, for: .touchUpInside)
+
+      topRight.addArrangedSubview(undoTopBtn)
+      topRight.addArrangedSubview(redoTopBtn)
+      topRight.addArrangedSubview(focusTopBtn)
+      setupExport(topRight)
+      topRight.addArrangedSubview(hudSep())
+      topRight.addArrangedSubview(toggleDockBtn)
+      topRight.alignment = .center
+
+      // 2b. Floating Focus Mode Exit Pill
+      focusExitPill.setImage(
+        UIImage(systemName: "arrow.down.right.and.arrow.up.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)),
+        for: .normal)
+      focusExitPill.setTitle(" 退出专注", for: .normal)
+      focusExitPill.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+      focusExitPill.accessibilityLabel = "退出专注模式"
+      focusExitPill.layer.cornerRadius = 20
+      focusExitPill.layer.cornerCurve = .continuous
+      focusExitPill.layer.borderWidth = 0.7
+      focusExitPill.layer.shadowColor = UIColor.black.cgColor
+      focusExitPill.layer.shadowOpacity = 0.14
+      focusExitPill.layer.shadowRadius = 12
+      focusExitPill.layer.shadowOffset = CGSize(width: 0, height: 3)
+      focusExitPill.isHidden = true
+      focusExitPill.addAction(UIAction { [weak self] _ in self?.exitFocusMode() }, for: .touchUpInside)
+      view.addSubview(focusExitPill)
+
+      // 3. Top-Center Context Smart Action Capsule
+      smartScroll.showsHorizontalScrollIndicator = false
+      smartScroll.backgroundColor = pillBg
+      smartScroll.layer.cornerRadius = 20
+      smartScroll.layer.cornerCurve = .continuous
+      smartScroll.layer.borderWidth = 0.7
+      smartScroll.layer.borderColor = hairline.cgColor
+      smartScroll.layer.shadowColor = UIColor.black.cgColor
+      smartScroll.layer.shadowOpacity = isDarkTheme ? 0.36 : 0.09
+      smartScroll.layer.shadowRadius = 12
+      smartScroll.layer.shadowOffset = CGSize(width: 0, height: 3)
+      smartScroll.isHidden = true
+      smartBar.spacing = 4
+      smartBar.alignment = .center
+      smartBar.isLayoutMarginsRelativeArrangement = true
+      smartBar.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 8)
+      smartBar.translatesAutoresizingMaskIntoConstraints = false
+      smartScroll.addSubview(smartBar)
+      NSLayoutConstraint.activate([
+        smartBar.leadingAnchor.constraint(equalTo: smartScroll.contentLayoutGuide.leadingAnchor),
+        smartBar.trailingAnchor.constraint(equalTo: smartScroll.contentLayoutGuide.trailingAnchor),
+        smartBar.topAnchor.constraint(equalTo: smartScroll.contentLayoutGuide.topAnchor),
+        smartBar.bottomAnchor.constraint(equalTo: smartScroll.contentLayoutGuide.bottomAnchor),
+        smartBar.heightAnchor.constraint(equalTo: smartScroll.frameLayoutGuide.heightAnchor),
+      ])
+      view.addSubview(smartScroll)
+
+      // 4. Bottom-Center Dark Tool Status Bar
+      statusBar.backgroundColor = statusDark
+      statusBar.layer.cornerRadius = 8
+      statusBar.spacing = 7
+      statusBar.alignment = .center
+      statusBar.isLayoutMarginsRelativeArrangement = true
+      statusBar.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+      statusBar.layer.shadowColor = ink.cgColor
+      statusBar.layer.shadowOpacity = 0.18
+      statusBar.layer.shadowRadius = 8
+      statusBar.layer.shadowOffset = CGSize(width: 0, height: 2)
+      view.addSubview(statusBar)
+
+      var pauseCfg = UIButton.Configuration.filled()
+      pauseCfg.title = "暂停动画"
+      pauseCfg.baseBackgroundColor = UIColor(red: 0.85, green: 0.47, blue: 0.02, alpha: 1)
+      pauseCfg.baseForegroundColor = .white
+      pauseCfg.cornerStyle = .fixed
+      pauseCfg.background.cornerRadius = 5
+      pauseCfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8)
+      pauseCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { val in
+        var copy = val
+        copy.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        return copy
+      }
+      pauseStatusBtn.configuration = pauseCfg
+      pauseStatusBtn.isHidden = true
+      pauseStatusBtn.addAction(UIAction { [weak self] _ in self?.pause() }, for: .touchUpInside)
+
+      unitLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+      unitLabel.textColor = UIColor(white: 0.92, alpha: 1)
+      amountField.textColor = .white
+      amountField.backgroundColor = UIColor(white: 1, alpha: 0.14)
+      amountField.layer.cornerRadius = 5
+      amountField.layer.borderWidth = 0.8
+      amountField.layer.borderColor = UIColor(white: 1, alpha: 0.25).cgColor
+      amountField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+      amountField.textAlignment = .center
+      amountField.keyboardType = .numbersAndPunctuation
+      amountField.accessibilityLabel = "工具数值"
+      amountField.widthAnchor.constraint(equalToConstant: 56).isActive = true
+      amountField.heightAnchor.constraint(equalToConstant: 24).isActive = true
+      settingWrap.spacing = 4
+      settingWrap.alignment = .center
+      settingWrap.addArrangedSubview(unitLabel)
+      settingWrap.addArrangedSubview(amountField)
+      settingWrap.isHidden = true
+
+      noteField.placeholder = "输入标注文字，点画布放置"
+      noteField.textColor = .white
+      noteField.attributedPlaceholder = NSAttributedString(
+        string: "输入标注文字，点画布放置",
+        attributes: [.foregroundColor: UIColor(white: 0.72, alpha: 1)])
+      noteField.backgroundColor = UIColor(white: 1, alpha: 0.14)
+      noteField.layer.cornerRadius = 5
+      noteField.layer.borderWidth = 0.8
+      noteField.layer.borderColor = UIColor(white: 1, alpha: 0.25).cgColor
+      noteField.font = .systemFont(ofSize: 12)
+      noteField.accessibilityLabel = "标注文字"
+      noteField.widthAnchor.constraint(equalToConstant: 162).isActive = true
+      noteField.heightAnchor.constraint(equalToConstant: 24).isActive = true
+      noteField.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 6, height: 1))
+      noteField.leftViewMode = .always
+      noteField.returnKeyType = .done
+      noteField.delegate = self
+      noteField.isHidden = true
+
+      progressLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+      progressLabel.textColor = UIColor(red: 0.58, green: 0.77, blue: 0.99, alpha: 1)
+      progressLabel.isHidden = true
+
+      hint.font = .systemFont(ofSize: 12)
+      hint.textColor = UIColor(red: 0.89, green: 0.91, blue: 0.94, alpha: 1)
+      hint.lineBreakMode = .byTruncatingTail
+      hint.text = "点  ·  点选画布，靠近图形可吸附"
+      hint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+      func styleStatusBtn(_ b: UIButton, _ title: String, primary: Bool = false) {
+        var cfg = UIButton.Configuration.filled()
+        cfg.title = title
+        cfg.baseForegroundColor = .white
+        cfg.baseBackgroundColor = primary ? accent : UIColor(white: 1, alpha: 0.16)
+        cfg.cornerStyle = .fixed
+        cfg.background.cornerRadius = 5
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8)
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { val in
+          var copy = val
+          copy.font = .systemFont(ofSize: 11.5, weight: .medium)
+          return copy
+        }
+        b.configuration = cfg
+      }
+      styleStatusBtn(stepBackBtn, "上一步")
+      stepBackBtn.isHidden = true
+      stepBackBtn.addAction(UIAction { [weak self] _ in self?.stepBackPick() }, for: .touchUpInside)
+
+      styleStatusBtn(doneBtn, "完成", primary: true)
+      doneBtn.isHidden = true
+      doneBtn.addAction(UIAction { [weak self] _ in self?.finishMultiTool() }, for: .touchUpInside)
+
+      styleStatusBtn(cancelBtn, "取消")
+      cancelBtn.isHidden = true
+      cancelBtn.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        if self.attachingNode != nil {
+          self.attachingNode = nil
+          self.resetDraft()
+        } else {
+          self.chooseTool("move")
+        }
+      }, for: .touchUpInside)
+
+      for v in [pauseStatusBtn, settingWrap, noteField, progressLabel, hint, stepBackBtn, doneBtn, cancelBtn] as [UIView] {
+        statusBar.addArrangedSubview(v)
+      }
+
+      // 5. Bottom-Right Collapsible Viewport Pill (expands / collapses to 48×48 glass circle)
+      makePill(foot)
+      foot.alignment = .center
+      vpGridBtn.setTitle(" 网格", for: .normal)
+      vpGridBtn.setImage(MathSVGIcon.image(path: MathSVGIcon.grid, size: 14), for: .normal)
+      vpGridBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+      vpGridBtn.layer.cornerRadius = 14
+      vpGridBtn.widthAnchor.constraint(equalToConstant: 52).isActive = true
+      vpGridBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
+      vpGridBtn.accessibilityLabel = "网格"
+      vpGridBtn.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        self.resetDraft()
+        if self.session.apply(39) { self.updateMenu(); self.plot.refresh() }
+      }, for: .touchUpInside)
+
+      vpSnapBtn.setTitle("吸附", for: .normal)
+      vpSnapBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+      vpSnapBtn.layer.cornerRadius = 14
+      vpSnapBtn.widthAnchor.constraint(equalToConstant: 38).isActive = true
+      vpSnapBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
+      vpSnapBtn.accessibilityLabel = "吸附"
+      vpSnapBtn.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        self.resetDraft()
+        if self.session.apply(40) { self.updateMenu(); self.plot.refresh() }
+      }, for: .touchUpInside)
+
+      vpAxisBtn.setTitle(" 坐标轴", for: .normal)
+      vpAxisBtn.setImage(MathSVGIcon.image(path: MathSVGIcon.axes, size: 14), for: .normal)
+      vpAxisBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+      vpAxisBtn.layer.cornerRadius = 14
+      vpAxisBtn.widthAnchor.constraint(equalToConstant: 64).isActive = true
+      vpAxisBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
+      vpAxisBtn.accessibilityLabel = "坐标轴"
+      vpAxisBtn.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        self.resetDraft()
+        if self.session.apply(41) { self.updateMenu(); self.plot.refresh() }
+      }, for: .touchUpInside)
+
+      vpAngleBtn.setTitle("RAD", for: .normal)
+      vpAngleBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .semibold)
+      vpAngleBtn.layer.cornerRadius = 14
+      vpAngleBtn.widthAnchor.constraint(equalToConstant: 40).isActive = true
+      vpAngleBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
+      vpAngleBtn.accessibilityLabel = "角度制"
+      vpAngleBtn.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        self.resetDraft()
+        if self.exec(["action": "toggle_angle_unit"]) != nil {
+          self.updateMenu()
+          self.plot.refresh()
+        }
+      }, for: .touchUpInside)
+
+      let zoomSep = hudSep()
+      let zoomOutBtn = sfControl("", "minus", 28) { owner in
+        owner.resetDraft()
+        owner.plot.zoom = max(1, owner.plot.zoom * 0.8)
+        owner.commitViewport()
+        owner.plot.refresh()
+      }
+      zoomOutBtn.accessibilityLabel = "缩小"
+      let zoomInBtn = sfControl("", "plus", 28) { owner in
+        owner.resetDraft()
+        owner.plot.zoom = min(1e6, owner.plot.zoom * 1.25)
+        owner.commitViewport()
+        owner.plot.refresh()
+      }
+      zoomInBtn.accessibilityLabel = "放大"
+      let homeBtn = sfControl("", "scope", 28) { owner in
+        owner.resetDraft()
+        owner.plot.centerWorld = .zero
+        owner.plot.zoom = 62
+        owner.commitViewport()
+        owner.plot.refresh()
+      }
+      homeBtn.accessibilityLabel = "回到原点"
+      let fitBtn = control("", MathSVGIcon.image(path: MathSVGIcon.fitAll, size: 14), 28) { owner in
+        owner.fitAll()
+      }
+      fitBtn.accessibilityLabel = "适配全部"
+
+      vpCollapseBtn.setImage(
+        UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)),
+        for: .normal)
+      vpCollapseBtn.accessibilityLabel = "收起视口控制"
+      vpCollapseBtn.layer.cornerRadius = 15
+      vpCollapseBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+      vpCollapseBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
+      vpCollapseBtn.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        self.vpCollapsed = true
+        self.view.setNeedsLayout()
+      }, for: .touchUpInside)
+
+      vpExpandBtn.setImage(
+        UIImage(systemName: "square.grid.2x2", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)),
+        for: .normal)
+      vpExpandBtn.accessibilityLabel = "展开视口控制"
+      vpExpandBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      vpExpandBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
+      vpExpandBtn.isHidden = true
+      vpExpandBtn.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        self.vpCollapsed = false
+        self.scheduleCornerCollapse()
+        self.view.setNeedsLayout()
+      }, for: .touchUpInside)
+
+      vpExpandedViews = [vpGridBtn, vpSnapBtn, vpAxisBtn, vpAngleBtn, zoomSep, zoomOutBtn, zoomInBtn, homeBtn, fitBtn, vpCollapseBtn]
+      for v in vpExpandedViews + [vpExpandBtn] {
+        (v as? UIControl)?.addTarget(self, action: #selector(scheduleCornerCollapse), for: .touchUpInside)
+        foot.addArrangedSubview(v)
+      }
+
+      // 6. Right Dock (Sampi L1 Sheet)
+      dock.axis = .vertical
+      dock.backgroundColor = dockBg
+      dock.layer.borderColor = hairline.cgColor
+      dock.layer.borderWidth = 0.7
+      view.addSubview(dock)
+
+      tabContainer.backgroundColor = dockBg
+      tabContainer.heightAnchor.constraint(equalToConstant: 48).isActive = true
+      pages.translatesAutoresizingMaskIntoConstraints = false
+      pages.backgroundColor = subtleBg
+      pages.layer.cornerRadius = 18
+      pages.layer.cornerCurve = .continuous
+      pages.isLayoutMarginsRelativeArrangement = true
+      pages.layoutMargins = UIEdgeInsets(top: 3, left: 3, bottom: 3, right: 3)
+      tabContainer.addSubview(pages)
+      NSLayoutConstraint.activate([
+        pages.leadingAnchor.constraint(equalTo: tabContainer.leadingAnchor, constant: 10),
+        pages.trailingAnchor.constraint(equalTo: tabContainer.trailingAnchor, constant: -10),
+        pages.topAnchor.constraint(equalTo: tabContainer.topAnchor, constant: 6),
+        pages.bottomAnchor.constraint(equalTo: tabContainer.bottomAnchor, constant: -6),
+      ])
+      let algTab = control("代数区", MathSVGIcon.image(path: MathSVGIcon.algebraTab, size: 15)) { $0.showPage(false) }
+      algTab.accessibilityLabel = "代数区"
+      let toolTab = control("工具", MathSVGIcon.image(path: MathSVGIcon.toolsTab, size: 15)) { $0.showPage(true) }
+      toolTab.accessibilityLabel = "工具"
+      let closeTab = sfControl("", "chevron.right", 32) { owner in
+        owner.collapsed = true
+        owner.view.endEditing(true)
+        owner.view.setNeedsLayout()
+      }
+      closeTab.accessibilityLabel = "收起侧栏"
+      pages.addArrangedSubview(algTab)
+      pages.addArrangedSubview(toolTab)
+      algTab.widthAnchor.constraint(equalTo: toolTab.widthAnchor).isActive = true
+      pages.addArrangedSubview(closeTab)
+      tabUnderline.backgroundColor = accent
+      tabUnderline.layer.cornerRadius = 1.25
+      tabContainer.addSubview(tabUnderline)
+      dock.addArrangedSubview(tabContainer)
+      dock.addArrangedSubview(hairlineView())
+
+      // 7. Algebra Tab
+      algebra.axis = .vertical
+      dock.addArrangedSubview(algebra)
+      configureParameters()
+      setupMotion()
+      algebra.addArrangedSubview(parameterBar)
+      algebra.addArrangedSubview(motion)
+
+      objects.dataSource = self
+      objects.delegate = self
+      objects.separatorInset = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+      objects.separatorColor = hairline
+      objects.backgroundColor = dockBg
+      objects.keyboardDismissMode = .interactive
+      objects.register(AlgebraRowCell.self, forCellReuseIdentifier: AlgebraRowCell.reuseID)
+      algebra.addArrangedSubview(objects)
+
+      // Inline bottom rounded pill "+ | 输入公式或指令… | 回车" row
+      entryRow.spacing = 6
+      entryRow.alignment = .center
+      entryRow.backgroundColor = cardBg
+      entryRow.layer.cornerRadius = 22
+      entryRow.layer.cornerCurve = .continuous
+      entryRow.layer.borderWidth = 0.7
+      entryRow.layer.borderColor = hairline.cgColor
+      entryRow.isLayoutMarginsRelativeArrangement = true
+      entryRow.layoutMargins = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 5)
+      selector.setTitle("＋", for: .normal)
+      selector.setTitleColor(ink2, for: .normal)
+      selector.titleLabel?.font = .systemFont(ofSize: 17, weight: .regular)
+      selector.showsMenuAsPrimaryAction = true
+      selector.accessibilityIdentifier = "curves"
+      selector.accessibilityLabel = "函数菜单"
+      selector.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      selector.heightAnchor.constraint(equalToConstant: 40).isActive = true
+      let entrySep = UIView()
+      entrySep.backgroundColor = hairline
+      entrySep.widthAnchor.constraint(equalToConstant: 0.7).isActive = true
+      entrySep.heightAnchor.constraint(equalToConstant: 24).isActive = true
+      sepViews.append(entrySep)
+      input.borderStyle = .none
+      input.font = .systemFont(ofSize: 14)
+      input.placeholder = "输入公式或指令…"
+      input.autocorrectionType = .no
+      input.autocapitalizationType = .none
+      input.smartQuotesType = .no
+      input.smartDashesType = .no
+      input.clearButtonMode = .whileEditing
+      input.returnKeyType = .done
+      input.delegate = self
+      input.inputView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+      input.inputAssistantItem.leadingBarButtonGroups = []
+      input.inputAssistantItem.trailingBarButtonGroups = []
+      input.accessibilityIdentifier = "formula"
+      input.addTarget(self, action: #selector(clearSelectionIfEmpty), for: .editingChanged)
+      let doneKey = control("回车", nil, 50) { $0.submit() }
+      doneKey.backgroundColor = actionFill
+      doneKey.setTitleColor(onActionFill, for: .normal)
+      doneKey.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+      doneKey.layer.cornerRadius = 16
+      doneKey.layer.cornerCurve = .continuous
+      doneKey.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      doneKey.accessibilityLabel = "确认"
+      entryRow.addArrangedSubview(selector)
+      entryRow.addArrangedSubview(entrySep)
+      entryRow.addArrangedSubview(input)
+      entryRow.addArrangedSubview(doneKey)
+      entryWrap.frame = CGRect(x: 0, y: 0, width: panelWidth, height: 58)
+      entryWrap.backgroundColor = dockBg
+      entryRow.translatesAutoresizingMaskIntoConstraints = false
+      entryWrap.addSubview(entryRow)
+      NSLayoutConstraint.activate([
+        entryRow.leadingAnchor.constraint(equalTo: entryWrap.leadingAnchor, constant: 10),
+        entryRow.trailingAnchor.constraint(equalTo: entryWrap.trailingAnchor, constant: -10),
+        entryRow.topAnchor.constraint(equalTo: entryWrap.topAnchor, constant: 7),
+        entryRow.bottomAnchor.constraint(equalTo: entryWrap.bottomAnchor, constant: -7),
+      ])
+      objects.tableFooterView = entryWrap
+
+      // Function value table panel
+      buildValueTablePanel()
+      algebra.addArrangedSubview(vtPanel)
+
+      // Probe bar (keeps f1(x) = ... readout accessible)
+      propertiesBtn.setTitle("属性与微积分", for: .normal)
+      propertiesBtn.setImage(
+        UIImage(systemName: "slider.horizontal.3", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12)),
+        for: .normal)
+      propertiesBtn.setTitleColor(ink2, for: .normal)
+      propertiesBtn.tintColor = ink2
+      propertiesBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .medium)
+      propertiesBtn.showsMenuAsPrimaryAction = true
+      probeBar.spacing = 6
+      probeBar.alignment = .center
+      probeBar.backgroundColor = subtleBg
+      probeBar.isLayoutMarginsRelativeArrangement = true
+      probeBar.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 8)
+      probeBar.heightAnchor.constraint(equalToConstant: 36).isActive = true
+      probeBar.addArrangedSubview(probe)
+      probeBar.addArrangedSubview(readout)
+      probeBar.addArrangedSubview(propertiesBtn)
+      algebra.addArrangedSubview(hairlineView())
+      algebra.addArrangedSubview(probeBar)
+
+      // 8. Tools Tab & 4-Tab Keypad
+      buildPalette()
+      buildKeys()
+
+      // 9. Resizer splitter
+      let panResize = UIPanGestureRecognizer(target: self, action: #selector(resizeDock))
+      let dblReset = UITapGestureRecognizer(target: self, action: #selector(resetDockWidth))
+      dblReset.numberOfTapsRequired = 2
+      dockHandle.addGestureRecognizer(panResize)
+      dockHandle.addGestureRecognizer(dblReset)
+      view.addSubview(dockHandle)
+
+      showPage(false)
+      refreshDisplay()
+    }
+
+    private func buildBrandMenu() -> UIMenu {
+      let fileActions = [
+        UIAction(title: useDebugSandboxFile ? "保存" : "保存 .sfgraph", image: UIImage(systemName: "arrow.down.doc")) { [weak self] _ in self?.save() },
+        UIAction(title: useDebugSandboxFile ? "重开" : "打开 .sfgraph", image: UIImage(systemName: "folder")) { [weak self] _ in self?.reopen() },
+        UIAction(title: "清空画板", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+          guard let self else { return }
+          self.pause()
+          if self.exec(["action": "clear"]) != nil {
+            self.selectedKey = nil
+            self.picks.removeAll()
+            self.updateMenu()
+            self.plot.refresh()
+            self.setHint("画板已清空")
+          }
+        },
+      ]
+      let calcMenu = UIMenu(
+        title: "示例 · 函数与微积分",
+        children: MathCatalog.calculusDemos.map { demo in
+          UIAction(title: "\(demo.title)  ·  \(demo.tag)") { [weak self] _ in self?.loadDemo(demo) }
+        })
+      let geoMenu = UIMenu(
+        title: "示例 · 几何与轨迹",
+        children: MathCatalog.geometryDemos.map { demo in
+          UIAction(title: "\(demo.title)  ·  \(demo.tag)") { [weak self] _ in self?.loadDemo(demo) }
+        })
+      return UIMenu(children: fileActions + [calcMenu, geoMenu])
+    }
+
+    private func loadDemo(_ demo: MathDemoTemplate) {
+      pause()
+      let doc: [String: Any] = [
+        "format": "sfgraph",
+        "version": 1,
+        "mode": "graphing",
+        "axes": true,
+        "smParallel": 1,
+        "box": demo.box,
+        "params": ["a": 1, "b": 1, "c": 0, "d": 1, "k": 1, "m": 1, "n": 1, "r": 1],
+        "curves": demo.curves,
+        "nodes": demo.nodes,
+      ]
+      guard let data = try? JSONSerialization.data(withJSONObject: doc), replaceDocument(data) else {
+        setHint("示例加载失败")
+        return
+      }
+      onFileReplacement?()
+      setHint("已载入示例：\(demo.title)")
+    }
+
+    private func setupExport(_ row: UIStackView) {
+      output.accessibilityLabel = "导出"
+      output.setImage(
+        UIImage(
+          systemName: "square.and.arrow.up",
+          withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)),
+        for: .normal)
+      output.tintColor = ink2
+      output.showsMenuAsPrimaryAction = true
+      output.widthAnchor.constraint(equalToConstant: 30).isActive = true
+      var items = [
+        UIAction(title: "导出工程、PNG 和 PDF") { [weak self] _ in self?.exportPlot(nil) },
+        UIAction(title: "导出 LaTeX / TikZ") { [weak self] _ in self?.exportTikz() },
+      ]
+      if prepareCard != nil {
+        items.append(UIAction(title: "插入笔记卡片") { [weak self] _ in self?.exportPlot(false) })
+        items.append(UIAction(title: "更新原卡片") { [weak self] _ in self?.exportPlot(true) })
+      }
+      if cardSource != nil {
+        items.append(
+          UIAction(title: "读取卡片") { [weak self] _ in
+            guard let self, let model = self.cardSource?() else { return }
+            self.pause()
+            self.openCardModel(model)
+          })
+      }
+      if undoCard != nil {
+        items.append(
+          UIAction(title: "撤销卡片操作") { [weak self] _ in
+            guard let self else { return }
+            self.invalidateExport()
+            self.setHint(self.undoCard?() ?? "")
+          })
+      }
+      output.menu = UIMenu(children: items)
+      row.addArrangedSubview(output)
+    }
+
+    private func buildValueTablePanel() {
+      vtPanel.axis = .vertical
+      vtPanel.spacing = 4
+      vtPanel.backgroundColor = subtleBg
+      vtPanel.isLayoutMarginsRelativeArrangement = true
+      vtPanel.layoutMargins = UIEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+      vtPanel.isHidden = true
+      let head = UIStackView()
+      vtTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+      vtTitle.textColor = ink
+      let close = sfControl("", "xmark", 26) { owner in
+        owner.vtCurveIndex = nil
+        owner.vtPanel.isHidden = true
+        _ = owner.exec(["action": "clear_table_overlay"])
+        owner.plot.refresh()
+      }
+      close.accessibilityLabel = "关闭数值表"
+      head.addArrangedSubview(vtTitle)
+      head.addArrangedSubview(close)
+      vtPanel.addArrangedSubview(head)
+
+      let controls = UIStackView()
+      controls.spacing = 4
+      for (label, field, def) in [("从", vtStart, "-2"), ("到", vtEnd, "2"), ("步长", vtStep, "1")] {
+        let lbl = UILabel()
+        lbl.text = label
+        lbl.font = .systemFont(ofSize: 11)
+        lbl.textColor = ink3
+        field.text = def
+        field.borderStyle = .roundedRect
+        field.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        field.keyboardType = .numbersAndPunctuation
+        field.addTarget(self, action: #selector(refreshValueTable), for: .editingChanged)
+        controls.addArrangedSubview(lbl)
+        controls.addArrangedSubview(field)
+      }
+      vtPanel.addArrangedSubview(controls)
+
+      vtTable.dataSource = self
+      vtTable.rowHeight = 26
+      vtTable.layer.cornerRadius = 6
+      vtTable.layer.borderWidth = 0.6
+      vtTable.layer.borderColor = hairline.cgColor
+      vtTable.heightAnchor.constraint(equalToConstant: 120).isActive = true
+      vtPanel.addArrangedSubview(vtTable)
+    }
+
+    private func openValueTable(curveIndex: Int, colorHex: String) {
+      vtCurveIndex = curveIndex
+      vtColorHex = colorHex
+      vtPanel.isHidden = false
+      refreshValueTable()
+    }
+
+    @objc private func refreshValueTable() {
+      guard let ci = vtCurveIndex,
+        let start = Double(vtStart.text ?? ""), let end = Double(vtEnd.text ?? ""),
+        let step = Double(vtStep.text ?? ""), step > 0, end >= start
+      else { return }
+      if let res = exec(["action": "value_table", "curve": ci, "start": start, "end": end, "step": step, "color": vtColorHex]),
+        let rows = res["rows"] as? [[Any]]
+      {
+        let name = curvesState.indices.contains(ci) ? (curvesState[ci]["name"] as? String ?? "f") : "f"
+        vtTitle.text = "\(name)(x) 函数值表"
+        vtRows = rows
+        vtTable.reloadData()
+        plot.refresh()
+      }
+    }
+
+    private func buildPalette() {
+      palette.axis = .vertical
+      dock.addArrangedSubview(palette)
+      filter.borderStyle = .roundedRect
+      filter.placeholder = "搜索工具，如 垂线、圆、面积…"
+      filter.font = .systemFont(ofSize: 13)
+      filter.backgroundColor = subtleBg
+      filter.clearButtonMode = .whileEditing
+      filter.addTarget(self, action: #selector(refreshTools), for: .editingChanged)
+      let search = UIStackView(arrangedSubviews: [filter])
+      search.isLayoutMarginsRelativeArrangement = true
+      search.layoutMargins = UIEdgeInsets(top: 8, left: 10, bottom: 7, right: 10)
+      palette.addArrangedSubview(search)
+      palette.addArrangedSubview(hairlineView())
+      let scroll = UIScrollView()
+      scroll.keyboardDismissMode = .onDrag
+      palette.addArrangedSubview(scroll)
+      groups.axis = .vertical
+      groups.spacing = 6
+      groups.isLayoutMarginsRelativeArrangement = true
+      groups.layoutMargins = UIEdgeInsets(top: 8, left: 9, bottom: 14, right: 9)
+      groups.translatesAutoresizingMaskIntoConstraints = false
+      scroll.addSubview(groups)
+      let content = scroll.contentLayoutGuide
+      NSLayoutConstraint.activate([
+        groups.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+        groups.topAnchor.constraint(equalTo: content.topAnchor),
+        groups.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+        groups.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+        groups.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+      ])
+      refreshTools()
+    }
+
+    @objc private func refreshTools() {
+      groups.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      let query = (filter.text ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+      var seen = Set<String>()
+      let activeGroups = (query.isEmpty && !showExtraTools)
+        ? MathCatalog.groups.filter { !$0.extra }
+        : MathCatalog.groups
+      for group in activeGroups {
+        let matched = group.ids.compactMap { MathCatalog.toolByID[$0] }.filter { def in
+          if query.isEmpty { return true }
+          if seen.contains(def.id) { return false }
+          let hit = (group.name + def.title + def.help + def.id).lowercased().contains(query)
+          if hit { seen.insert(def.id) }
+          return hit
+        }
+        if matched.isEmpty { continue }
+        let label = UILabel()
+        label.text = group.name
+        label.textColor = ink
+        label.font = .systemFont(ofSize: 12, weight: .semibold)
+        groups.addArrangedSubview(label)
+        for start in stride(from: 0, to: matched.count, by: 3) {
+          let row = UIStackView()
+          row.distribution = .fillEqually
+          row.spacing = 4
+          row.heightAnchor.constraint(equalToConstant: 62).isActive = true
+          for j in start..<(start + 3) {
+            guard j < matched.count else {
+              row.addArrangedSubview(UIView())
+              continue
+            }
+            let tool = matched[j]
+            var c = UIButton.Configuration.plain()
+            c.title = tool.title
+            c.image = MathSVGIcon.image(path: tool.svgPath, size: 22, lineWidth: 1.65)
+            c.imagePlacement = .top
+            c.imagePadding = 5
+            c.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 2, bottom: 4, trailing: 2)
+            c.baseForegroundColor = tool.id == selectedTool ? accent : ink2
+            c.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { val in
+              var copy = val
+              copy.font = .systemFont(ofSize: 11.5, weight: tool.id == self.selectedTool ? .semibold : .regular)
+              return copy
+            }
+            let b = SFDesignTokens.button(
+              configuration: c,
+              primaryAction: UIAction { [weak self] _ in
+                guard let self else { return }
+                self.filter.resignFirstResponder()
+                self.chooseTool(tool.id)
+                if self.narrow == true {
+                  self.collapsed = true
+                  self.view.setNeedsLayout()
+                }
+              })
+            b.accessibilityLabel = tool.title
+            b.layer.cornerRadius = 8
+            if tool.id == selectedTool {
+              b.backgroundColor = accentSoft
+              b.layer.borderColor = UIColor(red: 0.749, green: 0.859, blue: 0.996, alpha: 1).cgColor
+              b.layer.borderWidth = 1
+              b.accessibilityTraits.insert(.selected)
+            }
+            row.addArrangedSubview(b)
+          }
+          groups.addArrangedSubview(row)
+        }
+      }
+      if query.isEmpty {
+        let more = control(showExtraTools ? "收起更多工具 ▴" : "更多 ▾") { owner in
+          owner.showExtraTools.toggle()
+          owner.refreshTools()
+        }
+        more.setTitleColor(accent, for: .normal)
+        more.accessibilityLabel = showExtraTools ? "收起更多工具" : "更多工具"
+        more.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        groups.addArrangedSubview(more)
+      } else if groups.arrangedSubviews.isEmpty {
+        let empty = UILabel()
+        empty.text = "没有匹配的工具"
+        empty.textAlignment = .center
+        empty.font = .systemFont(ofSize: 12.5)
+        empty.textColor = ink3
+        groups.addArrangedSubview(empty)
+      }
+    }
+
+    private func buildKeys() {
+      dock.addArrangedSubview(hairlineView())
+      keyStrip.addArrangedSubview(keypad)
+      keyStrip.addArrangedSubview(foldKey)
+      keyStrip.spacing = 6
+      keyStrip.isLayoutMarginsRelativeArrangement = true
+      keyStrip.layoutMargins = UIEdgeInsets(top: 5, left: 8, bottom: 5, right: 6)
+      keyStrip.heightAnchor.constraint(equalToConstant: 38).isActive = true
+      keyStrip.backgroundColor = dockBg
+      foldKey.widthAnchor.constraint(equalToConstant: 56).isActive = true
+      foldKey.setTitleColor(ink3, for: .normal)
+      foldKey.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .medium)
+      foldKey.addAction(
+        UIAction { [weak self] _ in
+          guard let self else { return }
+          self.folded = !self.keys.isHidden
+          self.view.setNeedsLayout()
+        }, for: .touchUpInside)
+      keypad.addTarget(self, action: #selector(refreshKeys), for: .valueChanged)
+      keypad.selectedSegmentIndex = 0
+      keypad.setTitleTextAttributes([.foregroundColor: accent, .font: UIFont.systemFont(ofSize: 11.5, weight: .semibold)], for: .selected)
+      keypad.setTitleTextAttributes([.foregroundColor: ink3, .font: UIFont.systemFont(ofSize: 11.5, weight: .medium)], for: .normal)
+      dock.addArrangedSubview(keyStrip)
+      keys.axis = .vertical
+      keys.distribution = .fillEqually
+      keys.spacing = 5
+      keys.backgroundColor = dockBg
+      keys.isLayoutMarginsRelativeArrangement = true
+      keys.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 8, right: 8)
+      keyHeight = keys.heightAnchor.constraint(equalToConstant: 214)
+      keyHeight.priority = .defaultHigh
+      keyHeight.isActive = true
+      dock.addArrangedSubview(keys)
+      refreshKeys()
+    }
+
+    @objc private func refreshKeys() {
+      keys.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      let items = MathCatalog.keypadTabs[keypad.selectedSegmentIndex]
+      var cursor = 0
+      while cursor < items.count {
+        let row = UIStackView()
+        row.distribution = .fillProportionally
+        row.spacing = 5
+        var cols = 0
+        var rowButtons: [(UIButton, Bool)] = []
+        while cursor < items.count && cols < 6 {
+          let item = items[cursor]
+          let span = item.wide ? 2 : 1
+          if cols + span > 6 { break }
+          cursor += 1
+          cols += span
+          let b = control(item.label) { owner in owner.pressKey(item) }
+          b.accessibilityIdentifier = "key-" + item.label
+          switch item.role {
+          case "primary":
+            b.backgroundColor = actionFill
+            b.setTitleColor(onActionFill, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+          case "op":
+            b.backgroundColor = hoverBg
+            b.setTitleColor(ink2, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+          case "var":
+            b.backgroundColor = cardBg
+            b.setTitleColor(ink, for: .normal)
+            b.titleLabel?.font = UIFont(name: "Georgia-Italic", size: 15.5) ?? .italicSystemFont(ofSize: 15.5)
+          case "fn":
+            b.backgroundColor = cardBg
+            b.setTitleColor(ink2, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: item.wide ? 11.5 : 12.5, weight: .medium)
+          default:
+            b.backgroundColor = cardBg
+            b.setTitleColor(ink, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+          }
+          b.layer.borderColor = hairline.cgColor
+          b.layer.borderWidth = 0.6
+          b.layer.cornerRadius = 10
+          b.layer.cornerCurve = .continuous
+          b.layer.shadowColor = UIColor.black.cgColor
+          b.layer.shadowOpacity = isDarkTheme ? 0.25 : 0.06
+          b.layer.shadowRadius = 2
+          b.layer.shadowOffset = CGSize(width: 0, height: 1)
+          row.addArrangedSubview(b)
+          rowButtons.append((b, item.wide))
+        }
+        if let first = rowButtons.first?.0 {
+          for (btn, wide) in rowButtons.dropFirst() {
+            btn.widthAnchor.constraint(equalTo: first.widthAnchor, multiplier: wide ? 2.0 : 1.0).isActive = true
+          }
+        }
+        keys.addArrangedSubview(row)
+      }
+    }
+
+    private func pressKey(_ item: MathKeypadItem) {
+      if toolPage {
+        showPage(false)
+        dock.layoutIfNeeded()
+      }
+      if let footer = objects.tableFooterView {
+        objects.scrollRectToVisible(footer.frame, animated: false)
+      }
+      input.becomeFirstResponder()
+      switch item.token {
+      case "ENTER":
+        submit()
+      case "BKSP":
+        input.deleteBackward()
+      case "LEFT", "RIGHT":
+        if let caret = input.selectedTextRange?.start,
+          let next = input.position(from: caret, offset: item.token == "LEFT" ? -1 : 1)
+        {
+          input.selectedTextRange = input.textRange(from: next, to: next)
+        }
+      default:
+        // Keep testCompact compatible: pressing x² on empty input writes "x^2"
+        let text = (item.label == "x²" && (input.text ?? "").isEmpty) ? "x^2" : item.token
+        input.insertText(text)
+        if let parenIdx = text.firstIndex(of: "("), text != "f(x)=", text != "g(x)=" {
+          let back = text.distance(from: parenIdx, to: text.endIndex) - 1
+          if back > 0, let caret = input.selectedTextRange?.start,
+            let target = input.position(from: caret, offset: -back)
+          {
+            input.selectedTextRange = input.textRange(from: target, to: target)
+          }
+        }
+      }
+    }
+
+    // MARK: - Layout
+    override func viewDidLayoutSubviews() {
+      super.viewDidLayoutSubviews()
+      let bounds = view.safeAreaLayoutGuide.layoutFrame
+      guard bounds.width > 0, bounds.height > 0 else { return }
+      let compact = bounds.width <= 620
+      if narrow != compact {
+        narrow = compact
+        collapsed = compact
+      }
+      let width = min(panelWidth, compact ? min(320, bounds.width * 0.88) : bounds.width * 0.48)
+      let hideDock = collapsed || focusMode
+      let canvas = CGRect(
+        x: bounds.minX, y: bounds.minY,
+        width: bounds.width - ((compact || hideDock) ? 0 : width),
+        height: bounds.height)
+      if plot.frame != canvas { plot.frame = canvas }
+      fitDocument()
+      dock.isHidden = hideDock
+      dockHandle.isHidden = hideDock || compact
+      let panel = CGRect(x: bounds.maxX - width, y: bounds.minY, width: width, height: bounds.height)
+      if dock.frame != panel { dock.frame = panel }
+      dockHandle.frame = CGRect(x: panel.minX - 6, y: panel.minY, width: 12, height: panel.height)
+      dock.layer.shadowOpacity = compact ? 0.14 : 0
+      dock.layer.shadowRadius = compact ? 16 : 0
+      dock.layer.shadowColor = UIColor.black.cgColor
+      let hideKeys = folded ?? (panel.height < 480)
+      if keys.isHidden != hideKeys { keys.isHidden = hideKeys }
+      let foldTitle = hideKeys ? "展开 ⌃" : "收起 ⌄"
+      if foldKey.currentTitle != foldTitle { foldKey.setTitle(foldTitle, for: .normal) }
+      keyHeight.constant = min(232, max(136, panel.height * 0.255))
+
+      // Update dock active tab indicator inside capsule track
+      let tabW = (width - 58) / 2
+      let underX = toolPage ? (13 + tabW) : 13
+      tabUnderline.frame = CGRect(x: underX + 12, y: 40, width: max(24, tabW - 24), height: 2.5)
+
+      // Focus Exit Pill
+      focusExitPill.isHidden = !focusMode
+      if focusMode {
+        focusExitPill.frame = CGRect(x: canvas.maxX - 114, y: canvas.minY + 12, width: 102, height: 40)
+      }
+
+      // Top-Left Collapsible Pill / 48×48 Glass Circle
+      topLeft.isHidden = focusMode
+      brandCollapseBtn.isHidden = topLeftCollapsed
+      brandLogoBtn.accessibilityLabel = topLeftCollapsed ? "展开文件菜单" : "文件"
+      brandLogoBtn.showsMenuAsPrimaryAction = !topLeftCollapsed
+      let leftW: CGFloat
+      if topLeftCollapsed {
+        leftW = 48
+        topLeft.layer.cornerRadius = 24
+        topLeft.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+        brandLogoBtn.setAttributedTitle(nil, for: .normal)
+        brandLogoBtn.setTitle(nil, for: .normal)
+        topLeft.frame = CGRect(x: canvas.minX + 12, y: canvas.minY + 12, width: 48, height: 48)
+      } else {
+        let isCompactBrand = canvas.width <= 460
+        leftW = isCompactBrand ? 132 : 178
+        topLeft.layer.cornerRadius = 22
+        topLeft.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 6)
+        brandLogoBtn.setAttributedTitle(makeWordmark(compact: isCompactBrand), for: .normal)
+        topLeft.frame = CGRect(x: canvas.minX + 12, y: canvas.minY + 12, width: leftW, height: 44)
+      }
+
+      // Top-Right Liquid Glass Pill
+      topRight.isHidden = focusMode
+      let rightW: CGFloat = min(214, canvas.width - 24)
+      topRight.frame = CGRect(x: canvas.maxX - rightW - 12, y: canvas.minY + 12, width: rightW, height: 44)
+      mark(toggleDockBtn, !collapsed)
+
+      // Context smartBar capsule (center strictly inside top gap so it never overlaps topRight)
+      let showSmart = !focusMode && selectedKey != nil && !(compact && !collapsed)
+      smartScroll.isHidden = !showSmart
+      if showSmart {
+        let contentW = max(120, smartBar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
+        let smartBelow = canvas.width < 760
+        if smartBelow {
+          let sw = min(contentW, canvas.width - 24)
+          smartScroll.frame = CGRect(x: canvas.midX - sw / 2, y: canvas.minY + 64, width: sw, height: 40)
+        } else {
+          let gapMin = topLeft.frame.maxX + 12
+          let gapMax = topRight.frame.minX - 12
+          let sw = min(contentW, max(120, gapMax - gapMin))
+          smartScroll.frame = CGRect(x: (gapMin + gapMax - sw) / 2, y: canvas.minY + 14, width: sw, height: 40)
+        }
+      }
+
+      // Bottom-Right Collapsible Viewport Pill / 48×48 Glass Circle
+      let hideHud = focusMode || (compact && !collapsed)
+      foot.isHidden = hideHud
+      for v in vpExpandedViews { v.isHidden = vpCollapsed }
+      vpExpandBtn.isHidden = !vpCollapsed
+      if vpCollapsed {
+        foot.layer.cornerRadius = 24
+        foot.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+        foot.frame = CGRect(x: canvas.maxX - 60, y: canvas.maxY - 60, width: 48, height: 48)
+      } else {
+        foot.layer.cornerRadius = 22
+        foot.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 6)
+        let footW = min(408, canvas.width - 24)
+        foot.frame = CGRect(x: canvas.maxX - footW - 12, y: canvas.maxY - 56, width: footW, height: 44)
+      }
+
+      // Dark toolStatusBar centered above viewportHud
+      let showStatus = !hideHud && shouldShowStatusBar()
+      statusBar.isHidden = !showStatus
+      if showStatus {
+        let fitW = statusBar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width
+        let sw = min(max(180, fitW), canvas.width - 24)
+        statusBar.frame = CGRect(x: canvas.midX - sw / 2, y: foot.frame.minY - 46, width: sw, height: 36)
+      }
+    }
+
+    private func shouldShowStatusBar() -> Bool {
+      !pauseStatusBtn.isHidden || !settingWrap.isHidden || !noteField.isHidden
+        || !progressLabel.isHidden || !stepBackBtn.isHidden || !doneBtn.isHidden
+        || !cancelBtn.isHidden || selectedTool != "move" || attachingNode != nil
+        || clock != nil
+    }
+
+    private func syncStatusBar() {
+      let active = !picks.isEmpty
+      let hasNum = MathCatalog.numericSpecs[selectedTool] != nil
+      let isMulti = MathCatalog.multiIDs.contains(selectedTool)
+      pauseStatusBtn.isHidden = clock == nil
+      settingWrap.isHidden = !hasNum
+      if let spec = MathCatalog.numericSpecs[selectedTool] {
+        unitLabel.text = spec.0
+      }
+      noteField.isHidden = selectedTool != "noteText"
+      stepBackBtn.isHidden = !active
+      doneBtn.isHidden = !isMulti
+      doneBtn.isEnabled = picks.count >= (selectedTool == "many" ? 3 : 2)
+      doneBtn.alpha = doneBtn.isEnabled ? 1.0 : 0.45
+      cancelBtn.isHidden = !(active || isMulti || hasNum || attachingNode != nil)
+      if active, let def = MathCatalog.toolByID[selectedTool] {
+        progressLabel.isHidden = false
+        let suffix = isMulti ? " 点" : " / \(def.pattern.count)"
+        progressLabel.text = "\(def.title) \(picks.count)\(suffix)"
+      } else {
+        progressLabel.isHidden = true
+      }
+      view.setNeedsLayout()
+    }
+
+    private func setHint(_ msg: String) {
+      hint.text = msg
+      syncStatusBar()
+    }
+
+    private func showPage(_ tools: Bool) {
+      toolPage = tools
+      view.endEditing(true)
+      algebra.isHidden = tools
+      palette.isHidden = !tools
+      for i in 0..<2 {
+        let btn = pages.arrangedSubviews[i] as! UIButton
+        let on = tools == (i == 1)
+        btn.tintColor = on ? accent : ink3
+        btn.setTitleColor(btn.tintColor, for: .normal)
+        btn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: on ? .semibold : .medium)
+      }
+      view.setNeedsLayout()
+    }
+
+    @objc private func resizeDock(_ g: UIPanGestureRecognizer) {
+      if g.state == .began { initialWidth = panelWidth }
+      panelWidth = max(252, min(520, initialWidth - g.translation(in: view).x))
+      view.setNeedsLayout()
+    }
+
+    @objc private func resetDockWidth() {
+      panelWidth = 294
+      view.setNeedsLayout()
+    }
+
+    // MARK: - Tool Selection & Construction Flow
+    private func chooseTool(_ id: String) {
+      pause()
+      if id != "noteText" {
+        view.endEditing(true)
+      }
+      attachingNode = nil
+      selectedTool = id
+      picks.removeAll()
+      penPoints.removeAll()
+      _ = exec(["action": "clear_draft"])
+      if let spec = MathCatalog.numericSpecs[id] {
+        amountField.text = String(format: "%g", spec.1)
+      }
+      if let def = MathCatalog.toolByID[id] {
+        setHint("\(def.title)  ·  \(def.help)")
+      }
+      refreshTools()
+      syncStatusBar()
+      plot.refresh()
+    }
+
+    private func stepBackPick() {
+      guard !picks.isEmpty else { return }
+      picks.removeLast()
+      pushDraft(cursor: nil)
+      syncStatusBar()
+      setHint(picks.isEmpty ? (MathCatalog.toolByID[selectedTool]?.help ?? "") : "已退回上一步，请继续选点")
+      plot.refresh()
+    }
+
+    private func finishMultiTool() {
+      let minCount = selectedTool == "many" ? 3 : 2
+      guard picks.count >= minCount else {
+        setHint("至少选择 \(minCount) 个点")
+        return
+      }
+      commitTool(picks: picks)
+    }
+
+    private func commitTool(picks chosen: [[String: Any]]) {
+      let value = Double(amountField.text ?? "") ?? MathCatalog.numericSpecs[selectedTool]?.1 ?? 0
+      var payload: [String: Any] = [
+        "action": "tool",
+        "tool": selectedTool,
+        "picks": chosen,
+        "value": value,
+        "text": noteField.text ?? "",
+        "radius": plot.radius / plot.zoom,
+        "view": plot.viewBox(),
+      ]
+      if selectedTool == "pen" {
+        payload["stroke"] = penPoints
+      }
+      if let res = exec(payload), res["ok"] as? Bool == true {
+        picks.removeAll()
+        penPoints.removeAll()
+        updateMenu()
+        plot.refresh()
+        setHint("已完成\(MathCatalog.toolByID[selectedTool]?.title ?? "") · 可撤销")
+      } else {
+        picks.removeAll()
+        penPoints.removeAll()
+        _ = exec(["action": "clear_draft"])
+        plot.refresh()
+        syncStatusBar()
+      }
+    }
+
+    private func pushDraft(cursor: CGPoint?) {
+      if picks.isEmpty && penPoints.isEmpty {
+        _ = exec(["action": "clear_draft"])
+        return
+      }
+      var payload: [String: Any] = [
+        "action": "draft",
+        "tool": selectedTool,
+        "picks": picks,
+        "stroke": penPoints,
+      ]
+      if let cursor { payload["cursor"] = [cursor.x, cursor.y] }
+      _ = exec(payload)
+    }
+
+    // MARK: - Parameters & Orbit Playback
+    private func configureParameters() {
+      playback.setImage(UIImage(systemName: "play.fill"), for: .normal)
+      playback.accessibilityLabel = "播放参数"
+      playback.tintColor = accent
+      playback.addTarget(self, action: #selector(play), for: .touchUpInside)
+      playback.widthAnchor.constraint(equalToConstant: 30).isActive = true
+      playback.heightAnchor.constraint(equalToConstant: 32).isActive = true
+
+      rangeBtn.setTitle("范围", for: .normal)
+      rangeBtn.setTitleColor(ink2, for: .normal)
+      rangeBtn.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+      rangeBtn.backgroundColor = subtleBg
+      rangeBtn.layer.cornerRadius = 5
+      rangeBtn.layer.borderWidth = 0.7
+      rangeBtn.layer.borderColor = hairline.cgColor
+      rangeBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      rangeBtn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+      rangeBtn.addAction(UIAction { [weak self] _ in self?.editRange() }, for: .touchUpInside)
+
+      parameterBar.spacing = 3
+      parameterBar.isHidden = true
+      parameterBar.alignment = .center
+      parameterBar.backgroundColor = .white
+      parameterBar.isLayoutMarginsRelativeArrangement = true
+      parameterBar.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+      parameterButton.showsMenuAsPrimaryAction = true
+      parameterButton.setTitleColor(ink, for: .normal)
+      parameterButton.widthAnchor.constraint(equalToConstant: 64).isActive = true
+      parameterButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+      parameterButton.titleLabel?.adjustsFontSizeToFitWidth = true
+      parameterButton.titleLabel?.minimumScaleFactor = 0.65
+      parameterButton.accessibilityIdentifier = "parameter"
+      parameterBar.addArrangedSubview(parameterButton)
+
+      let minusBtn = SFDesignTokens.button()
+      minusBtn.setImage(MathSVGIcon.image(path: MathSVGIcon.minusCircle, size: 17, lineWidth: 1.7), for: .normal)
+      minusBtn.tintColor = ink3
+      minusBtn.accessibilityLabel = "减小参数"
+      minusBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
+      minusBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      minusBtn.addAction(UIAction { [weak self] _ in self?.stepParameter(-1) }, for: .touchUpInside)
+
+      let plusBtn = SFDesignTokens.button()
+      plusBtn.setImage(UIImage(systemName: "plus.circle"), for: .normal)
+      plusBtn.tintColor = ink3
+      plusBtn.accessibilityLabel = "增大参数"
+      plusBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
+      plusBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      plusBtn.addAction(UIAction { [weak self] _ in self?.stepParameter(1) }, for: .touchUpInside)
+
+      parameterBar.addArrangedSubview(minusBtn)
+      parameterBar.addArrangedSubview(slider)
+      parameterBar.addArrangedSubview(plusBtn)
+      parameterBar.addArrangedSubview(playback)
+      parameterBar.addArrangedSubview(rangeBtn)
+
+      slider.accessibilityIdentifier = "parameter-slider"
+      slider.minimumTrackTintColor = accent
+      slider.addTarget(self, action: #selector(slideChanged), for: .valueChanged)
+      slider.addTarget(self, action: #selector(slideEnded), for: [.touchUpInside, .touchUpOutside])
+      slider.addTarget(self, action: #selector(cancelSlide), for: .touchCancel)
+
+      probe.text = "2"
+      probe.accessibilityLabel = "取值横坐标"
+      probe.keyboardType = .numbersAndPunctuation
+      probe.borderStyle = .roundedRect
+      probe.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+      probe.addTarget(self, action: #selector(updateReadout), for: .editingChanged)
+      let pw = probe.widthAnchor.constraint(equalToConstant: 46)
+      pw.priority = .defaultHigh
+      pw.isActive = true
+      readout.adjustsFontSizeToFitWidth = true
+      readout.textColor = ink
+      readout.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+    }
+
+    private func setupMotion() {
+      motion.isHidden = true
+      motion.spacing = 4
+      motion.isLayoutMarginsRelativeArrangement = true
+      motion.layoutMargins = UIEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
+      phaseLabel.accessibilityIdentifier = "phase"
+      phaseLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+      phaseLabel.textColor = ink2
+      driverButton.showsMenuAsPrimaryAction = true
+      locusButton.showsMenuAsPrimaryAction = true
+      locusButton.setTitle("生成轨迹", for: .normal)
+      orbitButton.setTitle("播放动点", for: .normal)
+      orbitButton.addAction(
+        UIAction { [weak self] _ in
+          guard let self else { return }
+          if self.clock != nil { self.pause(); return }
+          guard !self.sliding, self.session.apply(32, slot: Int32(self.driver)) else { return }
+          self.orbiting = true
+          self.startClock()
+        }, for: .touchUpInside)
+      let clear = SFDesignTokens.button()
+      clear.setTitle("清除尾迹", for: .normal)
+      clear.addAction(
+        UIAction { [weak self] _ in
+          _ = self?.session.apply(34)
+          self?.plot.refresh()
+        }, for: .touchUpInside)
+      for item in [driverButton, orbitButton, phaseLabel, locusButton, clear] as [UIView] {
+        if let b = item as? UIButton {
+          b.setTitleColor(accent, for: .normal)
+          b.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .medium)
+          b.titleLabel?.adjustsFontSizeToFitWidth = true
+          b.titleLabel?.minimumScaleFactor = 0.65
+        }
+        motion.addArrangedSubview(item)
+      }
+    }
+
+    private func updateMotion() {
+      let drivers = nodesState.indices.filter { nodesState[$0]["isDriver"] as? Bool == true }
+      motion.isHidden = drivers.isEmpty
+      guard let first = drivers.first else { return }
+      if !drivers.contains(driver) { driver = first }
+      func name(_ i: Int) -> String { nodesState[i]["name"] as? String ?? "点 #\(i + 1)" }
+      driverButton.setTitle(name(driver), for: .normal)
+      driverButton.menu = UIMenu(
+        children: drivers.map { i in
+          UIAction(title: name(i)) { [weak self] _ in
+            self?.driver = i
+            self?.updateMotion()
+          }
+        })
+      let nums = nodesState[driver]["nums"] as? [Double] ?? []
+      phaseLabel.text = String(format: "t = %.6f", nums.count >= 3 ? nums[2] : 0)
+      let targets = nodesState.indices.filter { i in
+        (nodesState[i]["type"] as? String) == "midpoint"
+          && ((nodesState[i]["nums"] as? [Double])?.contains { Int($0) == driver } ?? false)
+      }
+      locusButton.isHidden = targets.isEmpty
+      locusButton.menu = UIMenu(
+        children: targets.map { i in
+          UIAction(title: name(i)) { [weak self] _ in
+            guard let self else { return }
+            self.changed(self.session.apply(31, CGPoint(x: Double(i), y: 0), slot: Int32(self.driver)))
+          }
+        })
+    }
+
+    @objc private func play() {
+      if clock != nil { pause(); return }
+      guard !sliding, parameters.indices.contains(selectedParameter),
+        session.apply(24, slot: Int32(selectedParameter))
+      else { return }
+      sliding = true
+      startClock()
+    }
+
+    private func startClock() {
+      let target = ClockTarget()
+      target.owner = self
+      let link = CADisplayLink(target: target, selector: #selector(ClockTarget.step))
+      link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+      clock = link
+      started = nil
+      for item in parameterBar.arrangedSubviews where item !== playback {
+        item.isUserInteractionEnabled = false
+      }
+      driverButton.isEnabled = false
+      locusButton.isEnabled = false
+      playback.isEnabled = !orbiting
+      orbitButton.isEnabled = orbiting
+      if orbiting {
+        orbitButton.setTitle("暂停动点", for: .normal)
+      } else {
+        playback.setImage(UIImage(systemName: "pause.fill"), for: .normal)
+        playback.accessibilityLabel = "暂停参数"
+      }
+      syncStatusBar()
+      link.add(to: .main, forMode: .common)
+    }
+
+    private func advance(_ link: CADisplayLink) {
+      guard plot.window != nil, !plot.isHidden,
+        view.window?.windowScene?.activationState == .foregroundActive
+      else { pause(); return }
+      if started == nil { started = link.timestamp }
+      let value = sf_math_tick(session.id, session.revision, link.timestamp - (started ?? link.timestamp))
+      guard value.isFinite else { pause(); return }
+      if orbiting {
+        phaseLabel.text = String(format: "t = %.6f", value)
+        plot.refresh()
+        return
+      }
+      if Float(value) != slider.value {
+        slider.value = Float(value)
+        parameterButton.setTitle(
+          String(format: "%@ = %.8g", parameters[selectedParameter].name, value), for: .normal)
+        updateReadout()
+        plot.refresh()
+      }
+    }
+
+    @objc private func pause() {
+      guard let clock else { return }
+      clock.invalidate()
+      self.clock = nil
+      driverButton.isEnabled = true
+      locusButton.isEnabled = true
+      orbitButton.isEnabled = true
+      playback.isEnabled = true
+      for item in parameterBar.arrangedSubviews { item.isUserInteractionEnabled = true }
+      if orbiting {
+        orbiting = false
+        orbitButton.setTitle("播放动点", for: .normal)
+        _ = session.apply(33)
+        updateMenu()
+        plot.refresh()
+      } else {
+        playback.setImage(UIImage(systemName: "play.fill"), for: .normal)
+        playback.accessibilityLabel = "播放参数"
+        slideEnded()
+      }
+      syncStatusBar()
+    }
+
+    private func editRange() {
+      guard parameters.indices.contains(selectedParameter) else { return }
+      let p = parameters[selectedParameter]
+      let alert = UIAlertController(
+        title: p.name + " · 参数范围", message: "最小值、最大值、步长、当前值", preferredStyle: .alert)
+      for (name, value) in zip(["最小值", "最大值", "步长", "当前值"], [p.low, p.high, p.step, p.value]) {
+        alert.addTextField { field in
+          field.text = String(value)
+          field.accessibilityLabel = name
+          field.placeholder = name
+          field.keyboardType = .numbersAndPunctuation
+        }
+      }
+      alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+      let revision = session.revision
+      alert.addAction(
+        UIAlertAction(title: "应用", style: .default) { [weak self, weak alert] _ in
+          guard let self, self.session.revision == revision,
+            let values = alert?.textFields?.compactMap({ Double($0.text ?? "") })
+          else { return }
+          guard values.count == 4,
+            self.session.apply(
+              29, CGPoint(x: values[0], y: values[1]), CGPoint(x: values[2], y: values[3]),
+              slot: Int32(self.selectedParameter))
+          else {
+            self.setHint("范围或步长无效，原参数已保留")
+            return
+          }
+          self.updateMenu()
+          self.plot.refresh()
+        })
+      present(alert, animated: true)
+    }
+
+    @objc private func updateReadout() {
+      guard let x = Double(probe.text ?? ""), x.isFinite else {
+        readout.text = "—"
+        return
+      }
+      let i = max(0, Int(slot))
+      guard curvesState.indices.contains(i) else {
+        readout.text = "—"
+        return
+      }
+      let y = sf_math_eval(session.id, UInt32(i), x)
+      readout.text = y.isFinite ? String(format: "f%d(x) = %.8g", i + 1, y) : "未定义"
+    }
+
+    private func selectParameter(_ i: Int) {
+      guard parameters.indices.contains(i) else { return }
+      selectedParameter = i
+      let p = parameters[i]
+      slider.minimumValue = Float(p.low)
+      slider.maximumValue = Float(p.high)
+      slider.value = Float(p.value)
+      slider.accessibilityLabel = p.name
+      parameterButton.setTitle(String(format: "%@ = %.8g", p.name, p.value), for: .normal)
+      updateReadout()
+    }
+
+    private func stepParameter(_ delta: Int) {
+      guard parameters.indices.contains(selectedParameter) else { return }
+      let p = parameters[selectedParameter]
+      changeParameter(p.value + Double(delta) * p.step)
+      slideEnded()
+    }
+
+    @objc private func slideChanged() {
+      changeParameter(Double(slider.value))
+      if !slider.isTracking { slideEnded() }
+    }
+
+    private func changeParameter(_ value: Double) {
+      guard parameters.indices.contains(selectedParameter) else { return }
+      if !sliding { sliding = session.apply(24, slot: Int32(selectedParameter)) }
+      guard sliding, session.apply(25, CGPoint(x: value, y: 0)) else {
+        cancelSlide()
+        return
+      }
+      updateReadout()
+      plot.refresh()
+    }
+
+    @objc private func slideEnded() {
+      guard sliding else { return }
+      sliding = false
+      _ = session.apply(26)
+      updateMenu()
+      plot.refresh()
+    }
+
+    @objc private func cancelSlide() {
+      guard sliding else { return }
+      sliding = false
+      _ = session.apply(27)
+      selectParameter(selectedParameter)
+      objects.reloadData()
+      plot.refresh()
+    }
+
+    // MARK: - Rust State Sync & Menus
+    private func exec(_ payload: [String: Any]) -> [String: Any]? {
+      guard let res = session.exec(payload) else { return nil }
+      if res["ok"] as? Bool == false, let msg = res["error"] as? String {
+        setHint(msg)
+        return nil
+      }
+      return res
+    }
+
+    private func refreshDisplay() {
+      mark(vpGridBtn, showGrid)
+      mark(vpSnapBtn, snapGrid)
+      mark(vpAxisBtn, showAxes)
+      vpAngleBtn.setTitle(angleDeg ? "DEG" : "RAD", for: .normal)
+      mark(vpAngleBtn, angleDeg)
+      undoTopBtn.isEnabled = canUndo
+      undoTopBtn.alpha = canUndo ? 1 : 0.35
+      redoTopBtn.isEnabled = canRedo
+      redoTopBtn.alpha = canRedo ? 1 : 0.35
+      plot.axesVisible = showAxes
+    }
+
+    private func updateMenu() {
+      guard let st = session.state(view: plot.viewBox()) else { return }
+      curvesState = st["curves"] as? [[String: Any]] ?? []
+      nodesState = st["nodes"] as? [[String: Any]] ?? []
+      showGrid = st["grid"] as? Bool ?? true
+      showAxes = st["axes"] as? Bool ?? true
+      snapGrid = st["snapGrid"] as? Bool ?? false
+      angleDeg = (st["angleUnit"] as? String) == "deg"
+      canUndo = st["canUndo"] as? Bool ?? false
+      canRedo = st["canRedo"] as? Bool ?? false
+      selectedKey = st["selected"] as? String
+
+      if let sRows = st["sliders"] as? [[Any]], !sliding {
+        parameters = sRows.compactMap { row in
+          guard row.count == 5, let name = row[0] as? String,
+            let v = row[1] as? Double, let lo = row[2] as? Double,
+            let hi = row[3] as? Double, let step = row[4] as? Double
+          else { return nil }
+          return Parameter(name: name, value: v, low: lo, high: hi, step: step)
+        }
+        parameterBar.isHidden = parameters.isEmpty
+        if !parameters.isEmpty {
+          parameterButton.menu = UIMenu(
+            children: parameters.enumerated().map { i, p in
+              UIAction(title: p.name) { [weak self] _ in self?.selectParameter(i) }
+            } + [UIAction(title: "设置范围与步长") { [weak self] _ in self?.editRange() }])
+          selectParameter(min(selectedParameter, parameters.count - 1))
+        }
+      }
+
+      let hasExplicit = curvesState.contains { ($0["kind"] as? Int ?? 0) == 0 }
+      probeBar.isHidden = !hasExplicit
+      if hasExplicit { updateReadout() }
+
+      let formulas = curvesState.compactMap { $0["raw"] as? String }
+      let edits: [UIMenuElement] = (["新增"] + formulas).enumerated().map { i, text in
+        UIAction(title: text) { [weak self] _ in
+          self?.slot = Int32(i - 1)
+          self?.updateReadout()
+          self?.input.text = i == 0 ? "" : text
+          self?.selector.setTitle(i == 0 ? "＋" : "f\(i)", for: .normal)
+        }
+      }
+      let templatesMenu = UIMenu(
+        title: "快速模板",
+        children: MathCatalog.snippets.map { s in
+          UIAction(title: "\(s.title)  (\(s.tag))") { [weak self] _ in
+            guard let self else { return }
+            self.slot = -1
+            self.selector.setTitle("＋", for: .normal)
+            self.input.text = s.snippet
+            self.input.becomeFirstResponder()
+          }
+        })
+      let analysisMenus = curvesState.enumerated().compactMap { i, c -> UIMenu? in
+        guard (c["kind"] as? Int ?? 0) == 0, let formula = c["raw"] as? String else { return nil }
+        return UIMenu(
+          title: "分析 · " + formula,
+          children: ["零点", "极值点", "切线", "定积分", "查看结果", "绘制导函数"].enumerated().map { j, title in
+            UIAction(title: title) { [weak self] _ in
+              guard let self else { return }
+              if j == 5 {
+                self.pause()
+                self.changed(self.session.apply(35, slot: Int32(i)))
+              } else {
+                self.analyze(Int32(i), UInt32(j + 20), title)
+              }
+            }
+          })
+      }
+      let styleMenus = curvesState.enumerated().compactMap { i, c -> UIMenu? in
+        guard let formula = c["raw"] as? String else { return nil }
+        return UIMenu(
+          title: "样式 · " + formula,
+          children: [("蓝色", "#2563eb"), ("红色", "#dc2626"), ("绿色", "#059669"), ("紫色", "#7c3aed")].map { name, color in
+            UIMenu(
+              title: name,
+              children: [1, 2, 4, 6].map { w in
+                UIAction(title: "线宽 \(w)") { [weak self] _ in
+                  guard let self else { return }
+                  self.pause()
+                  if self.exec(["action": "style", "key": "f\(i)", "color": color, "width": w]) != nil {
+                    self.updateMenu()
+                    self.plot.refresh()
+                  }
+                }
+              })
+          })
+      }
+      selector.menu = UIMenu(children: edits + analysisMenus + styleMenus + [templatesMenu])
+      propertiesBtn.menu = selector.menu
+
+      if let algTab = pages.arrangedSubviews[0] as? UIButton {
+        let total = curvesState.count + nodesState.count
+        algTab.setTitle(" 代数区  \(total)", for: .normal)
+        algTab.accessibilityValue = "\(total)"
+      }
+      updateMotion()
+      refreshDisplay()
+      buildSmartBar()
+      objects.reloadData()
+      if input.isFirstResponder, let footer = objects.tableFooterView {
+        objects.scrollRectToVisible(footer.frame, animated: false)
+      }
+      view.setNeedsLayout()
+    }
+
+    // MARK: - Top-Center Context Smart Action Bar
+    private func buildSmartBar() {
+      smartBar.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      guard let key = selectedKey else { return }
+      let isCurve = key.hasPrefix("f")
+      guard let idx = Int(key.dropFirst()),
+        let item = isCurve
+          ? (curvesState.indices.contains(idx) ? curvesState[idx] : nil)
+          : (nodesState.indices.contains(idx) ? nodesState[idx] : nil)
+      else { return }
+
+      let colorHex = item["color"] as? String ?? "#2563eb"
+      let badgeText = isCurve
+        ? (item["raw"] as? String ?? "曲线")
+        : (item["display"] as? String ?? "对象")
+      let badge = UILabel()
+      badge.text = String(badgeText.prefix(20))
+      badge.font = .systemFont(ofSize: 11.5, weight: .semibold)
+      badge.textColor = ink
+      let dot = UIImageView(image: MathSVGIcon.dot(color: MathSVGIcon.colorFromHex(colorHex), filled: true, size: 10))
+      smartBar.addArrangedSubview(dot)
+      smartBar.addArrangedSubview(badge)
+      smartBar.addArrangedSubview(hudSep())
+
+      func smartBtn(_ title: String, danger: Bool = false, _ fn: @escaping (NativeMathBoard) -> Void) -> UIButton {
+        var cfg = UIButton.Configuration.plain()
+        cfg.title = title
+        cfg.baseForegroundColor = danger ? self.danger : ink2
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 6, bottom: 3, trailing: 6)
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { val in
+          var copy = val
+          copy.font = .systemFont(ofSize: 11.5, weight: .medium)
+          return copy
+        }
+        let b = SFDesignTokens.button(configuration: cfg, primaryAction: UIAction { [weak self] _ in if let self { fn(self) } })
+        b.layer.cornerRadius = 6
+        return b
+      }
+
+      if isCurve {
+        let ck = item["kind"] as? Int ?? 0
+        if ck == 0 {
+          for (j, lbl) in [(0, "零点"), (1, "极值"), (5, "导数"), (2, "切线"), (3, "积分")] {
+            smartBar.addArrangedSubview(smartBtn(lbl) { owner in
+              if j == 5 {
+                owner.changed(owner.session.apply(35, slot: Int32(idx)))
+              } else {
+                owner.analyze(Int32(idx), UInt32(j + 20), lbl)
+              }
+            })
+          }
+          smartBar.addArrangedSubview(smartBtn("数值表") { owner in
+            owner.openValueTable(curveIndex: idx, colorHex: colorHex)
+          })
+          smartBar.addArrangedSubview(hudSep())
+        }
+      } else {
+        let type = item["type"] as? String ?? ""
+        if item["isConic"] as? Bool == true, let nm = item["name"] as? String, !nm.isEmpty {
+          for (lbl, cmd) in [("焦点", "Focus"), ("顶点", "Vertex"), ("中心", "Center"), ("渐近线", "Asymptote"), ("准线", "Directrix"), ("离心率", "Eccentricity")] {
+            if lbl == "中心" && type == "parabola" { continue }
+            if lbl == "渐近线" && type != "hyperbola" && type != "conic" { continue }
+            smartBar.addArrangedSubview(smartBtn(lbl) { owner in
+              if owner.exec(["action": "command", "text": "\(cmd)(\(nm))"]) != nil {
+                owner.updateMenu()
+                owner.plot.refresh()
+              }
+            })
+          }
+          smartBar.addArrangedSubview(hudSep())
+        } else if item["isPoint"] as? Bool == true {
+          if type == "point" {
+            smartBar.addArrangedSubview(smartBtn("改坐标") { owner in owner.promptPointCoords(idx) })
+            smartBar.addArrangedSubview(smartBtn("附着") { owner in
+              owner.attachingNode = idx
+              owner.setHint("请点选要附着的直线、圆或曲线")
+            })
+          } else if type == "glider" || type == "curvePoint" {
+            smartBar.addArrangedSubview(smartBtn("脱离") { owner in
+              if owner.exec(["action": "detach", "index": idx]) != nil {
+                owner.updateMenu()
+                owner.plot.refresh()
+              }
+            })
+            if item["isDriver"] as? Bool == true {
+              smartBar.addArrangedSubview(smartBtn("动画") { owner in
+                owner.driver = idx
+                guard owner.session.apply(32, slot: Int32(idx)) else { return }
+                owner.orbiting = true
+                owner.startClock()
+              })
+            }
+          }
+          smartBar.addArrangedSubview(hudSep())
+        } else if ["area", "dynArea", "areaBetween", "tangent", "dynTangent"].contains(type) {
+          smartBar.addArrangedSubview(smartBtn(type.contains("Tangent") || type == "tangent" ? "改切点" : "改区间") { owner in
+            owner.promptAnalysisEdit(idx, isTangent: type.lowercased().contains("tangent"))
+          })
+          smartBar.addArrangedSubview(hudSep())
+        }
+      }
+
+      // Sampi Ecosystem 6-color palette drawer button + quick swatches
+      let styleMenuBtn = smartBtn("样式") { _ in }
+      styleMenuBtn.setImage(
+        UIImage(systemName: "slider.horizontal.3", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)),
+        for: .normal)
+      styleMenuBtn.showsMenuAsPrimaryAction = true
+      let colorMenu = UIMenu(
+        title: "颜色（生态 6 色板）",
+        children: MathCatalog.quickSwatches.map { hex in
+          UIAction(title: hex, state: colorHex.lowercased() == hex ? .on : .off) { [weak self] _ in
+            guard let self, self.exec(["action": "style", "key": key, "color": hex]) != nil else { return }
+            self.updateMenu(); self.plot.refresh()
+          }
+        })
+      let widthSub = UIMenu(
+        title: "粗细",
+        children: [(1, "细"), (2, "标准"), (4, "粗"), (6, "特粗")].map { w, lbl in
+          UIAction(title: lbl) { [weak self] _ in
+            guard let self, self.exec(["action": "style", "key": key, "width": w]) != nil else { return }
+            self.updateMenu(); self.plot.refresh()
+          }
+        })
+      let labelSub = UIMenu(
+        title: "标签模式",
+        children: [(0, "隐藏标签"), (1, "仅名称"), (2, "仅数值"), (3, "名称与数值")].map { m, lbl in
+          UIAction(title: lbl) { [weak self] _ in
+            guard let self, self.exec(["action": "label_mode", "key": key, "mode": m]) != nil else { return }
+            self.updateMenu(); self.plot.refresh()
+          }
+        })
+      var styles = [colorMenu, widthSub, labelSub]
+      smartBar.addArrangedSubview(styleMenuBtn)
+      if item["isPoint"] as? Bool != true {
+        let current = item["dash"] as? Int ?? 0
+        let labels = ["实线", "虚线", "点线", "点划线"]
+        let menu = UIMenu(title: "线型", options: .singleSelection, children: labels.enumerated().map { d, label in
+          UIAction(title: label, state: current == d ? .on : .off) { [weak self] _ in
+            guard let self, d != current else { return }
+            self.pause()
+            guard self.exec(["action": "style", "key": key, "dash": d]) != nil else { return }
+            self.updateMenu()
+            self.plot.refresh()
+            self.setHint("线型 · " + label)
+          }
+        })
+        styles.insert(menu, at: 1)
+        let dashBtn = smartBtn("线型") { _ in }
+        dashBtn.accessibilityValue = labels.indices.contains(current) ? labels[current] : nil
+        dashBtn.showsMenuAsPrimaryAction = true
+        dashBtn.menu = menu
+        smartBar.insertArrangedSubview(dashBtn, at: 3)
+      }
+      styleMenuBtn.menu = UIMenu(children: styles)
+
+      for hex in MathCatalog.quickSwatches {
+        let sw = SFDesignTokens.button()
+        sw.backgroundColor = MathSVGIcon.colorFromHex(hex)
+        sw.layer.cornerRadius = 7
+        sw.layer.borderWidth = colorHex.lowercased() == hex ? 2 : 0.8
+        sw.layer.borderColor = colorHex.lowercased() == hex ? accent.cgColor : hairline.cgColor
+        sw.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        sw.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        sw.addAction(UIAction { [weak self] _ in
+          guard let self, self.exec(["action": "style", "key": key, "color": hex]) != nil else { return }
+          self.updateMenu()
+          self.plot.refresh()
+        }, for: .touchUpInside)
+        smartBar.addArrangedSubview(sw)
+      }
+      smartBar.addArrangedSubview(hudSep())
+
+      // Width & Dash menus
+      let widthBtn = smartBtn("粗细") { _ in }
+      widthBtn.showsMenuAsPrimaryAction = true
+      widthBtn.menu = UIMenu(children: [(1, "细"), (2, "标准"), (4, "粗"), (6, "特粗")].map { w, lbl in
+        UIAction(title: lbl) { [weak self] _ in
+          guard let self, self.exec(["action": "style", "key": key, "width": w]) != nil else { return }
+          self.updateMenu(); self.plot.refresh()
+        }
+      })
+      smartBar.addArrangedSubview(widthBtn)
+
+      let hidden = item["hidden"] as? Bool ?? false
+      smartBar.addArrangedSubview(smartBtn(hidden ? "显示" : "隐藏") { owner in
+        if owner.exec(["action": "style", "key": key, "hidden": !hidden]) != nil {
+          owner.updateMenu(); owner.plot.refresh()
+        }
+      })
+      let labelBtn = smartBtn("标签") { _ in }
+      labelBtn.showsMenuAsPrimaryAction = true
+      labelBtn.menu = UIMenu(children: [(0, "隐藏标签"), (1, "仅名称"), (2, "仅数值"), (3, "名称与数值")].map { m, lbl in
+        UIAction(title: lbl) { [weak self] _ in
+          guard let self, self.exec(["action": "label_mode", "key": key, "mode": m]) != nil else { return }
+          self.updateMenu(); self.plot.refresh()
+        }
+      })
+      smartBar.addArrangedSubview(labelBtn)
+      smartBar.addArrangedSubview(smartBtn("重命名") { owner in owner.promptRename(key, current: item["name"] as? String ?? "") })
+      smartBar.addArrangedSubview(smartBtn("删除", danger: true) { owner in
+        if owner.exec(["action": "delete", "key": key]) != nil {
+          owner.selectedKey = nil
+          owner.updateMenu(); owner.plot.refresh()
+        }
+      })
+      let close = sfControl("", "xmark", 24) { owner in
+        _ = owner.exec(["action": "select"])
+        owner.selectedKey = nil
+        owner.updateMenu(); owner.plot.refresh()
+      }
+      smartBar.addArrangedSubview(close)
+    }
+
+    private func promptPointCoords(_ idx: Int) {
+      let alert = UIAlertController(title: "修改坐标", message: nil, preferredStyle: .alert)
+      let xVal = nodesState.indices.contains(idx) ? (nodesState[idx]["x"] as? Double ?? 0) : 0
+      let yVal = nodesState.indices.contains(idx) ? (nodesState[idx]["y"] as? Double ?? 0) : 0
+      alert.addTextField { $0.text = String(format: "%g", xVal); $0.placeholder = "x"; $0.keyboardType = .numbersAndPunctuation }
+      alert.addTextField { $0.text = String(format: "%g", yVal); $0.placeholder = "y"; $0.keyboardType = .numbersAndPunctuation }
+      alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+      alert.addAction(UIAlertAction(title: "应用", style: .default) { [weak self, weak alert] _ in
+        guard let self,
+          let x = Double(alert?.textFields?[0].text ?? ""),
+          let y = Double(alert?.textFields?[1].text ?? ""),
+          self.exec(["action": "set_point", "index": idx, "x": x, "y": y]) != nil
+        else { return }
+        self.updateMenu(); self.plot.refresh()
+      })
+      present(alert, animated: true)
+    }
+
+    private func promptAnalysisEdit(_ idx: Int, isTangent: Bool) {
+      let alert = UIAlertController(title: isTangent ? "修改切点 x" : "修改积分上下限", message: nil, preferredStyle: .alert)
+      alert.addTextField { $0.placeholder = isTangent ? "x" : "下限"; $0.keyboardType = .numbersAndPunctuation }
+      if !isTangent {
+        alert.addTextField { $0.placeholder = "上限"; $0.keyboardType = .numbersAndPunctuation }
+      }
+      alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+      alert.addAction(UIAlertAction(title: "应用", style: .default) { [weak self, weak alert] _ in
+        guard let self, let a = Double(alert?.textFields?[0].text ?? "") else { return }
+        let b = isTangent ? 0 : (Double(alert?.textFields?[1].text ?? "") ?? 0)
+        if self.exec(["action": "set_analysis", "index": idx, "a": a, "b": b]) != nil {
+          self.updateMenu(); self.plot.refresh()
+        }
+      })
+      present(alert, animated: true)
+    }
+
+    private func promptRename(_ key: String, current: String) {
+      let alert = UIAlertController(title: "重命名", message: nil, preferredStyle: .alert)
+      alert.addTextField { $0.text = current; $0.placeholder = "新名称" }
+      alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+      alert.addAction(UIAlertAction(title: "确定", style: .default) { [weak self, weak alert] _ in
+        guard let self, let name = alert?.textFields?.first?.text,
+          self.exec(["action": "rename", "key": key, "name": name]) != nil
+        else { return }
+        self.updateMenu(); self.plot.refresh()
+      })
+      present(alert, animated: true)
+    }
+
+    // MARK: - Algebra TableView & Value Table
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+      if tableView === vtTable { return vtRows.count }
+      return curvesState.count + nodesState.count
+    }
+
+    func tableView(_ tableView: UITableView, heightForRowAt path: IndexPath) -> CGFloat {
+      if tableView === vtTable { return 26 }
+      let i = path.row
+      if i >= curvesState.count {
+        let j = i - curvesState.count
+        if nodesState.indices.contains(j), let eq = nodesState[j]["equation"] as? String, !eq.isEmpty {
+          return 52
+        }
+      }
+      return 44
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
+      if tableView === vtTable {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "vt")
+          ?? UITableViewCell(style: .value1, reuseIdentifier: "vt")
+        let row = vtRows[path.row]
+        cell.textLabel?.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        cell.detailTextLabel?.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        if let x = row[0] as? Double { cell.textLabel?.text = String(format: "%.5g", x) }
+        else { cell.textLabel?.text = "—" }
+        if let y = row[1] as? Double { cell.detailTextLabel?.text = String(format: "%.5g", y) }
+        else { cell.detailTextLabel?.text = "未定义" }
+        return cell
+      }
+      let cell = tableView.dequeueReusableCell(withIdentifier: AlgebraRowCell.reuseID, for: path) as! AlgebraRowCell
+      let i = path.row
+      let isCurve = i < curvesState.count
+      let key = isCurve ? "f\(i)" : "n\(i - curvesState.count)"
+      let item = isCurve ? curvesState[i] : nodesState[i - curvesState.count]
+      let colorHex = item["color"] as? String ?? "#2563eb"
+      let hidden = item["hidden"] as? Bool ?? false
+      let color = MathSVGIcon.colorFromHex(colorHex)
+
+      cell.backgroundColor = (selectedKey == key) ? accentSoft : cardBg
+      cell.gutterLine.backgroundColor = hairline
+      cell.eqLabel.textColor = ink3
+      cell.kebabButton.tintColor = ink3
+      cell.dotButton.setImage(MathSVGIcon.dot(color: color, filled: !hidden, size: 15), for: .normal)
+      cell.dotButton.accessibilityLabel = hidden ? "显示 \(key)" : "隐藏 \(key)"
+      cell.onToggleVisibility = { [weak self] in
+        guard let self, self.exec(["action": "style", "key": key, "hidden": !hidden]) != nil else { return }
+        self.updateMenu()
+        self.plot.refresh()
+      }
+
+      if isCurve {
+        let raw = item["raw"] as? String ?? ""
+        cell.titleLabel.text = raw.replacingOccurrences(of: "^2", with: "²").replacingOccurrences(of: "^3", with: "³").replacingOccurrences(of: "*", with: "·")
+        cell.titleLabel.accessibilityLabel = raw
+        cell.titleLabel.font = UIFont(name: "Georgia-Italic", size: 15.5) ?? .italicSystemFont(ofSize: 15.5)
+        cell.titleLabel.textColor = hidden ? ink3 : ink
+        cell.eqLabel.isHidden = true
+      } else {
+        let disp = item["display"] as? String ?? ""
+        let eq = item["equation"] as? String ?? ""
+        cell.titleLabel.text = disp
+        cell.titleLabel.accessibilityLabel = disp
+        cell.titleLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
+        cell.titleLabel.textColor = hidden ? ink3 : ink
+        cell.eqLabel.text = eq
+        cell.eqLabel.isHidden = eq.isEmpty
+      }
+
+      cell.kebabButton.accessibilityLabel = isCurve ? "函数选项 \(i + 1)" : "对象选项 \(i - curvesState.count + 1)"
+      var menuItems: [UIMenuElement] = []
+      if isCurve {
+        let raw = item["raw"] as? String ?? ""
+        let ck = item["kind"] as? Int ?? 0
+        menuItems.append(UIAction(title: "编辑表达式") { [weak self] _ in
+          self?.slot = Int32(i)
+          self?.selector.setTitle("f\(i + 1)", for: .normal)
+          self?.input.text = raw
+          self?.input.becomeFirstResponder()
+        })
+        if ck == 0 {
+          menuItems.append(UIAction(title: "函数值表") { [weak self] _ in
+            self?.openValueTable(curveIndex: i, colorHex: colorHex)
+          })
+          menuItems.append(UIMenu(
+            title: "微积分分析",
+            children: ["零点", "极值点", "切线", "定积分", "查看结果", "绘制导函数"].enumerated().map { j, title in
+              UIAction(title: title) { [weak self] _ in
+                guard let self else { return }
+                if j == 5 { self.changed(self.session.apply(35, slot: Int32(i))) }
+                else { self.analyze(Int32(i), UInt32(j + 20), title) }
+              }
+            }))
+        }
+      } else {
+        let j = i - curvesState.count
+        if item["canToggleEq"] as? Bool == true {
+          let form = item["eqForm"] as? Int ?? 0
+          menuItems.append(UIAction(title: form == 0 ? "切换为一般/斜截式" : "切换为标准式") { [weak self] _ in
+            guard let self, self.exec(["action": "toggle_eq_form", "index": j]) != nil else { return }
+            self.updateMenu()
+          })
+        }
+        if item["type"] as? String == "point" {
+          menuItems.append(UIAction(title: "修改坐标") { [weak self] _ in self?.promptPointCoords(j) })
+        }
+      }
+      menuItems.append(UIAction(title: "重命名") { [weak self] _ in
+        self?.promptRename(key, current: item["name"] as? String ?? "")
+      })
+      menuItems.append(UIAction(title: hidden ? "在画布显示" : "在画布隐藏") { [weak self] _ in
+        guard let self, self.exec(["action": "style", "key": key, "hidden": !hidden]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      })
+      menuItems.append(UIMenu(
+        title: "标签模式",
+        children: [(0, "隐藏"), (1, "仅名称"), (2, "仅数值"), (3, "名称与数值")].map { m, lbl in
+          UIAction(title: lbl) { [weak self] _ in
+            guard let self, self.exec(["action": "label_mode", "key": key, "mode": m]) != nil else { return }
+            self.updateMenu(); self.plot.refresh()
+          }
+        }))
+      menuItems.append(UIMenu(
+        title: "颜色与线宽",
+        children: [("蓝色", "#2563eb"), ("红色", "#dc2626"), ("绿色", "#059669"), ("紫色", "#7c3aed")].map { name, hex in
+          UIMenu(title: name, children: [1, 2, 4, 6].map { w in
+            UIAction(title: "线宽 \(w)") { [weak self] _ in
+              guard let self, self.exec(["action": "style", "key": key, "color": hex, "width": w]) != nil else { return }
+              self.updateMenu(); self.plot.refresh()
+            }
+          })
+        }))
+      menuItems.append(UIAction(title: "删除", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+        guard let self, self.exec(["action": "delete", "key": key]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      })
+      cell.kebabButton.menu = UIMenu(children: menuItems)
+      return cell
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) {
+      if tableView === vtTable { return }
+      tableView.deselectRow(at: path, animated: true)
+      let i = path.row
+      if i < curvesState.count {
+        let key = "f\(i)"
+        _ = exec(["action": "select", "key": key])
+        selectedKey = key
+        slot = Int32(i)
+        selector.setTitle("f\(i + 1)", for: .normal)
+        input.text = curvesState[i]["raw"] as? String
+        if let footer = objects.tableFooterView { objects.scrollRectToVisible(footer.frame, animated: false) }
+        updateMenu()
+        plot.refresh()
+        input.becomeFirstResponder()
+      } else {
+        let j = i - curvesState.count
+        let key = "n\(j)"
+        _ = exec(["action": "select", "key": key])
+        selectedKey = key
+        updateMenu()
+        plot.refresh()
+      }
+    }
+
+    // MARK: - Formula Submit & Analysis
+    @objc private func clearSelectionIfEmpty() {
+      if input.text?.isEmpty == true {
+        input.placeholder = slot < 0 ? "输入公式或指令…" : "修改函数"
+      }
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+      if textField === noteField || textField === amountField {
+        textField.resignFirstResponder()
+        return true
+      }
+      submit()
+      return true
+    }
+
+    @objc private func submit() {
+      pause()
+      guard input.markedTextRange == nil, let text = input.text?.trimmingCharacters(in: .whitespaces), !text.isEmpty else {
+        return
+      }
+      input.resignFirstResponder()
+      if slot >= 0 {
+        changed(session.apply(10, slot: slot, data: Data(text.utf8)))
+      } else {
+        let ok = exec(["action": "command", "text": text, "view": plot.viewBox()]) != nil
+        if ok {
+          changed(true)
+        } else {
+          resetDraft()
+        }
+      }
+    }
+
+    private func analyze(_ index: Int32, _ op: UInt32, _ title: String) {
+      pause()
+      view.endEditing(true)
+      let result = sf_math_analysis(session.id, UInt32(index))
+      defer { sf_bytes_free(result) }
+      let message = result.ptr.map {
+        String(decoding: UnsafeBufferPointer(start: $0, count: result.len), as: UTF8.self)
+      }
+      let prompt = UIAlertController(title: title, message: message ?? "暂无结果", preferredStyle: .alert)
+      if op == 24 {
+        prompt.addAction(UIAlertAction(title: "完成", style: .default))
+      } else {
+        let half = plot.bounds.width / (2 * plot.zoom)
+        let values: [Double] =
+          op == 22 ? [1] : op == 23 ? [0, 2] : [plot.centerWorld.x - half, plot.centerWorld.x + half]
+        for (i, value) in values.enumerated() {
+          prompt.addTextField { field in
+            field.text = String(value)
+            field.placeholder = op == 22 ? "切点横坐标" : i == 0 ? "起点" : "终点"
+            field.accessibilityLabel = field.placeholder
+            field.keyboardType = .numbersAndPunctuation
+          }
+        }
+        prompt.addAction(UIAlertAction(title: "取消", style: .cancel))
+        let revision = session.revision
+        prompt.addAction(
+          UIAlertAction(title: "构造", style: .default) { [weak self, weak prompt] _ in
+            guard let self, let fields = prompt?.textFields, self.session.revision == revision else { return }
+            let numbers = fields.compactMap { Double($0.text ?? "") }
+            guard numbers.count == values.count,
+              self.session.apply(op, CGPoint(x: numbers[0], y: numbers.last ?? 0), slot: index)
+            else {
+              self.setHint("未添加，请检查范围、定义域或重复构造")
+              return
+            }
+            self.resetDraft()
+            self.updateMenu()
+            let bytes = sf_math_analysis(self.session.id, UInt32(index))
+            defer { sf_bytes_free(bytes) }
+            if let p = bytes.ptr {
+              let text = String(decoding: UnsafeBufferPointer(start: p, count: bytes.len), as: UTF8.self)
+              self.setHint(text.components(separatedBy: "\n").last ?? "")
+            }
+          })
+      }
+      present(prompt, animated: true)
+    }
+
+    private func changed(_ ok: Bool) {
+      resetDraft()
+      if !ok {
+        setHint("未更改工程，请检查公式、对象或历史记录")
+        return
+      }
+      slot = -1
+      input.text = ""
+      selector.setTitle("＋", for: .normal)
+      input.placeholder = "输入公式或指令…"
+      updateMenu()
+      plot.refresh()
+    }
+
+    @objc private func resetDraft() {
+      pause()
+      cancelSlide()
+      _ = plot.finishDrag(nil)
+      picks.removeAll()
+      penPoints.removeAll()
+      _ = exec(["action": "clear_draft"])
+      plot.preview = nil
+      if let def = MathCatalog.toolByID[selectedTool] {
+        setHint("\(def.title)  ·  \(def.help)")
+      }
+      plot.refresh()
+    }
+
+    @objc private func undoEdit() { pause(); changed(session.apply(8)) }
+    @objc private func redoEdit() { pause(); changed(session.apply(9)) }
+
+    private func fitAll() {
+      resetDraft()
+      let aspect = Double(max(1, plot.bounds.width) / max(1, plot.bounds.height))
+      if let res = exec(["action": "fit_all", "view": plot.viewBox(), "aspect": aspect]),
+        let box = res["box"] as? [Double], box.count == 4
+      {
+        plot.centerWorld = CGPoint(x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2)
+        plot.zoom = max(1, min(1e6, min(plot.bounds.width / (box[2] - box[0]), plot.bounds.height / (box[1] - box[3]))))
+        plot.refresh()
+      }
+    }
+
+    // MARK: - Save / Reopen / Card Import / Export
+    @objc private func save() {
+      pause()
+      guard let bytes = session.snapshot() else {
+        setHint("工程超出限制")
+        return
+      }
+      if useDebugSandboxFile {
+        let path = url
+        storage.async { [weak self] in
+          let ok = (try? bytes.write(to: path, options: .atomic)) != nil
+          DispatchQueue.main.async { [weak self] in
+            self?.setHint(ok ? "已保存到 NativeMath-Debug.sfgraph" : "保存失败")
+          }
+        }
+        return
+      }
+      let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("sampimath-export-\(UUID().uuidString)", isDirectory: true)
+      let fileURL = dir.appendingPathComponent("SampiMath.sfgraph")
+      storage.async { [weak self] in
+        var ok = false
+        do {
+          try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+          try bytes.write(to: fileURL, options: .atomic)
+          ok = true
+        } catch {
+          try? FileManager.default.removeItem(at: dir)
+        }
+        DispatchQueue.main.async { [weak self] in
+          guard let self, ok, self.viewIfLoaded?.window != nil, self.presentedViewController == nil else {
+            try? FileManager.default.removeItem(at: dir)
+            self?.setHint("保存失败")
+            return
+          }
+          if case .export(let oldDir) = self.activePickerMode {
+            try? FileManager.default.removeItem(at: oldDir)
+          }
+          self.activePickerMode = .export(dir)
+          let picker = UIDocumentPickerViewController(forExporting: [fileURL], asCopy: true)
+          picker.delegate = self
+          self.present(picker, animated: true)
+        }
+      }
+    }
+
+    @discardableResult
+    func openCardModel(_ model: String) -> Bool {
+      guard !model.isEmpty, model.utf8.count <= 2_796_204, model.utf8.count % 4 == 0,
+        let data = Data(base64Encoded: model), data.count <= 2_097_152,
+        data.base64EncodedString() == model, !data.starts(with: [0x50, 0x4b]),
+        replaceDocument(data)
+      else {
+        if isViewLoaded { setHint("无法读取卡片，当前内容已保留") }
+        return false
+      }
+      return true
+    }
+
+    private func replaceDocument(_ bytes: Data) -> Bool {
+      guard clock == nil, !sliding, !plot.dragging, session.apply(11, data: bytes) else { return false }
+      invalidateExport()
+      pendingFit = true
+      if isViewLoaded {
+        changed(true)
+        fitDocument()
+      }
+      return true
+    }
+
+    private func fitDocument() {
+      guard pendingFit, plot.bounds.width > 1, plot.bounds.height > 1 else { return }
+      var box = [Double](repeating: 0, count: 4)
+      guard sf_math_view(session.id, &box) == 1 else { return }
+      pendingFit = false
+      plot.centerWorld = CGPoint(x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2)
+      plot.zoom = max(1, min(1e6, min(plot.bounds.width / (box[2] - box[0]), plot.bounds.height / (box[1] - box[3]))))
+      plot.refresh()
+    }
+
+    @objc private func reopen() {
+      pause()
+      if useDebugSandboxFile {
+        let path = url
+        let rev = session.revision
+        let request = UUID()
+        importID = request
+        storage.async { [weak self] in
+          let bytes: Data? = {
+            guard let file = try? FileHandle(forReadingFrom: path) else { return nil }
+            defer { try? file.close() }
+            return try? file.read(upToCount: 2_097_153)
+          }()
+          DispatchQueue.main.async { [weak self] in
+            guard let self, self.importID == request, self.session.revision == rev,
+              self.viewIfLoaded?.window != nil
+            else { return }
+            guard let bytes, self.replaceDocument(bytes) else {
+              self.setHint("无法读取工程，当前内容已保留")
+              return
+            }
+            self.onFileReplacement?()
+          }
+        }
+        return
+      }
+      guard presentedViewController == nil else { return }
+      let types: [UTType] = [UTType(filenameExtension: "sfgraph") ?? .json, .json, .data]
+      let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+      picker.allowsMultipleSelection = false
+      picker.delegate = self
+      activePickerMode = .open
+      present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+      let mode = activePickerMode
+      activePickerMode = nil
+      guard let mode else { return }
+      switch mode {
+      case .export(let dir):
+        try? FileManager.default.removeItem(at: dir)
+        setHint("已保存 .sfgraph 工程")
+      case .open:
+        guard let url = urls.first else { return }
+        let rev = session.revision
+        let request = UUID()
+        importID = request
+        let fileName = url.lastPathComponent
+        storage.async { [weak self] in
+          let scoped = url.startAccessingSecurityScopedResource()
+          defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+          let bytes: Data? = {
+            guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? file.close() }
+            return try? file.read(upToCount: 2_097_153)
+          }()
+          DispatchQueue.main.async { [weak self] in
+            guard let self, self.importID == request, self.session.revision == rev,
+              self.viewIfLoaded?.window != nil
+            else { return }
+            guard let bytes, bytes.count <= 2_097_152, !bytes.starts(with: [0x50, 0x4b]),
+              self.replaceDocument(bytes)
+            else {
+              self.setHint("无法读取工程，当前内容已保留")
+              return
+            }
+            self.onFileReplacement?()
+            self.setHint("已打开：\(fileName)")
+          }
+        }
+      }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+      if case .export(let dir) = activePickerMode {
+        try? FileManager.default.removeItem(at: dir)
+      }
+      activePickerMode = nil
+    }
+
+    @discardableResult
+    func replaceDocumentFromExternal(_ bytes: Data) -> Bool {
+      guard replaceDocument(bytes) else { return false }
+      onFileReplacement?()
+      return true
+    }
+
+    var currentHintText: String { hint.text ?? "" }
+
+    func snapshotData() -> Data? { session.snapshot() }
+
+    @discardableResult
+    func applyCommand(_ text: String) -> Bool {
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return false }
+      let ok = exec(["action": "command", "text": trimmed]) != nil
+      changed(ok)
+      return ok
+    }
+
+    func evalCommands(_ commands: String) {
+      let lines = commands
+        .split(whereSeparator: { $0 == "\n" || $0 == ";" })
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+      var anyOK = false
+      for line in lines where exec(["action": "command", "text": line]) != nil {
+        anyOK = true
+      }
+      if anyOK {
+        resetDraft()
+        updateMenu()
+        plot.refresh()
+      }
+    }
+
+    func triggerCardExport(update: Bool, completion: ((String) -> Void)? = nil) {
+      exportPlotImpl(update, completion: completion)
+    }
+
+    private func exportPlot(_ update: Bool?) {
+      exportPlotImpl(update, completion: nil)
+    }
+
+    private func exportPlotImpl(_ update: Bool?, completion: ((String) -> Void)?) {
+      resetDraft()
+      invalidateExport()
+      let writer = update.flatMap { prepareCard?($0) }
+      guard update == nil || writer != nil else {
+        let msg = "原卡片或笔记不可用"
+        setHint(msg)
+        completion?(msg)
+        return
+      }
+      guard let bytes = session.snapshot() else {
+        let msg = "工程超出限制"
+        setHint(msg)
+        completion?(msg)
+        return
+      }
+      let id = exportID
+      let rev = session.revision
+      let handle = session.id
+      let size = plot.bounds.size
+      let center = plot.centerWorld
+      let zoom = plot.zoom
+      let deadline = DispatchTime.now() + 15
+      setHint("正在生成预览")
+      storage.async { [weak self] in
+        let payload = autoreleasepool {
+          MathCardPayload.make(bytes, size: size, center: center, zoom: zoom)
+        }
+        DispatchQueue.main.async { [weak self] in
+          guard let self, self.exportID == id, self.viewIfLoaded?.window != nil else {
+            completion?("导出已取消")
+            return
+          }
+          guard self.session.id == handle, self.session.revision == rev,
+            self.plot.bounds.size == size, self.plot.centerWorld == center, self.plot.zoom == zoom,
+            self.clock == nil, !self.sliding, !self.plot.dragging, DispatchTime.now() < deadline
+          else {
+            let msg = "画板已变化或导出超时，请重试"
+            self.setHint(msg)
+            completion?(msg)
+            return
+          }
+          guard let payload else {
+            let msg = "预览生成失败"
+            self.setHint(msg)
+            completion?(msg)
+            return
+          }
+          if let writer {
+            writer(payload) { [weak self] message in
+              guard let self, self.exportID == id else {
+                completion?("导出已取消")
+                return
+              }
+              self.setHint(message)
+              completion?(message)
+            }
+          } else {
+            self.share(payload)
+            completion?("已生成工程、PNG 和 PDF")
+          }
+        }
+      }
+    }
+
+    private func exportTikz() {
+      guard let res = exec(["action": "export_tikz", "view": plot.viewBox()]),
+        let tikz = res["tikz"] as? String
+      else { return }
+      let url = FileManager.default.temporaryDirectory.appendingPathComponent("SampiMath.tex")
+      do {
+        try Data(tikz.utf8).write(to: url, options: .atomic)
+        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = output
+        sheet.popoverPresentationController?.sourceRect = output.bounds
+        present(sheet, animated: true)
+        setHint("已导出 TikZ (.tex)")
+      } catch {
+        setHint("无法写入 TikZ 文件")
+      }
+    }
+
+    private func share(_ payload: MathCardPayload) {
+      let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      let urls = ["sfgraph", "png", "pdf"].map { dir.appendingPathComponent("SampiMath." + $0) }
+      do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for (data, url) in zip([payload.graph, payload.png, payload.pdf], urls) {
+          try data.write(to: url, options: .atomic)
+        }
+      } catch {
+        try? FileManager.default.removeItem(at: dir)
+        setHint("无法写入导出文件")
+        return
+      }
+      let sheet = UIActivityViewController(activityItems: urls, applicationActivities: nil)
+      sheet.popoverPresentationController?.sourceView = output
+      sheet.popoverPresentationController?.sourceRect = output.bounds
+      sheet.completionWithItemsHandler = { _, _, _, _ in
+        try? FileManager.default.removeItem(at: dir)
+      }
+      setHint("已生成工程、PNG 和 PDF")
+      present(sheet, animated: true)
+    }
+
+    // MARK: - Gestures (all 51 tools + hover + drag + select + attach + pen + pan/pinch)
+    @objc private func hover(_ g: UIHoverGestureRecognizer) {
+      plot.radius = 9
+      let p = plot.world(g.location(in: plot))
+      plot.preview = g.state == .changed ? p : nil
+      if !picks.isEmpty && g.state == .changed {
+        pushDraft(cursor: p)
+      }
+      plot.refresh()
+    }
+
+    @objc private func interact(_ g: UILongPressGestureRecognizer) {
+      pause()
+      let loc = g.location(in: plot)
+      let p = plot.world(loc)
+      let radius = plot.radius / plot.zoom
+
+      switch g.state {
+      case .began:
+        dragStartScreen = loc
+        dragMoved = false
+        plot.radius = (g as? PlotPress)?.pencil == true ? 9 : 16
+        if selectedTool == "pen" {
+          penPoints = [[p.x, p.y]]
+          pushDraft(cursor: nil)
+        } else if ["move", "select", "point"].contains(selectedTool) && attachingNode == nil {
+          plot.preview = nil
+          plot.dragging = session.apply(16, p, radius: plot.radius / plot.zoom)
+        } else {
+          plot.preview = p
+          if !picks.isEmpty { pushDraft(cursor: p) }
+        }
+
+      case .changed:
+        if hypot(loc.x - dragStartScreen.x, loc.y - dragStartScreen.y) > 3 { dragMoved = true }
+        if selectedTool == "pen" {
+          if let last = penPoints.last,
+            hypot((last[0] - p.x) * plot.zoom, (last[1] - p.y) * plot.zoom) >= 2.5,
+            penPoints.count < 600
+          {
+            penPoints.append([p.x, p.y])
+            pushDraft(cursor: nil)
+            plot.refresh()
+          }
+        } else if plot.dragging {
+          if dragMoved { plot.previewDrag(to: p) }
+        } else if selectedTool != "move" {
+          plot.preview = p
+          if !picks.isEmpty { pushDraft(cursor: p) }
+          plot.refresh()
+        }
+
+      case .ended:
+        plot.preview = nil
+        if let nodeIdx = attachingNode {
+          attachingNode = nil
+          if exec(["action": "attach", "index": nodeIdx, "x": p.x, "y": p.y, "radius": radius]) != nil {
+            updateMenu()
+            setHint("已附着 · 可撤销")
+          }
+          plot.refresh()
+          return
+        }
+        if selectedTool == "pen" {
+          if penPoints.count >= 2 {
+            commitTool(picks: [])
+          } else {
+            penPoints.removeAll()
+            _ = exec(["action": "clear_draft"])
+          }
+          plot.refresh()
+          return
+        }
+        if plot.dragging {
+          let moved = plot.finishDrag(dragMoved ? p : nil)
+          plot.refresh()
+          if dragMoved {
+            setHint(moved ? "已移动 · 可撤销" : "移动失败，已还原")
+            updateMenu()
+            return
+          }
+          selectObject(at: p, radius: radius)
+          return
+        }
+        if selectedTool == "move" || selectedTool == "select" {
+          if !dragMoved { selectObject(at: p, radius: radius) }
+          plot.refresh()
+          return
+        }
+        if selectedTool == "remove" {
+          if let hit = hitTest(filter: "any", at: p, radius: radius), let key = hit["key"] as? String {
+            if exec(["action": "delete", "key": key]) != nil {
+              updateMenu()
+              setHint("已删除 · 可撤销")
+            }
+          } else {
+            setHint("未点中对象")
+          }
+          plot.refresh()
+          return
+        }
+        if selectedTool == "point" {
+          commitTool(picks: [["kind": "world", "x": p.x, "y": p.y]])
+          return
+        }
+        if selectedTool == "noteText" {
+          let txt = (noteField.text ?? "").trimmingCharacters(in: .whitespaces)
+          if txt.isEmpty {
+            let alert = UIAlertController(title: "添加文字标注", message: nil, preferredStyle: .alert)
+            alert.addTextField { $0.placeholder = "输入文字（1–80 字）" }
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+            alert.addAction(UIAlertAction(title: "放置", style: .default) { [weak self, weak alert] _ in
+              guard let self, let t = alert?.textFields?.first?.text else { return }
+              self.noteField.text = t
+              self.commitTool(picks: [["kind": "world", "x": p.x, "y": p.y]])
+            })
+            present(alert, animated: true)
+          } else {
+            commitTool(picks: [["kind": "world", "x": p.x, "y": p.y]])
+          }
+          return
+        }
+        if selectedTool == "intersection" {
+          if picks.isEmpty {
+            // Try direct single-tap crossing snap first
+            if let res = session.exec([
+              "action": "tool", "tool": "intersection",
+              "picks": [["kind": "world", "x": p.x, "y": p.y]],
+              "radius": radius, "view": plot.viewBox(),
+            ]), res["ok"] as? Bool == true {
+              updateMenu()
+              setHint("已创建交点 · 可撤销")
+              plot.refresh()
+              return
+            }
+          }
+          guard let hit = hitTest(filter: "s", at: p, radius: radius) else {
+            setHint("请点选交叉处或两条线/圆/曲线/坐标轴")
+            plot.refresh()
+            return
+          }
+          picks.append(hit)
+          if picks.count == 2 {
+            commitTool(picks: picks)
+          } else {
+            setHint("已选第一条，请点选第二条")
+            syncStatusBar()
+          }
+          plot.refresh()
+          return
+        }
+        guard let def = MathCatalog.toolByID[selectedTool] else { return }
+        if def.isMulti {
+          if selectedTool == "many", picks.count >= 3,
+            let first = picks.first, let fx = first["x"] as? Double, let fy = first["y"] as? Double,
+            hypot((p.x - fx) * plot.zoom, (p.y - fy) * plot.zoom) <= 18
+          {
+            finishMultiTool()
+            return
+          }
+          let ptPick: [String: Any]
+          if let hit = hitTest(filter: "p", at: p, radius: radius) {
+            ptPick = hit
+          } else {
+            ptPick = ["kind": "world", "x": p.x, "y": p.y]
+          }
+          picks.append(ptPick)
+          pushDraft(cursor: p)
+          syncStatusBar()
+          plot.refresh()
+          return
+        }
+        let pat = Array(def.pattern)
+        guard picks.count < pat.count else { return }
+        let expected = String(pat[picks.count])
+        let chosen: [String: Any]?
+        if expected == "p" {
+          chosen = hitTest(filter: "p", at: p, radius: radius) ?? ["kind": "world", "x": p.x, "y": p.y]
+        } else {
+          chosen = hitTest(filter: expected, at: p, radius: radius)
+        }
+        guard let pick = chosen else {
+          let labelMap = ["l": "直线或线段", "c": "圆或圆锥曲线", "v": "向量", "m": "圆或多边形", "s": "图形"]
+          setHint("请点选\(labelMap[expected] ?? "有效对象")")
+          plot.refresh()
+          return
+        }
+        picks.append(pick)
+        if picks.count >= pat.count {
+          commitTool(picks: picks)
+        } else {
+          pushDraft(cursor: p)
+          setHint("已选第 \(picks.count) 步，请继续（\(def.help)）")
+          syncStatusBar()
+        }
+        plot.refresh()
+
+      default:
+        resetDraft()
+      }
+    }
+
+    private func hitTest(filter: String, at p: CGPoint, radius: Double) -> [String: Any]? {
+      guard let res = session.exec([
+        "action": "hit",
+        "filter": filter,
+        "x": p.x,
+        "y": p.y,
+        "radius": radius,
+        "view": plot.viewBox(),
+      ]),
+        let pick = res["pick"] as? [String: Any]
+      else { return nil }
+      return pick
+    }
+
+    private func selectObject(at p: CGPoint, radius: Double) {
+      let key = hitTest(filter: "any", at: p, radius: radius)?["key"] as? String
+      var payload: [String: Any] = ["action": "select"]
+      if let key { payload["key"] = key }
+      _ = exec(payload)
+      selectedKey = key
+      updateMenu()
+    }
+
+    private func commitViewport() {
+      let tl = plot.world(.zero)
+      let br = plot.world(CGPoint(x: plot.bounds.width, y: plot.bounds.height))
+      _ = session.apply(28, tl, br)
+    }
+
+    @objc private func pan(_ g: UIPanGestureRecognizer) {
+      if g.state == .began {
+        resetDraft()
+        savedCenter = plot.centerWorld
+      }
+      let t = g.translation(in: plot)
+      plot.centerWorld = CGPoint(
+        x: savedCenter.x - t.x / plot.zoom,
+        y: savedCenter.y + t.y / plot.zoom)
+      if g.state == .ended { commitViewport() }
+      plot.refresh()
+    }
+
+    @objc private func pinch(_ g: UIPinchGestureRecognizer) {
+      if g.state == .began {
+        resetDraft()
+        anchor = plot.world(g.location(in: plot))
+        zoomStart = plot.zoom
+      }
+      plot.zoom = max(1, min(1e6, zoomStart * g.scale))
+      let p = plot.world(g.location(in: plot))
+      plot.centerWorld.x += anchor.x - p.x
+      plot.centerWorld.y += anchor.y - p.y
+      if g.state == .ended { commitViewport() }
+      plot.refresh()
+    }
+  }

@@ -1,0 +1,1 @@
+{"format":"sfgraph","version":1,"mode":"graphing","axes":true,"box":[-6,7.085574572127139,6,-7.085574572127139],"curves":["y=a*x^2"],"params":{"a":2.25,"b":1,"c":0,"d":1,"k":1,"m":1,"n":1,"r":1},"nodes":[],"names":{"f":["f"],"n":[]},"ranges":{"a":[-3,5,0.25]},"smIds":{"f":["6571e2a2-7281-44e9-aee4-bdefc68c8494"],"n":[]},"smParallel":1,"styles":{"f0":["#dc2626",2,false,false,0]}}

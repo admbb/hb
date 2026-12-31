@@ -1,0 +1,100 @@
+{
+  "format": "sfgraph",
+  "version": 1,
+  "mode": "graphing",
+  "axes": true,
+  "box": [
+    -6,
+    4,
+    6,
+    -4
+  ],
+  "params": {
+    "a": 1,
+    "b": 1,
+    "c": 0,
+    "d": 1,
+    "k": 1,
+    "m": 1,
+    "n": 1,
+    "r": 1
+  },
+  "nodes": [
+    [
+      "point",
+      0,
+      0
+    ],
+    [
+      "point",
+      5,
+      0
+    ],
+    [
+      "circle",
+      0,
+      1
+    ],
+    [
+      "point",
+      6,
+      0
+    ],
+    [
+      "point",
+      11,
+      0
+    ],
+    [
+      "circle",
+      3,
+      4
+    ],
+    [
+      "intersection",
+      2,
+      5,
+      0
+    ],
+    [
+      "intersection",
+      2,
+      5,
+      1
+    ],
+    [
+      "point",
+      -5,
+      3
+    ],
+    [
+      "point",
+      5,
+      3
+    ],
+    [
+      "line",
+      8,
+      9
+    ],
+    [
+      "intersection",
+      10,
+      2,
+      0
+    ],
+    [
+      "intersection",
+      10,
+      2,
+      1
+    ],
+    [
+      "intersection",
+      2,
+      10,
+      0
+    ]
+  ],
+  "curves": []
+}

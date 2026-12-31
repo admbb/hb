@@ -1,0 +1,32 @@
+{
+  "format": "sfgraph",
+  "version": 1,
+  "mode": "graphing",
+  "axes": true,
+  "box": [
+    -6,
+    4,
+    6,
+    -4
+  ],
+  "params": {
+    "a": 1,
+    "b": 1,
+    "c": 0,
+    "d": 1,
+    "k": 1,
+    "m": 1,
+    "n": 1,
+    "r": 1
+  },
+  "nodes": [
+    [
+      "curvePoint",
+      0,
+      2
+    ]
+  ],
+  "curves": [
+    "y=a x²+b x+c"
+  ]
+}

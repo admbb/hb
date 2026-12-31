@@ -1,0 +1,13 @@
+.DS_Store
+build/
+DerivedData/
+rust-core/target/
+*.xcodeproj/
+*.xcworkspace/
+*.xcuserdatad/
+*.xccheckout
+*.moved-aside
+*.ipa
+*.dSYM.zip
+*.dSYM
+ios-app/Libs/

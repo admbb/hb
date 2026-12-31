@@ -1,0 +1,47 @@
+name: SampiMath
+options:
+  bundleIdPrefix: com.sampimath
+  deploymentTarget:
+    iOS: "16.0"
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "2"
+    ENABLE_BITCODE: "NO"
+    SWIFT_INCLUDE_PATHS: "$(SRCROOT)/ios-app/Modules/CSampiMathCore/include"
+    HEADER_SEARCH_PATHS: "$(SRCROOT)/ios-app/Modules/CSampiMathCore/include $(SRCROOT)/rust-core/crates/sm-ffi/include"
+    MTL_HEADER_SEARCH_PATHS: "$(SRCROOT)/ios-app/Modules/CSampiMathCore/include"
+    MTL_LANGUAGE_REVISION: "Metal30"
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": "x86_64"
+    OTHER_LDFLAGS: "-lc++"
+
+targets:
+  SampiMath:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: ios-app/App/Sources
+      - path: ios-app/Shaders/MathBoard.metal
+      - path: ios-app/App/Resources/Fixtures
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: SampiMath
+        PRODUCT_BUNDLE_IDENTIFIER: com.sampimath.app
+        INFOPLIST_FILE: ios-app/App/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_STYLE: Automatic
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        TARGETED_DEVICE_FAMILY: "2"
+    dependencies:
+      - framework: ios-app/Libs/SampiMathCore.xcframework
+        embed: false
+      - sdk: Metal.framework
+      - sdk: UIKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+    scheme:
+      testTargets: []

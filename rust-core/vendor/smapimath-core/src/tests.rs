@@ -1,0 +1,1007 @@
+use super::*;
+fn near(a: f64, b: f64) {
+    assert!((a - b).abs() <= 1e-8 * (1. + b.abs()), "{a} != {b}")
+}
+#[test]
+fn grammar() {
+    for (s, y) in [
+        ("-2^2", -4.),
+        ("2^3^2", 512.),
+        ("2x", 6.),
+        ("sin(π/2)", 1.),
+        ("f(x)=cos(0)+sqrt(4)+abs(-2)+ln(e)", 6.),
+        ("y=a x²+b x+c", 10.),
+        ("x^-2", 1. / 9.),
+    ] {
+        near(Expr::parse(s).unwrap().eval(3., [2., -3., 1.]), y)
+    }
+    for s in ["1+", "2**3", "alert(1)", "2..1", "sin(", "1e900"] {
+        assert!(Expr::parse(s).is_err())
+    }
+    assert!(Expr::parse(&"-".repeat(90)).is_err());
+    assert!(Expr::parse("1/0").unwrap().eval(1., [0.; 3]).is_nan())
+}
+#[test]
+fn domains() {
+    for s in ["1/(x-1)", "tan(x)", "sqrt(x)"] {
+        let v = Expr::parse(s).unwrap().sample([0.; 3], -6., 6., 90., 90.);
+        assert!(v.len() < 16385 && v.len() > 100);
+        assert!(v[v.len() - 2] > 5.9, "{s} truncated");
+        for w in v.windows(4).step_by(2) {
+            if s == "sqrt(x)" {
+                assert!(w[0] >= 0.)
+            } else if s == "tan(x)" {
+                assert!(!(w[0].cos() * w[2].cos() < 0.))
+            } else {
+                assert!(!((w[0] - 1.) * (w[2] - 1.) < 0.))
+            }
+        }
+    }
+}
+#[test]
+fn replay() {
+    let mut world = World::default();
+    let mut v = vec![
+        1., 1., 0., 1., 0., 0., 0., 1., 5., 0., 0., 4., 0., 1., 0., 1., 6., 0., 0., 1., 11., 0.,
+        0., 4., 3., 4., 0., 8., 2., 5., 0., 8., 2., 5., 1., 9., 2., -1., 0.25,
+    ];
+    world.batch(&v);
+    println!("A12 {:?}", world.values);
+    for (i, y) in [(6, -4.), (7, 4.), (8, 5.)] {
+        let row = world.values[i].row();
+        near(row[1], if i == 8 { 0. } else { 3. });
+        near(row[2], y);
+        near(row[1].hypot(row[2]), 5.)
+    }
+    for d in [10., 12., 6.] {
+        v[16] = d;
+        v[20] = d + 5.;
+        world.batch(&v);
+        assert_eq!(world.changed, [3, 4, 5, 6, 7]);
+        assert_eq!(world.values[6].row()[0] == 0., d <= 10.);
+        assert_eq!(world.values[7].row()[0] == 0., d < 10.);
+    }
+    assert!(world.batch(&[0., 1., 1., 5., 0., 0., 0.]).is_empty());
+    near(world.values[6].row()[1], 3.)
+}
+#[test]
+fn degeneracy() {
+    let a = P(0., 0.);
+    let b = P(1., 0.);
+    let l = line(a, b, false);
+    assert_eq!(intersect(l, l, false).row()[0], 2.);
+    assert_eq!(
+        intersect(l, line(P(0., 1.), P(1., 1.), false), false).row()[0],
+        1.
+    );
+    assert_eq!(circle(a, 0.).row()[0], 3.);
+    assert_eq!(line(a, a, true).row()[0], 3.);
+    let r = intersect(l, line(P(2., -1.), P(2., 1.), false), false).row();
+    near(r[1], 2.);
+    near(r[2], 0.);
+}
+#[test]
+fn changed_params() {
+    let mut w = World::default();
+    w.compile(0, "a*x²+b*x+c");
+    let mut data = [2., -3., 1., 10., 0., 2., 0., 1., 0., 0., 0.];
+    w.batch(&data);
+    near(w.values[0].row()[2], 3.);
+    data[0] = 3.;
+    w.batch(&data);
+    near(w.values[0].row()[2], 7.);
+    assert_eq!(w.changed, [0])
+}
+#[test]
+fn advanced_grammar() {
+    let mut w = World::default();
+    for (i, s) in [
+        "f(x)=If(x<0,-x,a*x²)",
+        "g(x)=Function(f(x)-2,-4,2)",
+        "h(x)=g(f(x))",
+        "d+k+m+n+r",
+        "If(-1<=x<=1,cos(x),0)",
+        "max(2,3)+log(2,8)+nroot(-8,3)",
+        "f'(x)",
+        "sin(90°)+|x|",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(w.compile(i, s) >= 0, "{s}")
+    }
+    w.extras(&[1., 2., 3., 4., 5.]);
+    w.batch(&[2., 0., 0.]);
+    near(w.eval(0, -3.), 3.);
+    near(w.eval(1, 2.), 6.);
+    assert!(w.eval(1, 2.1).is_nan());
+    near(w.eval(2, 1.), 6.);
+    near(w.eval(3, 0.), 15.);
+    near(w.eval(4, 0.), 1.);
+    near(w.eval(4, -2.), 0.);
+    near(w.eval(5, 0.), 4.);
+    near(w.eval(6, 2.), 8.);
+    near(w.eval(7, -2.), 3.);
+    for bad in [
+        "Curve(t,t,t,0,0)",
+        "Polar(x,0,a)",
+        "f(x)=f(x)",
+        "if(1)",
+        "f.window(0)",
+        "NaN",
+        "x+",
+        "alert(1)",
+    ] {
+        assert!(Expr::parse(bad).is_err(), "{bad}")
+    }
+}
+#[test]
+fn parametric_polar_implicit() {
+    let mut w = World::default();
+    for (i, s) in [
+        "Curve(2cos(t),sin(t),t,0,2π)",
+        "Polar(2cos(3t),0,2π)",
+        "x²+y²=9",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(w.compile(i, s) >= 0, "{s}")
+    }
+    let v = w.curve_at(0, TAU / 4.);
+    near(v[0], 0.);
+    near(v[1], 1.);
+    let q = w.curve_at(1, TAU / 6.);
+    near(q[0], -1.);
+    near(q[1], -3f64.sqrt());
+    let c = w.plot(2, &[-6., 4., 6., -4.], 90., false);
+    assert!(c.len() > 600);
+    for p in c.chunks_exact(2).filter(|v| v[0].is_finite()) {
+        assert!((p[0].hypot(p[1]) - 3.).abs() < 0.0001)
+    }
+}
+#[test]
+fn analysis_limits() {
+    let mut w = World::default();
+    for (i, s) in ["x²-4", "1/(x-1)", "abs(x)", "x³", "sin(x)", "x"]
+        .iter()
+        .enumerate()
+    {
+        w.compile(i, s);
+    }
+    let r = w.roots(0, -5., 5., false);
+    assert_eq!(r.len(), 2);
+    near(r[0], -2.);
+    near(r[1], 2.);
+    near(w.roots(0, -5., 5., true)[0], 0.);
+    assert!(w.roots(1, -3., 3., false).is_empty());
+    assert!(w.roots(3, -2., 2., true).is_empty());
+    assert!(w.derivative(2, 0.).is_nan());
+    near(w.derivative(3, 2.), 12.);
+    near(w.integrate(0, 0., 3.), -3.);
+    near(w.integrate(4, 0., TAU / 2.), 2.);
+    assert!(w.integrate(1, 0., 2.).is_nan());
+    let z = w.solve("cross", 0, 5, 2.5, -1.);
+    near(z[0], (1. + 17f64.sqrt()) / 2.);
+    near(z[0], z[1])
+}
+#[test]
+fn circle_construction_and_transforms() {
+    let mut w = World::default();
+    let mut data = vec![
+        1., 1., 0., 1., 0., 0., 0., 1., 4., 0., 0., 1., 0., 3., 0., 4., 0., 2., 0., 3., 0., 1., 0.,
+    ];
+    for (j, (k, refs, n)) in [
+        ("circumcircle", vec![0., 1., 2.], 3),
+        ("incircle", vec![0., 1., 2.], 3),
+        ("inverse", vec![1., 3.], 2),
+        ("rotate", vec![1., 0., 90.], 2),
+        ("reflect", vec![2., 4.], 2),
+        ("scale", vec![2., 0., 2.], 2),
+        ("contactPoint", vec![1., 3., 1.], 2),
+        ("poly", vec![0., 1., 2.], 3),
+        ("angle", vec![1., 0., 2.], 3),
+        ("arc", vec![0., 1., 2.], 3),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(w.define(j + 5, k, refs, *n));
+        data.extend([12., 0., 0., 0.])
+    }
+    w.batch(&data);
+    for (i, x, y) in [
+        (5, 2., 1.5),
+        (6, 1., 1.),
+        (7, 2.25, 0.),
+        (8, 0., 4.),
+        (9, 0., -3.),
+        (10, 0., 6.),
+    ] {
+        let r = w.value(i).row();
+        near(r[1], x);
+        near(r[2], y)
+    }
+    near(w.value(5).row()[3], 2.5);
+    near(w.value(6).row()[3], 1.);
+    let Pt(q) = w.value(11) else { panic!() };
+    near(q.len(), 3.);
+    near(q.dot(P(4., 0.) - q), 0.);
+    near(w.metric(12), 6.);
+    near(w.metric(13), 90.);
+    near(w.location(12, 1., 0.5)[1], 1.5);
+    near(w.location(14, -1., 0.)[0], 4.);
+    near(w.location(14, -1., 1.)[1], 4.);
+    near(w.projection(14, -1., 0., 5.)[0], 1.);
+}
+#[test]
+fn conic_invariants() {
+    let mut w = World::default();
+    let mut data = vec![
+        1., 1., 0., 1., -2., 0., 0., 1., 2., 0., 0., 1., 1., 2., 0., 3., 0., 1., 0.,
+    ];
+    for (i, (k, v)) in [
+        ("ellipse", vec![0., 1., 2.]),
+        ("hyperbola", vec![0., 1., 2.]),
+        ("parabola", vec![2., 3.]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        w.define(i + 4, k, v, v.len());
+        data.extend([12., 0., 0., 0.])
+    }
+    w.batch(&data);
+    for i in 4..=6 {
+        for t in [0., 0.25, 0.5, 1., 2., 3., 4., 5.] {
+            let v = w.location(i, -1., t);
+            let p = P(v[0], v[1]);
+            let d = (p - P(-2., 0.)).len();
+            let e = (p - P(2., 0.)).len();
+            if i == 4 {
+                near(d + e, 13f64.sqrt() + 5f64.sqrt())
+            }
+            if i == 5 {
+                near((d - e).abs(), 13f64.sqrt() - 5f64.sqrt());
+                if t == 0.25 {
+                    println!("hyperbola t=0.25 {p:?}")
+                }
+            }
+            if i == 6 {
+                near((p - P(1., 2.)).len(), p.1.abs())
+            }
+        }
+    }
+}
+#[test]
+fn dirty_analysis_and_trace() {
+    let mut w = World::default();
+    w.compile(0, "a*x");
+    w.compile(1, "b*x");
+    w.define(1, "tangent", &[0., 2.], 0);
+    w.define(2, "tangent", &[1., 2.], 0);
+    let mut data = [1., 1., 0., 1., 0., 0., 0., 12., 0., 0., 0., 12., 0., 0., 0.];
+    w.batch(&data);
+    assert!(w.trace(0, 90.).is_empty());
+    data[0] = 2.;
+    data[4] = 1.;
+    w.batch(&data);
+    assert_eq!(w.changed, [0, 1]);
+    near(w.metric(1), 2.);
+    assert_eq!(w.trace(0, 90.), vec![0., 0., 1., 0.]);
+    assert!(w.trace(0, 90.).is_empty());
+    near(w.phase(0., 1., 0., 1., false), 0.25);
+}
+#[test]
+fn m6_capacity_and_dynamic_params() {
+    let mut w = World::default();
+    assert!(w.set_param("h", 2.0) >= 0);
+    assert!(w.set_param("alpha", 3.0) >= 0);
+    assert!(w.set_param("omega", 1.5) >= 0);
+    assert!(w.set_param("k_1", 4.0) >= 0);
+    for i in 1..=16 {
+        assert!(w.set_param(&format!("p{i}"), i as f64) >= 0);
+    }
+    for i in 0..29 {
+        let s = if i == 0 {
+            "f(x)=h*x+alpha+k_1+p15".to_owned()
+        } else if i == 1 {
+            "g(x)=f(x)+omega+p1".to_owned()
+        } else {
+            format!("y=x+{i}+p{}", (i % 16) + 1)
+        };
+        assert!(w.compile(i, &s) >= 0, "curve {i}: {s}");
+    }
+    assert!(w.compile(29, "y=sin(α*x)") >= 0);
+    assert_eq!(w.curve_name(0), "f");
+    assert_eq!(w.curve_name(1), "g");
+    assert_eq!(w.curve_deps(1), vec![0]);
+    let p0 = w.curve_params_csv(0);
+    for req in ["h", "alpha", "k_1", "p15"] {
+        assert!(p0.split(',').any(|p| p == req), "missing {req} in {p0}");
+    }
+    // f(2) = 2*2 + 3 + 4 + 15 = 26, g(2) = 26 + 1.5 + 1 = 28.5
+    near(w.eval(0, 2.), 26.);
+    near(w.eval(1, 2.), 28.5);
+    near(w.eval(29, TAU / 12.), 1.);
+
+    // 500-node topological batch + incremental dirty propagation for p15
+    let mut data = vec![1., 1., 0.];
+    for _ in 0..250 {
+        data.extend([1., 1., 2., 0.]);
+    }
+    for i in 0..248 {
+        data.extend([5., i as f64, (i + 1) as f64, 0.]);
+    }
+    // Node 498: curvePoint on curve 0 at x=2
+    data.extend([10., 0., 2., 0.]);
+    // Node 499: curvePoint on curve 2 at x=2 (depends on p3, NOT p15)
+    data.extend([10., 2., 2., 0.]);
+    let out = w.batch(&data);
+    assert!(!out.is_empty());
+    near(w.value(498).row()[2], 26.);
+
+    // Changing p15 should dirty node 498, NOT node 499 or geometry nodes
+    w.set_param("p15", 20.0);
+    w.batch(&data);
+    assert_eq!(w.changed, vec![498]);
+    near(w.value(498).row()[2], 31.);
+
+    // Failed compile must not pollute param_names
+    let before = w.param_names_csv();
+    assert!(w.compile(30, "zzz_bad + (") < 0);
+    assert_eq!(w.param_names_csv(), before);
+}
+#[test]
+fn m6_stable_naming_and_rewrite() {
+    use std::collections::HashSet;
+    assert!(naming::is_valid_label("P"));
+    assert!(naming::is_valid_label("E"));
+    assert!(naming::is_valid_label("A1"));
+    assert!(naming::is_valid_label("k_1"));
+    assert!(naming::is_valid_label("α"));
+    assert!(!naming::is_valid_label(""));
+    assert!(!naming::is_valid_label("1A"));
+    assert!(!naming::is_valid_label("sin"));
+    assert!(!naming::is_valid_label("pi"));
+    assert!(!naming::is_valid_label("x"));
+    assert!(!naming::is_valid_label("e"));
+    assert!(!naming::is_valid_label("a b"));
+
+    let mut used = HashSet::new();
+    let a = naming::next_label(naming::ObjectRole::Point, &used);
+    used.insert(a.clone());
+    let b = naming::next_label(naming::ObjectRole::Point, &used);
+    used.insert(b.clone());
+    assert_eq!((a.as_str(), b.as_str()), ("A", "B"));
+    used.remove("A");
+    let c = naming::next_label(naming::ObjectRole::Point, &used);
+    assert_eq!(c, "A");
+    let poly = naming::next_label(naming::ObjectRole::Polygon, &used);
+    assert_eq!(poly, "poly1");
+    let ang = naming::next_label(naming::ObjectRole::Angle, &used);
+    assert_eq!(ang, "α");
+
+    assert_eq!(
+        naming::rewrite_expr_identifier("g(x)=f(x)+f'(x)+tan(x)+abs(a)+max(a,1)", "f", "q"),
+        "g(x)=q(x)+q'(x)+tan(x)+abs(a)+max(a,1)"
+    );
+    assert_eq!(
+        naming::rewrite_expr_identifier("tan(a)+abs(a)+max(a,2)+a*x", "a", "m"),
+        "tan(m)+abs(m)+max(m,2)+m*x"
+    );
+}
+#[test]
+fn m6_dag_reorder_and_cascade_delete() {
+    // Valid reorder: node 0 depends on node 1, node 2 independent
+    let map = scene::topological_reorder(&[vec![1], vec![], vec![]]).unwrap();
+    assert_eq!(map, vec![1, 0, 2]);
+    // Cycle rejected
+    assert_eq!(
+        scene::topological_reorder(&[vec![1], vec![0]]),
+        Err("CYCLE")
+    );
+    // Multi-level cascade delete
+    let parents = vec![vec![], vec![], vec![0, 1], vec![2], vec![]];
+    let curve_refs = vec![vec![], vec![], vec![], vec![], vec![0]];
+    let curve_deps = vec![vec![], vec![0]];
+    assert_eq!(
+        scene::cascade_delete(&parents, &curve_refs, &curve_deps, Some(0), None).unwrap(),
+        vec![1, 4]
+    );
+    assert_eq!(
+        scene::cascade_delete(&parents, &curve_refs, &curve_deps, None, Some(0)),
+        Err("CURVE_IN_USE")
+    );
+    assert_eq!(
+        scene::cascade_delete(&parents, &curve_refs, &[vec![], vec![]], None, Some(0)).unwrap(),
+        vec![0, 1, 2, 3]
+    );
+}
+#[test]
+fn m7_geo_accessors_and_dynamic_nodes() {
+    let mut w = World::default();
+    w.set_node_meta(
+        "A,B,l,c,T,d,P,l2,c2,tg,ar,ab",
+        "point,point,line,circle,poly,exprScalar,exprPoint,exprLine,exprCircle,dynTangent,dynArea,areaBetween",
+    );
+    assert!(w.set_param("h", 2.0) >= 0);
+    assert!(w.compile(0, "f(x)=x^2/2") >= 0);
+    assert!(w.compile(1, "g(x)=2") >= 0);
+    assert!(w.compile(2, "Slope(l)*x+y(A)") >= 0);
+
+    // 0: A(0,0), 1: B(4,2), 2: l(A,B), 3: c(A,B), 4: T(A,B,pt?) -> use midpoint/point
+    assert!(w.define_expr(5, "exprScalar", "Distance(A,B)", &[], 0));
+    assert!(w.define_expr(6, "exprPoint", "a\n(a^2)/2", &[], 0));
+    assert!(w.define_expr(7, "exprLine", "0\n1\nh", &[], 0));
+    assert!(w.define_expr(8, "exprCircle", "x(A)\ny(A)\nd", &[], 0));
+    assert!(w.define_expr(9, "dynTangent", "x(P)", &[0.], 0));
+    assert!(w.define_expr(10, "dynArea", "0\nx(P)", &[0.], 0));
+    assert!(w.define_expr(11, "areaBetween", "0\nx(P)", &[1., 0.], 0));
+    // Placeholder node 4 as polygon(A,B,?) -> use segment(0,1)
+    let data = vec![
+        1., 1., 0., // a=1, b=1, c=0
+        1., 0., 0., 0., // 0: A
+        1., 4., 2., 0., // 1: B
+        3., 0., 1., 0., // 2: line AB (slope 0.5)
+        4., 0., 1., 0., // 3: circle center A through B (r=sqrt(20))
+        2., 0., 1., 0., // 4: segment AB
+        12., 0., 0., 0., // 5: d = Distance(A,B)
+        12., 0., 0., 0., // 6: P = (a, a^2/2)
+        12., 0., 0., 0., // 7: l2: y = h
+        12., 0., 0., 0., // 8: c2: center A, radius d
+        12., 0., 0., 0., // 9: tg: Tangent(P, f)
+        12., 0., 0., 0., // 10: ar: Integral(f, 0, x(P))
+        12., 0., 0., 0., // 11: ab: IntegralBetween(g, f, 0, x(P))
+    ];
+    w.batch(&data);
+    near(w.metric(5), 20f64.sqrt());
+    near(w.value(6).row()[1], 1.);
+    near(w.value(6).row()[2], 0.5);
+    near(w.value(7).row()[2], 2.); // y = h = 2
+    near(w.value(8).row()[3], 20f64.sqrt());
+    near(w.metric(9), 1.); // f'(1) = 1
+    near(w.metric(10), 1. / 6.); // integral_0^1 x^2/2 dx = 1/6
+    near(w.metric(11), 2. - 1. / 6.); // integral_0^1 (2 - x^2/2) dx
+    near(w.eval(2, 2.), 1.); // Slope(l)*2 + y(A) = 0.5*2 + 0 = 1
+
+    // Change a -> 2: P, tg, ar, ab update incrementally!
+    let mut data2 = data.clone();
+    data2[0] = 2.;
+    w.batch(&data2);
+    assert!(w.changed.contains(&6));
+    assert!(w.changed.contains(&9));
+    assert!(w.changed.contains(&10));
+    assert!(w.changed.contains(&11));
+    assert!(!w.changed.contains(&0));
+    assert!(!w.changed.contains(&5));
+    near(w.value(6).row()[1], 2.);
+    near(w.value(6).row()[2], 2.);
+    near(w.metric(9), 2.);
+    near(w.metric(10), 4. / 3.);
+    near(w.metric(11), 4. - 4. / 3.);
+
+    // Change h -> 3.5: l2 updates!
+    w.set_param("h", 3.5);
+    w.batch(&data2);
+    assert_eq!(w.changed, vec![7]);
+    near(w.value(7).row()[2], 3.5);
+}
+#[test]
+fn m7_command_parser() {
+    let mut w = World::default();
+    w.set_node_meta("A,B,l,c,P", "point,point,line,circle,exprPoint");
+    assert!(w.compile(0, "f(x)=x^2/2") >= 0);
+    let kinds: Vec<String> = ["point", "point", "line", "circle", "exprPoint"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let curves = vec!["f".to_owned()];
+    let p = |s: &str| command::parse_command(s, &w, &kinds, &curves);
+
+    assert!(p("O = (0, 0)").contains("\"point\",0,0"));
+    assert!(p("Q = (a, f(a))").contains("\"exprPoint\",\"a\",\"f(a)\""));
+    assert!(p("M = (A + B) / 2").contains("\"exprPoint\""));
+    assert!(p("h = 2").contains("\"action\":\"param\",\"name\":\"h\",\"value\":2"));
+    assert!(p("d = Distance(A, B)").contains("\"exprScalar\",\"Distance(A,B)\""));
+    assert!(p("l1: y = h").contains("\"exprLine\""));
+    assert!(p("l2: 2x - 3y = 6").contains("\"exprLine\""));
+    assert!(p("x = 3").contains("\"exprLine\""));
+    assert!(p("c1: (x - 1)^2 + (y + 2)^2 = 9").contains("\"exprCircle\""));
+    assert!(p("x^2 + y^2 = 9").contains("\"action\":\"curve\""));
+    assert!(p("y = x^2 - 1").contains("\"action\":\"curve\""));
+    assert!(p("Circle(A, Distance(A, B))").contains("\"exprCircle\""));
+    assert!(p("Tangent(P, f)").contains("\"dynTangent\",0,\"x(P)\""));
+    assert!(p("Integral(f, x(A), x(B))").contains("\"dynArea\",0,\"x(A)\",\"x(B)\""));
+    assert!(p("Intersect(f, l)").contains("\"action\":\"intersectCurves\""));
+    assert!(p("线段(A, B)").contains("\"segment\",0,1"));
+    assert!(p("中点(A, B)").contains("\"midpoint\",0,1"));
+    assert!(p("切线(P, f)").contains("\"dynTangent\",0,\"x(P)\""));
+    assert!(p("sin(").contains("\"ok\":false"));
+}
+#[test]
+fn m8_symbolic_diff_and_simplify() {
+    let mut w = World::default();
+    for (i, s) in [
+        "f(x)=x^3-3x^2+sin(2x)",
+        "exp(x)*ln(x)",
+        "abs(x)",
+        "x^3",
+        "If(x<0,-x,x^2)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(w.compile(i, s) >= 0, "{s}");
+    }
+    let d1 = w.symbolic_derivative(0, 1);
+    assert_eq!(d1, "3x² - 6x + 2cos(2x)", "got: {d1}");
+    for x in [-1.5_f64, 0., 0.7, 2.3] {
+        let exact = 3. * x * x - 6. * x + 2. * (2. * x).cos();
+        near(w.derivative(0, x), exact);
+    }
+    // exp(x)*ln(x) numeric derivative matches exact (ln(x) + 1/x)*exp(x)
+    for x in [0.5, 1.0, 2.0] {
+        near(w.derivative(1, x), (x.ln() + 1. / x) * x.exp());
+    }
+    // abs(x) derivative at 0 is NaN, at ±2 is ±1
+    assert!(w.derivative(2, 0.).is_nan());
+    near(w.derivative(2, 2.), 1.);
+    near(w.derivative(2, -2.), -1.);
+    // 2nd derivative of x^3 is 6x
+    assert_eq!(w.symbolic_derivative(3, 2), "6x");
+    // Piecewise returns empty symbolic formula while numeric derivative still works
+    assert_eq!(w.symbolic_derivative(4, 1), "");
+    near(w.derivative(4, -2.), -1.);
+    near(w.derivative(4, 2.), 4.);
+}
+#[test]
+fn m8_canonical_equations() {
+    let mut w = World::default();
+    w.set_node_meta("A,B,c,l,lv,lh", "point,point,circleRadius,line,line,line");
+    assert!(w.define_expr(3, "exprLine", "2\n-1\n3", &[], 0));
+    assert!(w.define_expr(4, "exprLine", "1\n0\n3", &[], 0));
+    assert!(w.define_expr(5, "exprLine", "0\n1\n2", &[], 0));
+    let data = vec![
+        1., 1., 0.,
+        1., 1., -2., 0., // 0: A(1, -2)
+        1., 4., 2., 0.,  // 1: B(4, 2)
+        11., 0., 3., 0., // 2: circleRadius (x-1)^2 + (y+2)^2 = 9
+        12., 0., 0., 0., // 3: 2x - y = 3
+        12., 0., 0., 0., // 4: x = 3
+        12., 0., 0., 0., // 5: y = 2
+    ];
+    w.batch(&data);
+    assert_eq!(w.format_equation(2, 0), "(x - 1)² + (y + 2)² = 9");
+    assert_eq!(w.format_equation(2, 1), "x² + y² - 2x + 4y - 4 = 0");
+    assert_eq!(w.format_equation(3, 0), "2x - y = 3");
+    assert_eq!(w.format_equation(3, 1), "y = 2x - 3");
+    assert_eq!(w.format_equation(4, 0), "x = 3");
+    assert_eq!(w.format_equation(5, 0), "y = 2");
+
+    // Ellipse conic quadratic equation
+    let mut w2 = World::default();
+    assert!(w2.define(3, "ellipse", &[0., 1., 2.], 3));
+    w2.batch(&[
+        1., 1., 0.,
+        1., -3., 0., 0.,
+        1., 3., 0., 0.,
+        1., 0., 4., 0.,
+        12., 0., 0., 0.,
+    ]);
+    let eq = w2.format_equation(3, 0);
+    assert!(eq.contains("x²") && eq.contains("y²") && eq.ends_with("= 0"), "{eq}");
+}
+#[test]
+fn m8_inequalities_and_angle_unit() {
+    let mut w = World::default();
+    for (i, s) in [
+        "y > x^2",
+        "x^2 + y^2 <= 9",
+        "y > x^2 && y < 4",
+        "0 <= x <= 2",
+        "sin(x)",
+        "sin(30°)",
+        "asin(0.5)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(w.compile(i, s) >= 0, "{s}");
+    }
+    assert_eq!(w.metadata(0)[0], 4.);
+    assert_eq!(w.curve_strict(0), true);
+    assert_eq!(w.curve_strict(1), false);
+    assert_eq!(w.curve_strict(2), true);
+    assert_eq!(w.curve_strict(3), false);
+
+    let b = [-6., 4., 6., -4.];
+    for i in 0..4 {
+        let fill = w.fill_region(i, &b, 90.);
+        assert!(fill.len() >= 6, "ineq {i} fill empty");
+        let bd = w.plot(i, &b, 90., false);
+        assert!(bd.len() >= 4, "ineq {i} boundary empty");
+        // Verify every finite fill vertex is reasonably inside (within grid cell tolerance)
+        let ineq = w.expr(i).unwrap().ineq.as_ref().unwrap();
+        for pt in fill.chunks_exact(2).filter(|p| {
+            p[0].is_finite()
+                && p[1].is_finite()
+                && p[1] >= b[3] + 1e-3
+                && p[1] <= b[1] - 1e-3
+        }) {
+            let (x, y) = (pt[0], pt[1]);
+            let near_ok = ineq.holds(x, y, &w.param_values, None, false)
+                || ineq.holds(x + 0.15, y, &w.param_values, None, false)
+                || ineq.holds(x - 0.15, y, &w.param_values, None, false)
+                || ineq.holds(x, y + 0.15, &w.param_values, None, false)
+                || ineq.holds(x, y - 0.15, &w.param_values, None, false);
+            assert!(near_ok, "ineq {i} fill point ({x},{y}) outside region");
+        }
+    }
+
+    // Angle unit toggle: rad vs deg
+    assert_eq!(w.angle_unit(), false);
+    near(w.eval(5, 0.), 0.5); // sin(30°) == 0.5 in rad mode
+    assert!((w.eval(4, 30.) - 0.5).abs() > 0.1);
+    w.set_angle_unit(true);
+    assert_eq!(w.angle_unit(), true);
+    near(w.eval(4, 30.), 0.5); // sin(30) == 0.5 in deg mode
+    near(w.eval(5, 0.), 0.5);  // sin(30°) == 0.5 in deg mode
+    near(w.eval(6, 0.), 30.);  // asin(0.5) == 30 in deg mode
+    // Derivative of sin(x) at x=0 in deg mode is PI/180
+    near(w.derivative(4, 0.), std::f64::consts::PI / 180.);
+
+    // Value table
+    w.compile(7, "x^2-1");
+    let tbl = w.value_table(7, -2., 2., 1.);
+    assert_eq!(tbl, vec![-2., 3., -1., 0., 0., -1., 1., 0., 2., 3.]);
+}
+#[test]
+fn m9_conic_intersections_tangents_and_props() {
+    let mut w = World::default();
+    // Ellipse: foci (-3,0), (3,0), point (0,4) -> semi-major a=5, semi-minor b=4, c=3, e=0.6
+    // Circle: center (0,0), radius sqrt(20) -> intersects x^2/25+y^2/16=1 at 4 symmetric points
+    // Line: y = 0 -> intersects ellipse at (±5, 0)
+    // External point P(0, 8) -> tangents to ellipse
+    // Hyperbola: foci (-5,0), (5,0), point (3,0) -> a=3, b=4, c=5, e=5/3
+    // Parabola: focus (0,1), directrix y=-1 -> vertex (0,0), focus (0,1), e=1
+    assert!(w.define(3, "ellipse", &[0., 1., 2.], 3));
+    assert!(w.define(5, "conicFocus", &[3., 0.], 1));
+    assert!(w.define(6, "conicFocus", &[3., 1.], 1));
+    assert!(w.define(7, "conicEccentricity", &[3.], 1));
+    assert!(w.define(8, "conicVertex", &[3., 0.], 1));
+    assert!(w.define(9, "centerPoint", &[3.], 1));
+    assert!(w.define(10, "contactPoint", &[4., 3., -1.], 2));
+    assert!(w.define(11, "contactPoint", &[4., 3., 1.], 2));
+    assert!(w.define(12, "contactLine", &[10., 3.], 2));
+    assert!(w.define(13, "polarLine", &[4., 3.], 2));
+    // Circle at origin with radius sqrt(20) -> hits ellipse at 4 points
+    assert!(w.define(14, "circleRadius", &[9., 20f64.sqrt()], 1));
+    // Hyperbola: foci (-5,0), (5,0), point (3,0)
+    assert!(w.define(18, "hyperbola", &[15., 16., 17.], 3));
+    assert!(w.define(19, "conicEccentricity", &[18.], 1));
+    assert!(w.define(20, "conicAsymptote", &[18., 0.], 1));
+    assert!(w.define(21, "conicAsymptote", &[18., 1.], 1));
+    // Parabola: focus (0,1), directrix y=-1
+    assert!(w.define(25, "parabola", &[22., 24.], 2));
+    assert!(w.define(26, "conicVertex", &[25., 0.], 1));
+    assert!(w.define(27, "conicEccentricity", &[25.], 1));
+    assert!(w.define(28, "conicDirectrix", &[25., 0.], 1));
+
+    let data = vec![
+        1., 1., 0.,
+        1., -3., 0., 0.,   // 0: F1
+        1., 3., 0., 0.,    // 1: F2
+        1., 0., 4., 0.,    // 2: P on ellipse
+        12., 0., 0., 0.,   // 3: ellipse
+        1., 0., 8., 0.,    // 4: external point for tangents
+        12., 0., 0., 0.,   // 5: focus 0
+        12., 0., 0., 0.,   // 6: focus 1
+        12., 0., 0., 0.,   // 7: eccentricity
+        12., 0., 0., 0.,   // 8: vertex 0
+        12., 0., 0., 0.,   // 9: center
+        12., 0., 0., 0.,   // 10: tangent pt 0
+        12., 0., 0., 0.,   // 11: tangent pt 1
+        12., 0., 0., 0.,   // 12: tangent line 0
+        12., 0., 0., 0.,   // 13: polar line
+        11., 9., 20f64.sqrt(), 0., // 14: circle r=sqrt(20)
+        1., -5., 0., 0.,   // 15: H F1
+        1., 5., 0., 0.,    // 16: H F2
+        1., 3., 0., 0.,    // 17: H pt
+        12., 0., 0., 0.,   // 18: hyperbola
+        12., 0., 0., 0.,   // 19: H eccentricity
+        12., 0., 0., 0.,   // 20: H asymptote 0
+        12., 0., 0., 0.,   // 21: H asymptote 1
+        1., 0., 1., 0.,    // 22: parabola focus
+        1., 2., -1., 0.,   // 23: helper on directrix
+        3., 23., 22., 0.,  // wait, directrix should be y=-1!
+        12., 0., 0., 0.,   // 25: parabola
+        12., 0., 0., 0.,   // 26: P vertex
+        12., 0., 0., 0.,   // 27: P ecc
+        12., 0., 0., 0.,   // 28: P directrix
+    ];
+    let mut d2 = data;
+    // Fix node 22, 23, 24 so node 24 is line y=-1: (-2,-1) to (2,-1)
+    d2[3 + 22 * 4 + 1] = 0.;
+    d2[3 + 22 * 4 + 2] = 1.;
+    // Use node 23 as (-2,-1) and node 24 as line through node 23 and a second point... replace node 24:
+    // Actually define node 24 as exprLine "0\n1\n-1"
+    assert!(w.define_expr(24, "exprLine", "0\n1\n-1", &[], 0));
+    d2[3 + 24 * 4] = 12.;
+    d2[3 + 24 * 4 + 1] = 0.;
+    d2[3 + 24 * 4 + 2] = 0.;
+    w.batch(&d2);
+
+    // Ellipse center, foci, eccentricity
+    let ctr = w.value(9).row();
+    near(ctr[1], 0.);
+    near(ctr[2], 0.);
+    near(w.metric(7), 0.6);
+    let f0 = w.value(5).row();
+    let f1 = w.value(6).row();
+    near(f0[1].abs(), 3.);
+    near(f1[1].abs(), 3.);
+    assert!((f0[1] - f1[1]).abs() > 5.9);
+
+    // Tangent points from (0,8) to x^2/25 + y^2/16 = 1:
+    // polar line is y = 2 -> x^2/25 + 4/16 = 1 -> x = ±5*sqrt(3)/2
+    let tp0 = w.value(10).row();
+    let tp1 = w.value(11).row();
+    let expected_x = 5. * 3f64.sqrt() / 2.;
+    near(tp0[1], -expected_x);
+    near(tp0[2], 2.);
+    near(tp1[1], expected_x);
+    near(tp1[2], 2.);
+    // Verify polar line is y = 2
+    let pol = w.equation(13);
+    assert!((pol[0] / pol[2]).abs() - 2. < 1e-6);
+
+    // Conic×circle: 4 intersection points for x^2/25 + y^2/16 = 1 and x^2 + y^2 = 20
+    // y^2 = 16/9 * (25 - 20) = 80/9 -> |y| = 4*sqrt(5)/3, x^2 = 20 - 80/9 = 100/9 -> |x| = 10/3
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for b in 0..4 {
+        let r = w.crossing_index(3, 14, b);
+        assert_eq!(r[0], 0., "branch {b} missing: {r:?}");
+        xs.push(r[1]);
+        ys.push(r[2]);
+        near(r[1].abs(), 10. / 3.);
+        near(r[2].abs(), 4. * 5f64.sqrt() / 3.);
+    }
+    assert_eq!(w.crossing_index(3, 14, 4)[0], 1.);
+
+    // Hyperbola eccentricity = 5/3 and asymptotes y = ±(4/3)x
+    near(w.metric(19), 5. / 3.);
+    let m0 = w.metric(20).abs();
+    let m1 = w.metric(21).abs();
+    near(m0, 4. / 3.);
+    near(m1, 4. / 3.);
+
+    // Parabola vertex (0,0), ecc = 1
+    let pv = w.value(26).row();
+    near(pv[1], 0.);
+    near(pv[2], 0.);
+    near(w.metric(27), 1.);
+
+    // Line × ellipse: y = 0 hits ellipse at (±5, 0)
+    assert!(w.define_expr(29, "exprLine", "0\n1\n0", &[], 0));
+    d2.extend([12., 0., 0., 0.]);
+    w.batch(&d2);
+    let l0 = w.crossing_index(3, 29, 0);
+    let l1 = w.crossing_index(3, 29, 1);
+    near(l0[1].abs(), 5.);
+    near(l0[2], 0.);
+    near(l1[1].abs(), 5.);
+    near(l1[2], 0.);
+    assert!((l0[1] - l1[1]).abs() > 9.9);
+}
+#[test]
+fn m9_locus_right_angle_and_tikz() {
+    let mut w = World::default();
+    // 0: A(0,0), 1: B(2,0), 2: C(0,2), 3: angle(B,A,C) == 90°
+    // 4: circle(A,B) r=2, 5: glider P on circle 4, 6: midpoint M of B and P
+    // 7: locus(M, P) -> circle centered at (1,0) with radius 1!
+    assert!(w.define(3, "angle", &[1., 0., 2.], 3));
+    assert!(w.define(7, "locus", &[6., 5.], 2));
+    let mut data = vec![
+        1., 1., 0.,
+        1., 0., 0., 0., // 0: A
+        1., 2., 0., 0., // 1: B
+        1., 0., 2., 0., // 2: C
+        12., 0., 0., 0., // 3: angle(B,A,C)
+        4., 0., 1., 0., // 4: circle(A,B)
+        9., 4., -1., 0., // 5: glider P on circle
+        5., 1., 5., 0., // 6: midpoint M(B,P)
+        12., 0., 0., 0., // 7: locus(M,P)
+    ];
+    w.batch(&data);
+    near(w.metric(3), 90.);
+    let mark = w.path(3);
+    assert_eq!(mark.len(), 6, "90° mark should be 3-vertex L-square: {mark:?}");
+
+    let loc = w.path(7);
+    assert!(loc.len() >= 100, "locus too sparse: {}", loc.len());
+    for pair in loc.chunks_exact(2) {
+        if pair[0].is_finite() && pair[1].is_finite() {
+            let r = (pair[0] - 1.).hypot(pair[1]);
+            near(r, 1.);
+        }
+    }
+
+    // Move B to (4,0): locus should automatically update to circle centered at (2,0) with radius 2!
+    data[3 + 1 * 4 + 1] = 4.;
+    w.batch(&data);
+    let loc2 = w.path(7);
+    for pair in loc2.chunks_exact(2) {
+        if pair[0].is_finite() && pair[1].is_finite() {
+            let r = (pair[0] - 2.).hypot(pair[1]);
+            near(r, 2.);
+        }
+    }
+
+    // TikZ export sanity
+    let names: Vec<String> = ["A", "B", "C", "α", "c", "P", "M", "loc"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let kinds: Vec<String> = [
+        "point", "point", "point", "angle", "circle", "glider", "midpoint", "locus",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let tex = w.export_tikz(&[-6., 4., 6., -4.], &names, &kinds, true, true);
+    assert!(tex.contains("\\begin{tikzpicture}"));
+    assert!(tex.contains("\\end{document}"));
+    assert!(tex.contains("circle"));
+    assert!(tex.contains("magenta"));
+}
+#[test]
+fn axis_intersections() {
+    let mut w = World::default();
+    w.set_node_meta(
+        "A,B,l,s1,s2,c,F1,F2,P,E",
+        "point,point,line,segment,segment,circleRadius,point,point,point,ellipse",
+    );
+    assert!(w.compile(0, "f(x)=x^2-1") >= 0);
+    assert!(w.compile(1, "x^2+y^2=9") >= 0);
+    assert!(w.compile(2, "Curve(2*cos(t), 2*sin(t), t, 0, 2*pi)") >= 0);
+    assert!(w.compile(3, "Polar(2, 0, 2*pi)") >= 0);
+
+    // 0: A(-2, 2), 1: B(2, -2) -> line y=-x hits both axes at (0,0)
+    // 2: l(A, B), 3: s1(-1,1)->(1,-1) hits xAxis at (0,0), 4: s2(1,2)->(3,4) misses xAxis
+    // 5: c center (0, 1), r=sqrt(2) -> hits xAxis at (±1, 0), hits yAxis at (0, 1±sqrt(2))
+    // 6-8: F1(-3,0), F2(3,0), P(0,4), 9: ellipse x^2/25 + y^2/16 = 1 -> xAxis (±5,0), yAxis (0,±4)
+    assert!(w.define(10, "axisCross", &[2., 0., 0.], 1)); // line × xAxis
+    assert!(w.define(11, "axisCross", &[2., 1., 0.], 1)); // line × yAxis
+    assert!(w.define(12, "axisCross", &[3., 0., 0.], 1)); // crossing segment × xAxis
+    assert!(w.define(13, "axisCross", &[4., 0., 0.], 1)); // non-crossing segment × xAxis
+    assert!(w.define(14, "axisCross", &[5., 0., 0.], 1)); // circle × xAxis [0]
+    assert!(w.define(15, "axisCross", &[5., 0., 1.], 1)); // circle × xAxis [1]
+    assert!(w.define(16, "axisCross", &[5., 1., 0.], 1)); // circle × yAxis [0]
+    assert!(w.define(17, "axisCross", &[5., 1., 1.], 1)); // circle × yAxis [1]
+    assert!(w.define(18, "axisCross", &[9., 0., 0.], 1)); // ellipse × xAxis [0]
+    assert!(w.define(19, "axisCross", &[9., 0., 1.], 1)); // ellipse × xAxis [1]
+    assert!(w.define(20, "axisCross", &[9., 1., 0.], 1)); // ellipse × yAxis [0]
+    assert!(w.define(21, "axisCross", &[9., 1., 1.], 1)); // ellipse × yAxis [1]
+    assert!(w.define(22, "curveAxis", &[0., 1., 0.], 0)); // f(x)=x^2-1 × yAxis -> (0,-1)
+    assert!(w.define(23, "curveAxis", &[0., 0., 1.], 0)); // f(x)=x^2-1 × xAxis -> (1,0)
+    assert!(w.define(24, "curveAxis", &[1., 0., -2.8], 0)); // implicit circle × xAxis -> (-3,0)
+    assert!(w.define(25, "curveAxis", &[1., 1., 2.8], 0)); // implicit circle × yAxis -> (0,3)
+    assert!(w.define(26, "curveAxis", &[2., 0., 0.1], 0)); // parametric circle × xAxis -> (2,0)
+    assert!(w.define(27, "curveAxis", &[3., 1., 1.5], 0)); // polar circle × yAxis -> (0,2)
+    assert!(w.define(9, "ellipse", &[6., 7., 8.], 3));
+
+    let data = vec![
+        1., 1., 0.,
+        1., -2., 2., 0.,           // 0: A
+        1., 2., -2., 0.,           // 1: B
+        3., 0., 1., 0.,            // 2: l
+        2., 0., 1., 0.,            // 3: s1
+        1., 1., 2., 0.,            // 4 (temp replaced below)
+        11., 0., 2f64.sqrt(), 0.,  // 5 (temp replaced below)
+        1., -3., 0., 0.,           // 6: F1
+        1., 3., 0., 0.,            // 7: F2
+        1., 0., 4., 0.,            // 8: P
+        12., 0., 0., 0.,           // 9: ellipse
+        12., 0., 0., 0.,           // 10
+        12., 0., 0., 0.,           // 11
+        12., 0., 0., 0.,           // 12
+        12., 0., 0., 0.,           // 13
+        12., 0., 0., 0.,           // 14
+        12., 0., 0., 0.,           // 15
+        12., 0., 0., 0.,           // 16
+        12., 0., 0., 0.,           // 17
+        12., 0., 0., 0.,           // 18
+        12., 0., 0., 0.,           // 19
+        12., 0., 0., 0.,           // 20
+        12., 0., 0., 0.,           // 21
+        12., 0., 0., 0.,           // 22
+        12., 0., 0., 0.,           // 23
+        12., 0., 0., 0.,           // 24
+        12., 0., 0., 0.,           // 25
+        12., 0., 0., 0.,           // 26
+        12., 0., 0., 0.,           // 27
+    ];
+    let mut d = data;
+    assert!(w.define_expr(4, "exprLine", "0\n1\n5", &[], 0)); // y = 5
+    // Use node 4 as a horizontal segment above xAxis via exprLine (Wait: line y=5 hits yAxis at (0,5), never hits xAxis!)
+    d[3 + 4 * 4] = 12.;
+    d[3 + 4 * 4 + 1] = 0.;
+    d[3 + 4 * 4 + 2] = 0.;
+    // Use node 5 as exprCircle centered at (0, 1) with radius sqrt(2)
+    assert!(w.define_expr(5, "exprCircle", "0\n1\nsqrt(2)", &[], 0));
+    d[3 + 5 * 4] = 12.;
+    d[3 + 5 * 4 + 1] = 0.;
+    d[3 + 5 * 4 + 2] = 0.;
+    w.batch(&d);
+
+    near(w.value(10).row()[1], 0.);
+    near(w.value(10).row()[2], 0.);
+    near(w.value(11).row()[1], 0.);
+    near(w.value(11).row()[2], 0.);
+    near(w.value(12).row()[1], 0.);
+    near(w.value(12).row()[2], 0.);
+    assert_eq!(w.value(13).row()[0], 1.); // y=5 does not intersect xAxis
+
+    near(w.value(14).row()[1], -1.);
+    near(w.value(14).row()[2], 0.);
+    near(w.value(15).row()[1], 1.);
+    near(w.value(15).row()[2], 0.);
+    near(w.value(16).row()[1], 0.);
+    near(w.value(16).row()[2], 1. - 2f64.sqrt());
+    near(w.value(17).row()[1], 0.);
+    near(w.value(17).row()[2], 1. + 2f64.sqrt());
+
+    near(w.value(18).row()[1], -5.);
+    near(w.value(19).row()[1], 5.);
+    near(w.value(20).row()[2], -4.);
+    near(w.value(21).row()[2], 4.);
+
+    near(w.value(22).row()[1], 0.);
+    near(w.value(22).row()[2], -1.);
+    near(w.value(23).row()[1], 1.);
+    near(w.value(23).row()[2], 0.);
+    near(w.value(24).row()[1], -3.);
+    near(w.value(24).row()[2], 0.);
+    near(w.value(25).row()[1], 0.);
+    near(w.value(25).row()[2], 3.);
+    near(w.value(26).row()[1], 2.);
+    near(w.value(26).row()[2], 0.);
+    near(w.value(27).row()[1], 0.);
+    near(w.value(27).row()[2], 2.);
+
+    // Check axis_crossings seed counts
+    assert_eq!(w.axis_crossings(0, 0, -5., 5.).len(), 2);
+    assert_eq!(w.axis_crossings(0, 1, -5., 5.), vec![0.]);
+    assert_eq!(w.axis_crossings(1, 0, -5., 5.).len(), 2);
+    assert_eq!(w.axis_crossings(1, 1, -5., 5.).len(), 2);
+    assert!(w.axis_crossings(2, 0, -5., 5.).len() >= 2);
+    assert!(w.axis_crossings(3, 1, -5., 5.).len() >= 2);
+
+    // Check command parser for axis intersections
+    let kinds: Vec<String> = [
+        "point",
+        "point",
+        "line",
+        "segment",
+        "exprLine",
+        "exprCircle",
+        "point",
+        "point",
+        "point",
+        "ellipse",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let curves = vec!["f".to_owned(), "eq".to_owned(), "p1".to_owned(), "p2".to_owned()];
+    let p = |s: &str| command::parse_command(s, &w, &kinds, &curves);
+    assert!(p("Intersect(f, xAxis)").contains("\"action\":\"intersectAxisCurve\",\"curve\":0,\"axis\":0"));
+    assert!(p("Intersect(f, yAxis)").contains("\"action\":\"intersectAxisCurve\",\"curve\":0,\"axis\":1"));
+    assert!(p("交点(c, x轴)").contains("\"axisCross\",5,0,0"));
+    assert!(p("交点(c, x轴)").contains("\"axisCross\",5,0,1"));
+    assert!(p("Intersect(l, yAxis)").contains("\"axisCross\",2,1,0"));
+    assert!(p("Intersect(xAxis, yAxis)").contains("\"point\",0,0"));
+    assert!(p("Intersect(xAxis, xAxis)").contains("\"ok\":false"));
+}

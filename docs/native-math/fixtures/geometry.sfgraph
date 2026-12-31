@@ -1,0 +1,55 @@
+{
+  "format": "sfgraph",
+  "version": 1,
+  "mode": "graphing",
+  "axes": true,
+  "box": [
+    -6,
+    4,
+    6,
+    -4
+  ],
+  "params": {
+    "a": 1,
+    "b": 1,
+    "c": 0,
+    "d": 1,
+    "k": 1,
+    "m": 1,
+    "n": 1,
+    "r": 1
+  },
+  "nodes": [
+    [
+      "point",
+      0,
+      0
+    ],
+    [
+      "point",
+      4,
+      0
+    ],
+    [
+      "segment",
+      0,
+      1
+    ],
+    [
+      "midpoint",
+      0,
+      1
+    ],
+    [
+      "parallel",
+      2,
+      3
+    ],
+    [
+      "perpendicular",
+      2,
+      3
+    ]
+  ],
+  "curves": []
+}

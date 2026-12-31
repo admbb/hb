@@ -1,0 +1,800 @@
+mod analysis;
+pub mod command;
+mod conic;
+mod export;
+mod expr;
+mod geometry;
+mod inequality;
+mod locus;
+pub mod naming;
+pub mod scene;
+mod symbolic;
+pub use expr::Expr;
+use expr::GeoEnv;
+use geometry::{Path, Spec};
+pub use scene::{MAX_CURVES, MAX_NODES, MAX_PARAMS};
+use std::f64::consts::TAU;
+use std::ops::{Add, Mul, Sub};
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct P(f64, f64);
+impl Add for P {
+    type Output = P;
+    fn add(self, b: P) -> P {
+        P(self.0 + b.0, self.1 + b.1)
+    }
+}
+impl Sub for P {
+    type Output = P;
+    fn sub(self, b: P) -> P {
+        P(self.0 - b.0, self.1 - b.1)
+    }
+}
+impl Mul<f64> for P {
+    type Output = P;
+    fn mul(self, k: f64) -> P {
+        P(self.0 * k, self.1 * k)
+    }
+}
+impl P {
+    fn dot(self, b: P) -> f64 {
+        self.0 * b.0 + self.1 * b.1
+    }
+    fn normal(self) -> P {
+        P(-self.1, self.0)
+    }
+    fn len(self) -> f64 {
+        self.0.hypot(self.1)
+    }
+}
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Pt(P),
+    Line(P, P, bool),
+    Circle(P, f64),
+    Bad(u8),
+}
+use Shape::*;
+const NONE: Shape = Bad(1);
+const MULTIPLE: Shape = Bad(2);
+const DEGENERATE: Shape = Bad(3);
+fn point(p: P) -> Shape {
+    if p.0.is_finite() && p.1.is_finite() {
+        Pt(p)
+    } else {
+        Bad(4)
+    }
+}
+fn line(a: P, b: P, seg: bool) -> Shape {
+    if !a.valid() || !b.valid() || (a - b).len() < 1e-12 {
+        DEGENERATE
+    } else {
+        Line(a, b - a, seg)
+    }
+}
+fn circle(a: P, r: f64) -> Shape {
+    if !a.valid() || !r.is_finite() || r <= 1e-12 {
+        DEGENERATE
+    } else {
+        Circle(a, r)
+    }
+}
+fn at(s: Shape, t: f64) -> Shape {
+    match s {
+        Line(a, d, seg) => point(a + d * if seg { t.clamp(0., 1.) } else { t }),
+        Circle(c, r) => point(c + P((TAU * t).cos(), (TAU * t).sin()) * r),
+        _ => NONE,
+    }
+}
+fn intersect(a: Shape, b: Shape, second: bool) -> Shape {
+    let pair = |base: P, dir: P, h2: f64, r: f64| {
+        let eps = 1e-12 * r * r;
+        if h2 < -eps || second && h2 <= eps {
+            NONE
+        } else if h2 <= eps {
+            point(base)
+        } else {
+            point(base + dir * (if second { -1. } else { 1. } * h2.sqrt()))
+        }
+    };
+    let inside = |bounded: bool, t: f64| !bounded || (-1e-10..=1. + 1e-10).contains(&t);
+    match (a, b) {
+        (Line(p, d, s), Line(q, e, t)) => {
+            let det = d.normal().dot(e);
+            let v = q - p;
+            if det.abs() <= 1e-12 * d.len() * e.len() {
+                return if d.normal().dot(v).abs() <= 1e-12 * d.len() {
+                    MULTIPLE
+                } else {
+                    NONE
+                };
+            }
+            let u = v.normal().dot(e) / det;
+            if !second && inside(s, u) && inside(t, v.normal().dot(d) / det) {
+                point(p + d * u)
+            } else {
+                NONE
+            }
+        }
+        (Line(p, d, s), Circle(c, r)) | (Circle(c, r), Line(p, d, s)) => {
+            let unit = d * (1. / d.len());
+            let base = p + unit * (c - p).dot(unit);
+            let v = base - c;
+            let h = pair(base, unit, r * r - v.dot(v), r);
+            if let Pt(z) = h {
+                if !inside(s, (z - p).dot(d) / d.dot(d)) {
+                    return NONE;
+                }
+            }
+            h
+        }
+        (Circle(p, r), Circle(q, s)) => {
+            let d = (q - p).len();
+            if d <= 1e-12 {
+                return if (r - s).abs() < 1e-12 {
+                    MULTIPLE
+                } else {
+                    NONE
+                };
+            }
+            let u = (q - p) * (1. / d);
+            let t = (r * r - s * s + d * d) / (2. * d);
+            pair(p + u * t, u.normal() * -1., r * r - t * t, r)
+        }
+        _ => NONE,
+    }
+}
+impl Shape {
+    fn row(self) -> [f64; 5] {
+        let n = f64::NAN;
+        match self {
+            Pt(P(x, y)) => [0., x, y, n, n],
+            Line(P(x, y), P(u, v), _) => [0., x, y, x + u, y + v],
+            Circle(P(x, y), r) => [0., x, y, r, n],
+            Bad(k) => [k as f64, n, n, n, n],
+        }
+    }
+}
+#[derive(Clone)]
+pub struct World {
+    formulas: Vec<Option<Expr>>,
+    inputs: Vec<[f64; 4]>,
+    values: Vec<Shape>,
+    param_names: Vec<String>,
+    param_values: Vec<f64>,
+    param_dirty: Vec<bool>,
+    node_names: Vec<String>,
+    scalar_nodes: Vec<bool>,
+    node_exprs: Vec<Vec<Expr>>,
+    angle_deg: bool,
+    specs: Vec<Spec>,
+    paths: Vec<Path>,
+    metrics: Vec<f64>,
+    trace: Option<(usize, P)>,
+    pub changed: Vec<usize>,
+}
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            formulas: Vec::new(),
+            inputs: Vec::new(),
+            values: Vec::new(),
+            param_names: ["a", "b", "c", "d", "k", "m", "n", "r"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            param_values: vec![1., 1., 0., 1., 1., 1., 1., 1.],
+            param_dirty: vec![false; 8],
+            node_names: Vec::new(),
+            scalar_nodes: Vec::new(),
+            node_exprs: Vec::new(),
+            angle_deg: false,
+            specs: Vec::new(),
+            paths: Vec::new(),
+            metrics: Vec::new(),
+            trace: None,
+            changed: Vec::new(),
+        }
+    }
+}
+impl World {
+    pub fn set_param(&mut self, name: &str, value: f64) -> i32 {
+        if !value.is_finite() {
+            return -1;
+        }
+        let norm = naming::normalize_greek(&name.trim().to_ascii_lowercase());
+        if !naming::is_valid_label(&norm) {
+            return -1;
+        }
+        let idx = if let Some(pos) = self.param_names.iter().position(|n| n == &norm) {
+            pos
+        } else {
+            if self.param_names.len() >= MAX_PARAMS {
+                return -1;
+            }
+            let pos = self.param_names.len();
+            self.param_names.push(norm);
+            self.param_values.push(value);
+            self.param_dirty.push(true);
+            return pos as i32;
+        };
+        if self.param_values[idx] != value {
+            self.param_values[idx] = value;
+            self.param_dirty[idx] = true;
+        }
+        idx as i32
+    }
+    pub fn get_param(&self, name: &str) -> f64 {
+        let norm = naming::normalize_greek(&name.trim().to_ascii_lowercase());
+        self.param_names
+            .iter()
+            .position(|n| n == &norm)
+            .map_or(f64::NAN, |i| self.param_values[i])
+    }
+    pub fn param_names_csv(&self) -> String {
+        self.param_names.join(",")
+    }
+    pub fn curve_params_csv(&self, i: usize) -> String {
+        self.expr(i).map_or_else(String::new, |e| {
+            e.param_indices
+                .iter()
+                .filter_map(|&pi| self.param_names.get(pi).map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+    }
+    pub fn curve_deps(&self, i: usize) -> Vec<u32> {
+        self.expr(i).map_or_else(Vec::new, |e| {
+            e.curve_deps.iter().map(|&d| d as u32).collect()
+        })
+    }
+    pub fn curve_name(&self, i: usize) -> String {
+        self.expr(i).map_or_else(String::new, |e| e.name.clone())
+    }
+    pub fn set_angle_unit(&mut self, deg: bool) {
+        if self.angle_deg != deg {
+            self.angle_deg = deg;
+            self.inputs.clear();
+        }
+    }
+    pub fn angle_unit(&self) -> bool {
+        self.angle_deg
+    }
+    pub fn symbolic_derivative(&self, i: usize, order: usize) -> String {
+        let Some(expr) = self.expr(i) else {
+            return String::new();
+        };
+        if expr.kind != 0 {
+            return String::new();
+        }
+        let tree = if self.angle_deg {
+            let Some(d1) = symbolic::differentiate(expr.tree(), true).map(symbolic::simplify) else {
+                return String::new();
+            };
+            if order == 2 {
+                let Some(d2) = symbolic::differentiate(&d1, true).map(symbolic::simplify) else {
+                    return String::new();
+                };
+                d2
+            } else {
+                d1
+            }
+        } else if order == 2 {
+            let Some(d2) = &expr.symbolic_d2 else {
+                return String::new();
+            };
+            (**d2).clone()
+        } else {
+            let Some(d1) = &expr.symbolic_d1 else {
+                return String::new();
+            };
+            (**d1).clone()
+        };
+        symbolic::format_tree(&tree, &self.param_names, &self.node_names)
+    }
+    pub fn format_equation(&self, i: usize, form: usize) -> String {
+        match self.value(i) {
+            Circle(c, r) => symbolic::format_circle_eq(c.0, c.1, r, form != 0),
+            Line(p, d, _) => symbolic::format_line_eq(p, d, form != 0),
+            _ => self
+                .paths
+                .get(i)
+                .map_or_else(String::new, symbolic::format_conic_eq),
+        }
+    }
+    pub fn fill_region(&self, i: usize, b: &[f64], scale: f64) -> Vec<f64> {
+        let Some(expr) = self.expr(i) else {
+            return vec![];
+        };
+        let Some(ineq) = &expr.ineq else {
+            return vec![];
+        };
+        if b.len() != 4 || scale <= 0. {
+            return vec![];
+        }
+        let geo = self.geo_env();
+        ineq.sample_fill(&self.param_values, Some(&geo), self.angle_deg, b, scale)
+    }
+    pub fn curve_strict(&self, i: usize) -> bool {
+        self.expr(i)
+            .and_then(|e| e.ineq.as_ref())
+            .is_some_and(|iq| iq.all_strict())
+    }
+    pub fn value_table(&self, i: usize, start: f64, end: f64, step: f64) -> Vec<f64> {
+        if !(start.is_finite() && end.is_finite() && step.is_finite()) || step <= 0. || end < start
+        {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        let mut k = 0usize;
+        while k <= 200 {
+            let x = start + step * k as f64;
+            if x > end + step * 1e-6 {
+                break;
+            }
+            out.push(x);
+            out.push(self.eval(i, x));
+            k += 1;
+        }
+        out
+    }
+    fn geo_env(&self) -> GeoEnv<'_> {
+        GeoEnv {
+            values: &self.values,
+            metrics: &self.metrics,
+            paths: &self.paths,
+        }
+    }
+    pub fn set_node_meta(&mut self, names_csv: &str, kinds_csv: &str) {
+        self.node_names = if names_csv.is_empty() {
+            Vec::new()
+        } else {
+            names_csv.split(',').map(str::to_owned).collect()
+        };
+        self.scalar_nodes = if kinds_csv.is_empty() {
+            Vec::new()
+        } else {
+            kinds_csv
+                .split(',')
+                .map(|k| {
+                    matches!(
+                        k,
+                        "exprScalar"
+                            | "distance"
+                            | "measureArea"
+                            | "slopeMark"
+                            | "area"
+                            | "dynArea"
+                            | "areaBetween"
+                            | "conicEccentricity"
+                    )
+                })
+                .collect()
+        };
+    }
+    pub fn curve_node_deps(&self, i: usize) -> Vec<u32> {
+        self.expr(i).map_or_else(Vec::new, |e| {
+            e.node_deps.iter().map(|&d| d as u32).collect()
+        })
+    }
+    pub fn define_expr(
+        &mut self,
+        i: usize,
+        kind: &str,
+        exprs_sep: &str,
+        refs: &[f64],
+        count: usize,
+    ) -> bool {
+        if !self.define(i, kind, refs, count) {
+            return false;
+        }
+        let prev_len = self.param_names.len();
+        let mut compiled = Vec::new();
+        for part in exprs_sep.split('\n') {
+            let Ok(e) = Expr::compile_full(
+                part,
+                &self.formulas,
+                &mut self.param_names,
+                &self.node_names,
+                &self.scalar_nodes,
+            ) else {
+                self.param_names.truncate(prev_len);
+                return false;
+            };
+            if e.node_deps.iter().any(|&ni| ni >= i) {
+                self.param_names.truncate(prev_len);
+                return false;
+            }
+            compiled.push(e);
+        }
+        if self.param_values.len() < self.param_names.len() {
+            self.param_values.resize(self.param_names.len(), 1.);
+            self.param_dirty.resize(self.param_names.len(), false);
+        }
+        if self.node_exprs.len() <= i {
+            self.node_exprs.resize_with(i + 1, Vec::new);
+        }
+        self.node_exprs[i] = compiled;
+        true
+    }
+    pub fn node_expr_params(&self, i: usize) -> String {
+        let Some(list) = self.node_exprs.get(i) else {
+            return String::new();
+        };
+        let mut out: Vec<&str> = Vec::new();
+        for e in list {
+            for &pi in &e.param_indices {
+                if let Some(nm) = self.param_names.get(pi) {
+                    if !out.contains(&nm.as_str()) {
+                        out.push(nm.as_str());
+                    }
+                }
+            }
+        }
+        out.join(",")
+    }
+    pub fn node_expr_node_deps(&self, i: usize) -> Vec<u32> {
+        let Some(list) = self.node_exprs.get(i) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for e in list {
+            for &ni in &e.node_deps {
+                let u = ni as u32;
+                if !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+        }
+        out
+    }
+    pub fn node_expr_curve_deps(&self, i: usize) -> Vec<u32> {
+        let Some(list) = self.node_exprs.get(i) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for e in list {
+            for &ci in &e.curve_deps {
+                let u = ci as u32;
+                if !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+        }
+        out
+    }
+    pub fn compile(&mut self, i: usize, s: &str) -> i32 {
+        if i >= MAX_CURVES {
+            return -1;
+        }
+        if self.formulas.len() <= i {
+            self.formulas.resize_with(i + 1, || None);
+        }
+        let prev_len = self.param_names.len();
+        let compiled = Expr::compile_full(
+            s,
+            &self.formulas[..i],
+            &mut self.param_names,
+            &self.node_names,
+            &self.scalar_nodes,
+        );
+        match compiled {
+            Ok(expr) => {
+                if self.param_values.len() < self.param_names.len() {
+                    self.param_values.resize(self.param_names.len(), 1.);
+                    self.param_dirty.resize(self.param_names.len(), false);
+                }
+                let args = expr.args as i32;
+                self.formulas[i] = Some(expr);
+                self.inputs.clear();
+                args
+            }
+            Err(_) => {
+                self.param_names.truncate(prev_len);
+                self.formulas[i] = None;
+                self.inputs.clear();
+                -1
+            }
+        }
+    }
+    fn expr(&self, i: usize) -> Option<&Expr> {
+        self.formulas.get(i)?.as_ref()
+    }
+    pub fn eval(&self, i: usize, x: f64) -> f64 {
+        let geo = self.geo_env();
+        self.expr(i).map_or(f64::NAN, |f| {
+            f.value_full(x, 0., &self.param_values, Some(&geo), self.angle_deg)
+        })
+    }
+    pub fn sample(&self, i: usize, l: f64, r: f64, sx: f64, sy: f64) -> Vec<f64> {
+        let geo = self.geo_env();
+        self.expr(i).map_or_else(Vec::new, |f| {
+            Expr::adaptive(
+                |x| f.value_full(x, 0., &self.param_values, Some(&geo), self.angle_deg),
+                l,
+                r,
+                sx,
+                sy,
+            )
+        })
+    }
+    fn value(&self, i: usize) -> Shape {
+        self.values.get(i).copied().unwrap_or(NONE)
+    }
+    pub fn old_parallel_ratio(&self, i: usize, t: f64) -> f64 {
+        // Old importer interpolates towards the ideal point as if finite, then projects.
+        match self.value(i) {
+            Line(p, u, _) => t * (1. - p.dot(u)),
+            _ => t,
+        }
+    }
+    pub fn crossing(&self, i: usize, j: usize, branch: bool) -> Vec<f64> {
+        self.cross(i, j, usize::from(branch)).row().to_vec()
+    }
+    pub fn crossing_index(&self, i: usize, j: usize, branch: usize) -> Vec<f64> {
+        self.cross(i, j, branch).row().to_vec()
+    }
+    pub fn axis_crossing(&self, i: usize, axis: usize, branch: usize) -> Vec<f64> {
+        self.axis_cross_shape(i, axis, branch).row().to_vec()
+    }
+    pub fn export_tikz(
+        &self,
+        b: &[f64],
+        names: &[String],
+        kinds: &[String],
+        axes: bool,
+        grid: bool,
+    ) -> String {
+        export::export_tikz(self, b, names, kinds, axes, grid)
+    }
+    pub fn project(&self, i: usize, curve: bool, x: f64, y: f64, span: f64) -> Vec<f64> {
+        if curve {
+            self.curve_project(i, P(x, y), span)
+        } else {
+            self.projection(i, -1., x, y)
+        }
+    }
+    fn cross(&self, i: usize, j: usize, branch: usize) -> Shape {
+        let a = self.value(i);
+        let b = self.value(j);
+        let empty = Path::Empty;
+        let pa = self.paths.get(i).unwrap_or(&empty);
+        let pb = self.paths.get(j).unwrap_or(&empty);
+        let is_ext = |p: &Path| matches!(p, Path::Arc(..) | Path::Focus(..) | Path::Five(..));
+        if !is_ext(pa) && !is_ext(pb) {
+            if branch >= 2 {
+                return NONE;
+            }
+            let q = intersect(a, b, branch != 0);
+            if let Pt(p) = q {
+                if !self.bounded(i, p) || !self.bounded(j, p) {
+                    return NONE;
+                }
+            }
+            return q;
+        }
+        let qa = conic::conic_matrix(a, pa);
+        let qb = conic::conic_matrix(b, pb);
+        let pts: Vec<P> = match (a, b, qa, qb) {
+            (Line(p, d, s), _, _, Some(q)) => conic::intersect_line_conic(p, d, &q)
+                .into_iter()
+                .filter(|&pt| {
+                    let t = (pt - p).dot(d) / d.dot(d);
+                    (!s || (-1e-10..=1. + 1e-10).contains(&t))
+                        && self.bounded(i, pt)
+                        && conic::path_contains(pb, pt)
+                })
+                .collect(),
+            (_, Line(p, d, s), Some(q), _) => conic::intersect_line_conic(p, d, &q)
+                .into_iter()
+                .filter(|&pt| {
+                    let t = (pt - p).dot(d) / d.dot(d);
+                    (!s || (-1e-10..=1. + 1e-10).contains(&t))
+                        && self.bounded(j, pt)
+                        && conic::path_contains(pa, pt)
+                })
+                .collect(),
+            (_, _, Some(q1), Some(q2)) => conic::intersect_conic_conic(&q1, &q2)
+                .into_iter()
+                .filter(|&pt| conic::path_contains(pa, pt) && conic::path_contains(pb, pt))
+                .collect(),
+            _ => return NONE,
+        };
+        pts.get(branch).copied().map_or(NONE, point)
+    }
+    pub fn metric(&self, i: usize) -> f64 {
+        self.metrics.get(i).copied().unwrap_or(f64::NAN)
+    }
+    pub fn extras(&mut self, p: &[f64]) {
+        if p.len() == 5 && p.iter().all(|x| x.is_finite()) {
+            for (j, &x) in p.iter().enumerate() {
+                if self.param_values[j + 3] != x {
+                    self.param_values[j + 3] = x;
+                    self.param_dirty[j + 3] = true;
+                }
+            }
+        }
+    }
+    // Topological input order is checked before any mutation. Only dirty descendants evaluate.
+    pub fn batch(&mut self, data: &[f64]) -> Vec<f64> {
+        self.batch_motion(data, None)
+    }
+    // During phase-only previews the driver's entire locus is invariant.
+    // Scratch sampling skips all loci to avoid recursively resampling earlier paths.
+    fn batch_motion(&mut self, data: &[f64], driver: Option<usize>) -> Vec<f64> {
+        if data.len() < 3
+            || (data.len() - 3) % 4 != 0
+            || (data.len() - 3) / 4 > MAX_NODES
+            || !data.iter().all(|x| x.is_finite())
+        {
+            return vec![];
+        }
+        let rows = data[3..].chunks_exact(4);
+        for (i, row) in rows.clone().enumerate() {
+            let count = match row[0] as usize {
+                0 | 1 | 10 | 12 => 0,
+                2..=8 => 2,
+                9 | 11 => 1,
+                _ => return vec![],
+            };
+            if row[1..1 + count]
+                .iter()
+                .any(|x| *x < 0. || x.fract() != 0. || *x >= i as f64)
+            {
+                return vec![];
+            }
+        }
+        for j in 0..3 {
+            if self.param_values[j] != data[j] {
+                self.param_values[j] = data[j];
+                self.param_dirty[j] = true;
+            }
+        }
+        let dirty_params = std::mem::replace(&mut self.param_dirty, vec![false; self.param_names.len()]);
+        let any_param_dirty = dirty_params.iter().any(|&d| d);
+        let expr_dirty = |expr: &Expr, dirty_nodes: &[bool]| -> bool {
+            (any_param_dirty
+                && expr
+                    .param_indices
+                    .iter()
+                    .any(|&pi| dirty_params.get(pi).copied().unwrap_or(false)))
+                || expr
+                    .node_deps
+                    .iter()
+                    .any(|&ni| dirty_nodes.get(ni).copied().unwrap_or(false))
+        };
+        self.changed.clear();
+        let n = rows.len();
+        let mut dirty = vec![false; n];
+        self.values.resize(n, NONE);
+        self.paths.resize(n, Path::Empty);
+        self.metrics.resize(n, f64::NAN);
+        self.inputs.truncate(n);
+        let mut result = Vec::new();
+        for (i, r) in rows.enumerate() {
+            let row: [f64; 4] = r.try_into().unwrap();
+            let [op, x, y, z] = row;
+            let (a, b) = (x as usize, y as usize);
+            if op == 0. {
+                self.values[i] = Bad(5)
+            }
+            let needs = self.inputs.get(i) != Some(&row)
+                || match op as usize {
+                    2..=8 => dirty[a] || dirty[b],
+                    9 | 11 => dirty[a],
+                    12 => {
+                        self.specs.get(i).is_some_and(|s| {
+                            if s.kind == "locus" {
+                                if driver.is_some_and(|j| j == usize::MAX || s.refs.get(1) == Some(&(j as f64))) {
+                                    return false;
+                                }
+                                return any_param_dirty || dirty[..i].iter().any(|&d| d);
+                            }
+                            s.refs[..s.count].iter().any(|&j| dirty[j as usize])
+                                || {
+                                    let slots: &[usize] = match s.kind.as_str() {
+                                        "cross" | "areaBetween" => &[0, 1],
+                                        "meet" => &[1],
+                                        "root" | "extreme" | "deriv" | "tangent" | "area"
+                                        | "dynTangent" | "dynArea" | "curveAxis" => &[0],
+                                        _ => &[],
+                                    };
+                                    slots.iter().any(|j| {
+                                        s.refs
+                                            .get(*j)
+                                            .and_then(|v| self.expr(*v as usize))
+                                            .is_some_and(|e| expr_dirty(e, &dirty))
+                                    })
+                                }
+                        }) || self
+                            .node_exprs
+                            .get(i)
+                            .is_some_and(|list| list.iter().any(|e| expr_dirty(e, &dirty)))
+                    }
+                    10 => self.expr(a).is_some_and(|e| expr_dirty(e, &dirty)),
+                    _ => false,
+                };
+            if i == self.inputs.len() {
+                self.inputs.push(row)
+            } else {
+                self.inputs[i] = row
+            }
+            if !needs || op == 0. {
+                continue;
+            }
+            dirty[i] = true;
+            self.changed.push(i);
+            self.paths[i] = Path::Empty;
+            self.metrics[i] = f64::NAN;
+            let v = match (op as usize, self.value(a), self.value(b)) {
+                (1, _, _) => point(P(x, y)),
+                (2 | 3, Pt(p), Pt(q)) => line(p, q, op == 2.),
+                (4, Pt(p), Pt(q)) => circle(p, (p - q).len()),
+                (5, Pt(p), Pt(q)) => point((p + q) * 0.5),
+                (6 | 7, Line(_, d, _), Pt(p)) => {
+                    // v1 uses the opposite direction for a parallel's ideal second point.
+                    let u = d * (1. / d.len());
+                    if op == 6. {
+                        Line(p, u * (-1.), false)
+                    } else {
+                        let foot = u * u.dot(p);
+                        Line(foot + u.normal() * 2., u.normal() * (-1.), false)
+                    }
+                }
+                (8, _, _) => self.cross(a, b, z.round().max(0.) as usize),
+                (9, _, _) => self.on(a, y, z),
+                (10, _, _) => {
+                    let geo = self.geo_env();
+                    self.expr(a).map_or(NONE, |f| {
+                        point(f.xy_full(y, &self.param_values, Some(&geo), self.angle_deg))
+                    })
+                }
+                (11, Pt(p), _) => circle(p, y),
+                (12, _, _) => self.extended(i),
+                _ => NONE,
+            };
+            if let Line(_, d, _) = v {
+                self.metrics[i] = if op == 2. { d.len() } else { d.1 / d.0 };
+            }
+            self.values[i] = v;
+            result.push(i as f64);
+            result.extend(v.row())
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests;
+impl World {
+    pub fn clear_trace(&mut self) {
+        self.trace = None
+    }
+    pub fn trace(&mut self, i: usize, scale: f64) -> Vec<f64> {
+        let Pt(q) = self.value(i) else {
+            self.trace = None;
+            return vec![];
+        };
+        if let Some((last, p)) = self.trace {
+            let dist = (q - p).len() * scale;
+            if last == i && dist < 0.35 {
+                return vec![];
+            }
+            self.trace = Some((i, q));
+            if last == i && dist < 180. {
+                return vec![p.0, p.1, q.0, q.1];
+            }
+        } else {
+            self.trace = Some((i, q))
+        }
+        vec![]
+    }
+    pub fn equation(&self, i: usize) -> Vec<f64> {
+        if let Line(p, d, _) = self.value(i) {
+            let n = d.normal() * (1. / d.len());
+            vec![-p.dot(n), n.0, n.1]
+        } else {
+            vec![f64::NAN; 3]
+        }
+    }
+}
+pub mod board;

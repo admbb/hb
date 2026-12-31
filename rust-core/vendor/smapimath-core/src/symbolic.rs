@@ -1,0 +1,772 @@
+use super::{
+    expr::Tree,
+    geometry::Path,
+    P,
+};
+use std::f64::consts::PI;
+
+fn num(v: f64) -> Tree {
+    Tree::Num(v)
+}
+fn add(a: Tree, b: Tree) -> Tree {
+    Tree::Op(b'+', Box::new(a), Box::new(b))
+}
+fn sub(a: Tree, b: Tree) -> Tree {
+    Tree::Op(b'-', Box::new(a), Box::new(b))
+}
+fn mul(a: Tree, b: Tree) -> Tree {
+    Tree::Op(b'*', Box::new(a), Box::new(b))
+}
+fn div(a: Tree, b: Tree) -> Tree {
+    Tree::Op(b'/', Box::new(a), Box::new(b))
+}
+fn pow(a: Tree, b: Tree) -> Tree {
+    Tree::Op(b'^', Box::new(a), Box::new(b))
+}
+fn neg(a: Tree) -> Tree {
+    Tree::Call("-".into(), vec![a])
+}
+fn call1(name: &str, a: Tree) -> Tree {
+    Tree::Call(name.into(), vec![a])
+}
+
+fn contains_x(t: &Tree) -> bool {
+    match t {
+        Tree::VarX => true,
+        Tree::Num(_) | Tree::VarY | Tree::Param(_) | Tree::Geo(_) => false,
+        Tree::Op(_, a, b) => contains_x(a) || contains_x(b),
+        Tree::Call(_, v) | Tree::Compare(_, v) => v.iter().any(contains_x),
+        Tree::Ref(_, arg, _) => contains_x(arg),
+    }
+}
+
+fn subst_x(t: &Tree, replacement: &Tree) -> Tree {
+    match t {
+        Tree::VarX => replacement.clone(),
+        Tree::Op(op, a, b) => Tree::Op(
+            *op,
+            Box::new(subst_x(a, replacement)),
+            Box::new(subst_x(b, replacement)),
+        ),
+        Tree::Call(name, args) => Tree::Call(
+            name.clone(),
+            args.iter().map(|a| subst_x(a, replacement)).collect(),
+        ),
+        Tree::Compare(ops, args) => Tree::Compare(
+            ops.clone(),
+            args.iter().map(|a| subst_x(a, replacement)).collect(),
+        ),
+        Tree::Ref(inner, arg, k) => Tree::Ref(
+            inner.clone(),
+            Box::new(subst_x(arg, replacement)),
+            *k,
+        ),
+        other => other.clone(),
+    }
+}
+
+pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
+    if !contains_x(t) {
+        return Some(num(0.));
+    }
+    let k_trig = || if deg { num(PI / 180.) } else { num(1.) };
+    let k_inv = || if deg { num(180. / PI) } else { num(1.) };
+    let res = match t {
+        Tree::VarX => num(1.),
+        Tree::Num(_) | Tree::VarY | Tree::Param(_) | Tree::Geo(_) => num(0.),
+        Tree::Op(b'+', a, b) => add(differentiate(a, deg)?, differentiate(b, deg)?),
+        Tree::Op(b'-', a, b) => sub(differentiate(a, deg)?, differentiate(b, deg)?),
+        Tree::Op(b'*', a, b) => {
+            let da = differentiate(a, deg)?;
+            let db = differentiate(b, deg)?;
+            add(mul(da, (**b).clone()), mul((**a).clone(), db))
+        }
+        Tree::Op(b'/', a, b) => {
+            let da = differentiate(a, deg)?;
+            let db = differentiate(b, deg)?;
+            div(
+                sub(mul(da, (**b).clone()), mul((**a).clone(), db)),
+                pow((**b).clone(), num(2.)),
+            )
+        }
+        Tree::Op(b'^', a, b) => {
+            let base_has_x = contains_x(a);
+            let exp_has_x = contains_x(b);
+            match (base_has_x, exp_has_x) {
+                (false, false) => num(0.),
+                (true, false) => {
+                    let da = differentiate(a, deg)?;
+                    mul(
+                        mul((**b).clone(), pow((**a).clone(), sub((**b).clone(), num(1.)))),
+                        da,
+                    )
+                }
+                (false, true) => {
+                    let db = differentiate(b, deg)?;
+                    mul(
+                        mul(pow((**a).clone(), (**b).clone()), call1("ln", (**a).clone())),
+                        db,
+                    )
+                }
+                (true, true) => {
+                    let da = differentiate(a, deg)?;
+                    let db = differentiate(b, deg)?;
+                    mul(
+                        t.clone(),
+                        add(
+                            mul(db, call1("ln", (**a).clone())),
+                            mul((**b).clone(), div(da, (**a).clone())),
+                        ),
+                    )
+                }
+            }
+        }
+        Tree::Ref(inner, arg, order) => {
+            let mut d = differentiate(inner, deg)?;
+            for _ in 0..*order {
+                d = differentiate(&d, deg)?;
+            }
+            let d_sub = subst_x(&d, arg);
+            let d_arg = differentiate(arg, deg)?;
+            mul(d_sub, d_arg)
+        }
+        Tree::Call(name, args) => {
+            if args.is_empty() {
+                return None;
+            }
+            let u = &args[0];
+            match name.as_str() {
+                "-" if args.len() == 1 => neg(differentiate(u, deg)?),
+                "deg" if args.len() == 1 => {
+                    let du = differentiate(u, deg)?;
+                    if deg {
+                        du
+                    } else {
+                        mul(num(PI / 180.), du)
+                    }
+                }
+                "sin" if args.len() == 1 => {
+                    let du = differentiate(u, deg)?;
+                    mul(mul(k_trig(), call1("cos", u.clone())), du)
+                }
+                "cos" if args.len() == 1 => {
+                    let du = differentiate(u, deg)?;
+                    mul(mul(neg(k_trig()), call1("sin", u.clone())), du)
+                }
+                "tan" if args.len() == 1 => {
+                    let du = differentiate(u, deg)?;
+                    mul(div(k_trig(), pow(call1("cos", u.clone()), num(2.))), du)
+                }
+                "cot" if args.len() == 1 => {
+                    let du = differentiate(u, deg)?;
+                    mul(div(neg(k_trig()), pow(call1("sin", u.clone()), num(2.))), du)
+                }
+                "sec" if args.len() == 1 => {
+                    let du = differentiate(u, deg)?;
+                    mul(
+                        mul(k_trig(), mul(call1("sec", u.clone()), call1("tan", u.clone()))),
+                        du,
+                    )
+                }
+                "csc" if args.len() == 1 => {
+                    let du = differentiate(u, deg)?;
+                    mul(
+                        mul(
+                            neg(k_trig()),
+                            mul(call1("csc", u.clone()), call1("cot", u.clone())),
+                        ),
+                        du,
+                    )
+                }
+                "asin" | "arcsin" if args.len() == 1 => {
+                    let du = differentiate(u, deg)?;
+                    mul(
+                        div(k_inv(), call1("sqrt", sub(num(1.), pow(u.clone(), num(2.))))),
+                        du,
+                    )
+                }
+                "acos" | "arccos" if args.len() == 1 => {
+                    let du = differentiate(u, deg)?;
+                    mul(
+                        div(
+                            neg(k_inv()),
+                            call1("sqrt", sub(num(1.), pow(u.clone(), num(2.)))),
+                        ),
+                        du,
+                    )
+                }
+                "atan" | "arctan" if args.len() == 1 => {
+                    let du = differentiate(u, deg)?;
+                    mul(div(k_inv(), add(num(1.), pow(u.clone(), num(2.)))), du)
+                }
+                "sinh" if args.len() == 1 => mul(call1("cosh", u.clone()), differentiate(u, deg)?),
+                "cosh" if args.len() == 1 => mul(call1("sinh", u.clone()), differentiate(u, deg)?),
+                "tanh" if args.len() == 1 => mul(
+                    div(num(1.), pow(call1("cosh", u.clone()), num(2.))),
+                    differentiate(u, deg)?,
+                ),
+                "exp" if args.len() == 1 => mul(call1("exp", u.clone()), differentiate(u, deg)?),
+                "ln" if args.len() == 1 => div(differentiate(u, deg)?, u.clone()),
+                "lg" if args.len() == 1 => {
+                    div(differentiate(u, deg)?, mul(u.clone(), call1("ln", num(10.))))
+                }
+                "log" if args.len() == 1 => {
+                    div(differentiate(u, deg)?, mul(u.clone(), call1("ln", num(10.))))
+                }
+                "log" if args.len() == 2 && !contains_x(u) => {
+                    let v = &args[1];
+                    div(
+                        differentiate(v, deg)?,
+                        mul(v.clone(), call1("ln", u.clone())),
+                    )
+                }
+                "sqrt" if args.len() == 1 => div(
+                    differentiate(u, deg)?,
+                    mul(num(2.), call1("sqrt", u.clone())),
+                ),
+                "cbrt" if args.len() == 1 => div(
+                    differentiate(u, deg)?,
+                    mul(num(3.), pow(u.clone(), div(num(2.), num(3.)))),
+                ),
+                "abs" if args.len() == 1 => {
+                    // u / |u| * u' is undefined (NaN) at u = 0, matching mathematical nondifferentiability.
+                    mul(div(u.clone(), call1("abs", u.clone())), differentiate(u, deg)?)
+                }
+                "pow" if args.len() == 2 => {
+                    differentiate(&pow(u.clone(), args[1].clone()), deg)?
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(res)
+}
+
+fn is_num(t: &Tree, target: f64) -> bool {
+    matches!(t, Tree::Num(n) if (*n - target).abs() < 1e-12)
+}
+
+fn structurally_equal(a: &Tree, b: &Tree) -> bool {
+    match (a, b) {
+        (Tree::Num(x), Tree::Num(y)) => (x - y).abs() < 1e-12,
+        (Tree::VarX, Tree::VarX) | (Tree::VarY, Tree::VarY) => true,
+        (Tree::Param(i), Tree::Param(j)) => i == j,
+        (Tree::Op(o1, a1, b1), Tree::Op(o2, a2, b2)) => {
+            o1 == o2 && structurally_equal(a1, a2) && structurally_equal(b1, b2)
+        }
+        (Tree::Call(n1, a1), Tree::Call(n2, a2)) => {
+            n1 == n2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2).all(|(x, y)| structurally_equal(x, y))
+        }
+        _ => false,
+    }
+}
+
+fn split_coeff(t: Tree) -> (f64, Tree) {
+    match t {
+        Tree::Call(name, mut args) if name == "-" && args.len() == 1 => {
+            let (c, inner) = split_coeff(args.remove(0));
+            (-c, inner)
+        }
+        Tree::Op(b'*', a, b) => match (*a, *b) {
+            (Tree::Num(k), rest) => (k, rest),
+            (rest, Tree::Num(k)) => (k, rest),
+            (la, lb) => (1., mul(la, lb)),
+        },
+        other => (1., other),
+    }
+}
+
+fn make_term(coeff: f64, base: Tree) -> Tree {
+    if coeff.abs() < 1e-12 {
+        num(0.)
+    } else if (coeff - 1.).abs() < 1e-12 {
+        base
+    } else if (coeff + 1.).abs() < 1e-12 {
+        neg(base)
+    } else if coeff < 0. {
+        neg(mul(num(-coeff), base))
+    } else {
+        mul(num(coeff), base)
+    }
+}
+
+fn flatten_add(t: Tree, sign: f64, out: &mut Vec<(f64, Tree)>, const_sum: &mut f64) {
+    match t {
+        Tree::Num(n) => *const_sum += sign * n,
+        Tree::Op(b'+', a, b) => {
+            flatten_add(*a, sign, out, const_sum);
+            flatten_add(*b, sign, out, const_sum);
+        }
+        Tree::Op(b'-', a, b) => {
+            flatten_add(*a, sign, out, const_sum);
+            flatten_add(*b, -sign, out, const_sum);
+        }
+        Tree::Call(name, mut args) if name == "-" && args.len() == 1 => {
+            flatten_add(args.remove(0), -sign, out, const_sum);
+        }
+        other => {
+            let (c, base) = split_coeff(other);
+            let c = sign * c;
+            if let Some(entry) = out.iter_mut().find(|(_, b)| structurally_equal(b, &base)) {
+                entry.0 += c;
+            } else {
+                out.push((c, base));
+            }
+        }
+    }
+}
+
+fn simplify_once(t: Tree) -> Tree {
+    match t {
+        Tree::Call(name, mut args) => {
+            let args: Vec<Tree> = args.drain(..).map(simplify_once).collect();
+            if name == "-" && args.len() == 1 {
+                let x = args.into_iter().next().unwrap();
+                return match x {
+                    Tree::Num(n) => num(if n == 0. { 0. } else { -n }),
+                    Tree::Call(ref cn, ref ca) if cn == "-" && ca.len() == 1 => ca[0].clone(),
+                    other => neg(other),
+                };
+            }
+            Tree::Call(name, args)
+        }
+        Tree::Op(op, a, b) => {
+            let l = simplify_once(*a);
+            let r = simplify_once(*b);
+            match op {
+                b'+' => {
+                    if let (Tree::Num(x), Tree::Num(y)) = (&l, &r) {
+                        if (x + y).is_finite() {
+                            return num(x + y);
+                        }
+                    }
+                    if is_num(&l, 0.) {
+                        return r;
+                    }
+                    if is_num(&r, 0.) {
+                        return l;
+                    }
+                    if let Tree::Call(ref cn, ref ca) = r {
+                        if cn == "-" && ca.len() == 1 {
+                            return sub(l, ca[0].clone());
+                        }
+                    }
+                    if let Tree::Num(y) = r {
+                        if y < 0. {
+                            return sub(l, num(-y));
+                        }
+                    }
+                    // Combine additive terms
+                    let mut terms = Vec::new();
+                    let mut csum = 0.;
+                    flatten_add(add(l, r), 1., &mut terms, &mut csum);
+                    terms.retain(|(c, _)| c.abs() >= 1e-12);
+                    let mut acc: Option<Tree> = None;
+                    for (c, base) in terms {
+                        match acc {
+                            None => acc = Some(make_term(c, base)),
+                            Some(prev) => {
+                                if c < 0. {
+                                    acc = Some(sub(prev, make_term(-c, base)));
+                                } else {
+                                    acc = Some(add(prev, make_term(c, base)));
+                                }
+                            }
+                        }
+                    }
+                    if csum.abs() >= 1e-12 {
+                        acc = Some(match acc {
+                            None => num(csum),
+                            Some(prev) if csum < 0. => sub(prev, num(-csum)),
+                            Some(prev) => add(prev, num(csum)),
+                        });
+                    }
+                    acc.unwrap_or_else(|| num(0.))
+                }
+                b'-' => {
+                    if let (Tree::Num(x), Tree::Num(y)) = (&l, &r) {
+                        if (x - y).is_finite() {
+                            return num(x - y);
+                        }
+                    }
+                    if is_num(&r, 0.) {
+                        return l;
+                    }
+                    if is_num(&l, 0.) {
+                        return neg(r);
+                    }
+                    if structurally_equal(&l, &r) {
+                        return num(0.);
+                    }
+                    if let Tree::Call(ref cn, ref ca) = r {
+                        if cn == "-" && ca.len() == 1 {
+                            return add(l, ca[0].clone());
+                        }
+                    }
+                    if let Tree::Num(y) = r {
+                        if y < 0. {
+                            return add(l, num(-y));
+                        }
+                    }
+                    sub(l, r)
+                }
+                b'*' => {
+                    if let (Tree::Num(x), Tree::Num(y)) = (&l, &r) {
+                        if (x * y).is_finite() {
+                            return num(x * y);
+                        }
+                    }
+                    if is_num(&l, 0.) || is_num(&r, 0.) {
+                        return num(0.);
+                    }
+                    if is_num(&l, 1.) {
+                        return r;
+                    }
+                    if is_num(&r, 1.) {
+                        return l;
+                    }
+                    if is_num(&l, -1.) {
+                        return neg(r);
+                    }
+                    if is_num(&r, -1.) {
+                        return neg(l);
+                    }
+                    // Lift unary negation
+                    if let Tree::Call(ref cn, ref ca) = l {
+                        if cn == "-" && ca.len() == 1 {
+                            return neg(mul(ca[0].clone(), r));
+                        }
+                    }
+                    if let Tree::Call(ref cn, ref ca) = r {
+                        if cn == "-" && ca.len() == 1 {
+                            return neg(mul(l, ca[0].clone()));
+                        }
+                    }
+                    // Canonical numeric factor ordering & folding
+                    if let Tree::Num(k) = r {
+                        if !matches!(l, Tree::Num(_)) {
+                            return mul(num(k), l);
+                        }
+                    }
+                    if let (Tree::Num(k1), Tree::Op(b'*', a2, b2)) = (&l, &r) {
+                        if let Tree::Num(k2) = a2.as_ref() {
+                            if (k1 * k2).is_finite() {
+                                return mul(num(k1 * k2), (**b2).clone());
+                            }
+                        }
+                    }
+                    if let (Tree::Op(b'*', a1, b1), Tree::Num(k2)) = (&l, &r) {
+                        if let Tree::Num(k1) = a1.as_ref() {
+                            if (k1 * k2).is_finite() {
+                                return mul(num(k1 * k2), (**b1).clone());
+                            }
+                        }
+                    }
+                    if let (Tree::Num(k), Tree::Op(b'/', num_t, den_t)) = (&l, &r) {
+                        if is_num(num_t, 1.) {
+                            return div(num(*k), (**den_t).clone());
+                        }
+                    }
+                    mul(l, r)
+                }
+                b'/' => {
+                    if let (Tree::Num(x), Tree::Num(y)) = (&l, &r) {
+                        if y.abs() > 1e-14 && (x / y).is_finite() {
+                            // Keep exact division for non-integers like 1/2 only when clean
+                            if (x / y).fract().abs() < 1e-12 {
+                                return num(x / y);
+                            }
+                        }
+                    }
+                    if is_num(&l, 0.) && !is_num(&r, 0.) {
+                        return num(0.);
+                    }
+                    if is_num(&r, 1.) {
+                        return l;
+                    }
+                    if is_num(&r, -1.) {
+                        return neg(l);
+                    }
+                    div(l, r)
+                }
+                b'^' => {
+                    if let (Tree::Num(x), Tree::Num(y)) = (&l, &r) {
+                        let v = x.powf(*y);
+                        if v.is_finite() && (v.fract().abs() < 1e-12 || y.fract() == 0.) {
+                            return num(v);
+                        }
+                    }
+                    if is_num(&r, 0.) {
+                        return num(1.);
+                    }
+                    if is_num(&r, 1.) {
+                        return l;
+                    }
+                    if is_num(&l, 1.) {
+                        return num(1.);
+                    }
+                    if let Tree::Op(b'^', ref base, ref exp1) = l {
+                        if let (Tree::Num(e1), Tree::Num(e2)) = (exp1.as_ref(), &r) {
+                            return pow((**base).clone(), num(e1 * e2));
+                        }
+                    }
+                    pow(l, r)
+                }
+                _ => Tree::Op(op, Box::new(l), Box::new(r)),
+            }
+        }
+        other => other,
+    }
+}
+
+pub(super) fn simplify(mut t: Tree) -> Tree {
+    for _ in 0..6 {
+        let next = simplify_once(t.clone());
+        if structurally_equal(&next, &t) {
+            return next;
+        }
+        t = next;
+    }
+    t
+}
+
+pub(super) fn fmt_num(v: f64) -> String {
+    if !v.is_finite() {
+        return "未定义".into();
+    }
+    let x = if v.abs() < 1e-10 { 0. } else { v };
+    if (x - x.round()).abs() < 1e-9 && x.abs() < 1e12 {
+        return format!("{}", x.round() as i64);
+    }
+    let s = format!("{x:.5}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn prec_of(t: &Tree) -> u8 {
+    match t {
+        Tree::Op(b'+', ..) | Tree::Op(b'-', ..) => 1,
+        Tree::Op(b'*', ..) | Tree::Op(b'/', ..) => 2,
+        Tree::Call(n, a) if n == "-" && a.len() == 1 => 3,
+        Tree::Op(b'^', ..) => 4,
+        _ => 5,
+    }
+}
+
+pub(super) fn format_tree(t: &Tree, params: &[String], nodes: &[String]) -> String {
+    let f = |x: &Tree| format_tree(x, params, nodes);
+    let wrap = |x: &Tree, min_p: u8| {
+        let s = f(x);
+        if prec_of(x) < min_p {
+            format!("({s})")
+        } else {
+            s
+        }
+    };
+    match t {
+        Tree::Num(n) => fmt_num(*n),
+        Tree::VarX => "x".into(),
+        Tree::VarY => "y".into(),
+        Tree::Param(i) => params.get(*i).cloned().unwrap_or_else(|| format!("p{i}")),
+        Tree::Geo(_) => "geo".into(),
+        Tree::Call(n, args) if n == "-" && args.len() == 1 => {
+            let inner = &args[0];
+            if prec_of(inner) < 3 {
+                format!("-({})", f(inner))
+            } else {
+                format!("-{}", f(inner))
+            }
+        }
+        Tree::Call(n, args) => {
+            let inner: Vec<String> = args.iter().map(f).collect();
+            format!("{n}({})", inner.join(", "))
+        }
+        Tree::Op(b'+', a, b) => format!("{} + {}", f(a), f(b)),
+        Tree::Op(b'-', a, b) => {
+            let rhs = if prec_of(b) <= 1 {
+                format!("({})", f(b))
+            } else {
+                f(b)
+            };
+            format!("{} - {}", f(a), rhs)
+        }
+        Tree::Op(b'*', a, b) => {
+            let implicit = matches!(a.as_ref(), Tree::Num(_))
+                && matches!(
+                    b.as_ref(),
+                    Tree::VarX
+                        | Tree::VarY
+                        | Tree::Param(_)
+                        | Tree::Call(..)
+                        | Tree::Op(b'^', ..)
+                )
+                && !matches!(b.as_ref(), Tree::Call(n, _) if n == "-");
+            if implicit {
+                format!("{}{}", f(a), f(b))
+            } else {
+                format!("{} * {}", wrap(a, 2), wrap(b, 2))
+            }
+        }
+        Tree::Op(b'/', a, b) => format!("{} / {}", wrap(a, 2), wrap(b, 3)),
+        Tree::Op(b'^', a, b) => {
+            let base = if prec_of(a) < 4 {
+                format!("({})", f(a))
+            } else {
+                f(a)
+            };
+            if is_num(b, 2.) {
+                format!("{base}²")
+            } else if is_num(b, 3.) {
+                format!("{base}³")
+            } else {
+                format!("{base}^{}", wrap(b, 4))
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn push_term(out: &mut String, coeff: f64, sym: &str) {
+    if !coeff.is_finite() || coeff.abs() < 1e-9 {
+        return;
+    }
+    let neg_c = coeff < 0.;
+    let mag = coeff.abs();
+    if out.is_empty() {
+        if neg_c {
+            out.push('-');
+        }
+    } else if neg_c {
+        out.push_str(" - ");
+    } else {
+        out.push_str(" + ");
+    }
+    if sym.is_empty() {
+        out.push_str(&fmt_num(mag));
+    } else if (mag - 1.).abs() < 1e-9 {
+        out.push_str(sym);
+    } else {
+        out.push_str(&fmt_num(mag));
+        out.push_str(sym);
+    }
+}
+
+pub(super) fn format_circle_eq(cx: f64, cy: f64, r: f64, general: bool) -> String {
+    if !(cx + cy + r).is_finite() || r <= 1e-12 {
+        return String::new();
+    }
+    if general {
+        let mut lhs = String::new();
+        push_term(&mut lhs, 1., "x²");
+        push_term(&mut lhs, 1., "y²");
+        push_term(&mut lhs, -2. * cx, "x");
+        push_term(&mut lhs, -2. * cy, "y");
+        push_term(&mut lhs, cx * cx + cy * cy - r * r, "");
+        format!("{lhs} = 0")
+    } else {
+        let part = |var: &str, c: f64| {
+            if c.abs() < 1e-9 {
+                format!("{var}²")
+            } else if c > 0. {
+                format!("({var} - {})²", fmt_num(c))
+            } else {
+                format!("({var} + {})²", fmt_num(-c))
+            }
+        };
+        format!("{} + {} = {}", part("x", cx), part("y", cy), fmt_num(r * r))
+    }
+}
+
+pub(super) fn format_line_eq(p: P, d: P, slope_intercept: bool) -> String {
+    if !p.valid() || !d.valid() || d.len() < 1e-12 {
+        return String::new();
+    }
+    if d.0.abs() < 1e-12 {
+        return format!("x = {}", fmt_num(p.0));
+    }
+    if d.1.abs() < 1e-12 {
+        return format!("y = {}", fmt_num(p.1));
+    }
+    if slope_intercept {
+        let m = d.1 / d.0;
+        let b = p.1 - m * p.0;
+        let mut rhs = String::new();
+        push_term(&mut rhs, m, "x");
+        push_term(&mut rhs, b, "");
+        if rhs.is_empty() {
+            rhs.push('0');
+        }
+        format!("y = {rhs}")
+    } else {
+        // Normal form a*x + b*y = c where (a, b) = (-d.1, d.0)
+        let mut a = -d.1;
+        let mut b = d.0;
+        let mut c = a * p.0 + b * p.1;
+        // Scale by 1/|b| or 1/|a| so coefficients stay clean (e.g. 2x - y = 3)
+        let scale = if a.abs() >= b.abs() { b.abs() } else { a.abs() };
+        let scale = if scale > 1e-6 { scale } else { a.hypot(b) };
+        a /= scale;
+        b /= scale;
+        c /= scale;
+        if a < -1e-9 || (a.abs() <= 1e-9 && b < 0.) {
+            a = -a;
+            b = -b;
+            c = -c;
+        }
+        let mut lhs = String::new();
+        push_term(&mut lhs, a, "x");
+        push_term(&mut lhs, b, "y");
+        format!("{lhs} = {}", fmt_num(c))
+    }
+}
+
+fn format_quadratic(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> String {
+    let lead = [a.abs(), b.abs(), c.abs(), d.abs(), e.abs()]
+        .into_iter()
+        .fold(0., f64::max);
+    if lead < 1e-12 {
+        return String::new();
+    }
+    let sign = if a.abs() >= 1e-9 {
+        if a < 0. { -1. } else { 1. }
+    } else if c.abs() >= 1e-9 {
+        if c < 0. { -1. } else { 1. }
+    } else {
+        1.
+    };
+    let s = sign / lead;
+    let mut lhs = String::new();
+    push_term(&mut lhs, a * s, "x²");
+    push_term(&mut lhs, b * s, "xy");
+    push_term(&mut lhs, c * s, "y²");
+    push_term(&mut lhs, d * s, "x");
+    push_term(&mut lhs, e * s, "y");
+    push_term(&mut lhs, f * s, "");
+    format!("{lhs} = 0")
+}
+
+pub(super) fn format_conic_eq(path: &Path) -> String {
+    match *path {
+        Path::Focus(f, u, d_val, k, h) => {
+            // (x-fx)^2 + (y-fy)^2 = (d_val - L)^2 where L = px*(x-fx) + py*(y-fy)
+            let px = k * u.0 - h * u.1;
+            let py = k * u.1 + h * u.0;
+            let a = 1. - px * px;
+            let b = -2. * px * py;
+            let c = 1. - py * py;
+            let s0 = d_val + px * f.0 + py * f.1;
+            // Expand (x-fx)^2 + (y-fy)^2 - (s0 - px*x - py*y)^2
+            let d = -2. * f.0 + 2. * s0 * px;
+            let e = -2. * f.1 + 2. * s0 * py;
+            let ff = f.0 * f.0 + f.1 * f.1 - s0 * s0;
+            format_quadratic(a, b, c, d, e, ff)
+        }
+        Path::Five(_, q) => {
+            // q is homogeneous 3x3 symmetric matrix for [1, x, y]
+            format_quadratic(q[1][1], 2. * q[1][2], q[2][2], 2. * q[0][1], 2. * q[0][2], q[0][0])
+        }
+        _ => String::new(),
+    }
+}

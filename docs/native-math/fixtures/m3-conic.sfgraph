@@ -1,0 +1,92 @@
+{
+  "format": "sfgraph",
+  "version": 1,
+  "mode": "graphing",
+  "axes": true,
+  "box": [
+    -6,
+    4,
+    6,
+    -4
+  ],
+  "params": {
+    "a": 1,
+    "b": 1,
+    "c": 0,
+    "d": 1,
+    "k": 1,
+    "m": 1,
+    "n": 1,
+    "r": 1
+  },
+  "nodes": [
+    [
+      "point",
+      -2,
+      0
+    ],
+    [
+      "point",
+      2,
+      0
+    ],
+    [
+      "point",
+      1,
+      2
+    ],
+    [
+      "ellipse",
+      0,
+      1,
+      2
+    ],
+    [
+      "glider",
+      3,
+      -1,
+      1.6
+    ],
+    [
+      "segment",
+      0,
+      4
+    ],
+    [
+      "segment",
+      1,
+      4
+    ],
+    [
+      "distance",
+      0,
+      4
+    ],
+    [
+      "distance",
+      1,
+      4
+    ]
+  ],
+  "curves": [],
+  "styles": {
+    "n3": [
+      "#2469de",
+      2,
+      false,
+      false
+    ],
+    "n5": [
+      "#008372",
+      2,
+      false,
+      false
+    ],
+    "n6": [
+      "#008372",
+      2,
+      false,
+      false
+    ]
+  }
+}

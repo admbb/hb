@@ -1,0 +1,12 @@
+[package]
+name = "sm-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "sampimath_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+smapimath-core = { path = "../../vendor/smapimath-core" }
