@@ -16,6 +16,8 @@ final class BoardLayer: UIView {
       [10, 20, 30, 40, 50, 60, 80], [canvas, laser, content, micro, chrome, drawer, modal])
     {
       layer.accessibilityIdentifier = "stage.z\(z)"
+      layer.backgroundColor = .clear
+      layer.isOpaque = false
       layer.frame = view.bounds
       layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
       view.addSubview(layer)

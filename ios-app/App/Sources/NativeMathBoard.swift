@@ -311,6 +311,8 @@ import UniformTypeIdentifiers
     private var editingID: String?
     private var selectedMetrics = [String]()
     private var addingMetric = false
+    private var overlaysHidden = false
+    private var restoreOverlayTap: UITapGestureRecognizer?
     private var split: CGFloat = 0.62
     private var peek: String?
     private var lastBeat: String?
@@ -399,7 +401,7 @@ import UniformTypeIdentifiers
     private let redoTopBtn = SFDesignTokens.button()
     private let focusTopBtn = SFDesignTokens.button()
     private let settingsTopBtn = SFDesignTokens.button()
-    private let toggleDockBtn = SFDesignTokens.button()
+    private let toggleDockBtn = SFDesignTokens.button(type: .custom)
     private let focusExitPill = SFDesignTokens.button()
     private let vpGridBtn = SFDesignTokens.button()
     private let vpSnapBtn = SFDesignTokens.button()
@@ -647,6 +649,7 @@ import UniformTypeIdentifiers
       focusTopBtn.tintColor = focusMode ? accent : ink2
       settingsTopBtn.tintColor = ink2
       output.tintColor = ink2
+      syncFormulaButtonColor()
 
       if let doneKey = entryRow.arrangedSubviews.last as? UIButton {
         doneKey.backgroundColor = SFDesignTokens.primaryFill
@@ -776,6 +779,15 @@ import UniformTypeIdentifiers
       plot.addGestureRecognizer(pan)
       plot.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch)))
       plot.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover)))
+      let twoFingerHide = UITapGestureRecognizer(target: self, action: #selector(toggleAllOverlays))
+      twoFingerHide.numberOfTouchesRequired = 2
+      twoFingerHide.cancelsTouchesInView = false
+      plot.addGestureRecognizer(twoFingerHide)
+      let restoreTap = UITapGestureRecognizer(target: self, action: #selector(restoreAllOverlays))
+      restoreTap.numberOfTouchesRequired = 1
+      restoreTap.isEnabled = false
+      plot.addGestureRecognizer(restoreTap)
+      restoreOverlayTap = restoreTap
       let pencilInteraction = UIPencilInteraction()
       pencilInteraction.delegate = self
       view.addInteraction(pencilInteraction)
@@ -1077,6 +1089,7 @@ import UniformTypeIdentifiers
 
       // 1. Top-Left Adaptive Liquid Glass Brand Pill
       makePill(topLeft, interactive: true)
+      topLeft.spacing = 5
       topLeft.alignment = .center
       brandLogoBtn.titleLabel?.numberOfLines = 1
       brandLogoBtn.setImage(MathSVGIcon.brandLogo(accent: accent), for: .normal)
@@ -1095,6 +1108,7 @@ import UniformTypeIdentifiers
 
       // 2. Top-Right Adaptive Liquid Glass Actions Pill (Undo / Redo / = 算式 / ▶ 演播 / ▤)
       makePill(topRight, interactive: true)
+      topRight.spacing = 5
       undoTopBtn.setImage(
         UIImage(systemName: "arrow.uturn.backward", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)),
         for: .normal)
@@ -1134,6 +1148,8 @@ import UniformTypeIdentifiers
       toggleDockBtn.setImage(UIImage(systemName: "sidebar.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)), for: .normal)
       toggleDockBtn.layer.cornerRadius = 18
       toggleDockBtn.layer.cornerCurve = .continuous
+      toggleDockBtn.clipsToBounds = true
+      toggleDockBtn.adjustsImageWhenHighlighted = false
       toggleDockBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
       toggleDockBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       toggleDockBtn.accessibilityLabel = "显示或隐藏侧栏"
@@ -1419,6 +1435,7 @@ import UniformTypeIdentifiers
       // 6. Right Dock (Sampi L1 Sheet — single-layer solid, physical 1px border!)
       dock.axis = .vertical
       dock.backgroundColor = .clear
+      dock.isOpaque = false
       dock.layer.borderColor = hairline.cgColor
       dock.layer.borderWidth = hairlineWidth
       view.addSubview(dock)
@@ -2043,7 +2060,7 @@ import UniformTypeIdentifiers
       let bounds = view.bounds
       guard bounds.width > 0, bounds.height > 0 else { return }
       let safe = view.safeAreaInsets
-      let topPad: CGFloat = max(12, safe.top + 8)
+      let topPad: CGFloat = safe.top > 0 ? max(18, safe.top + 14) : 14
       let bottomPad: CGFloat = 12
       let tabTop: CGFloat = 10
       if pagesTopConstraint.constant != tabTop || tabContainerHeight.constant != tabTop + 42 {
@@ -4696,6 +4713,7 @@ extension NativeMathBoard {
     visibilityButton.addGestureRecognizer(
       UILongPressGestureRecognizer(target: self, action: #selector(peekSketch)))
     formulaButton.setTitle("＝ 算式", for: .normal)
+    syncFormulaButtonColor()
     formulaButton.addTarget(self, action: #selector(newExpression), for: .touchUpInside)
     directorModeToggleBtn.configuration?.baseForegroundColor = .white
     directorModeToggleBtn.configuration?.background.backgroundColor = MathSVGIcon.colorFromHex(
@@ -4748,9 +4766,15 @@ extension NativeMathBoard {
     foldKey.setTitle(keys.isHidden ? "展开 ⌃" : "收起 ⌄", for: .normal)
     keyHeight.constant = min(220, max(136, dock.frame.height * 0.27))
     mark(toggleDockBtn, wantDock)
+    toggleDockBtn.backgroundColor = wantDock
+      ? SFDesignTokens.brandAccent.withAlphaComponent(isDarkTheme ? 0.22 : 0.12) : .clear
+    toggleDockBtn.tintColor = wantDock ? accent : ink2
+    toggleDockBtn.layer.cornerRadius = 18
+    toggleDockBtn.layer.cornerCurve = .continuous
     let stageW = narrow && !dual ? w : free
     let left = dual ? floor(stageW * split) : stageW
-    plot.frame = CGRect(x: 0, y: 0, width: left, height: h)
+    // Keep Metal canvas 100% edge-to-edge behind all floating glass capsules, drawers, and dual viewports.
+    plot.frame = CGRect(x: 0, y: 0, width: w, height: h)
     plot.isHidden = !board
     if board { fitDocument() }
     let card = CGRect(
@@ -4935,6 +4959,7 @@ extension NativeMathBoard {
         UIKeyCommand(
           input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(toggleShow)),
         UIKeyCommand(input: "r", modifierFlags: [], action: #selector(replayCurrentBeat)),
+        UIKeyCommand(input: "h", modifierFlags: [], action: #selector(toggleAllOverlays)),
       ]
         + [UIKeyCommand.inputLeftArrow, UIKeyCommand.inputRightArrow, " ", "\u{F72C}", "\u{F72D}"]
         .enumerated().map { i, k in
@@ -4945,6 +4970,7 @@ extension NativeMathBoard {
     }
     return [
       play, UIKeyCommand(input: "x", modifierFlags: [], action: #selector(sketchToggle)),
+      UIKeyCommand(input: "h", modifierFlags: [], action: #selector(toggleAllOverlays)),
       UIKeyCommand(input: "=", modifierFlags: [], action: #selector(newExpression)),
       UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(nextBeat)),
     ]
@@ -5107,11 +5133,45 @@ extension NativeMathBoard {
       selectedMetrics.append(t)
     }
   }
+  private func syncFormulaButtonColor() {
+    let active = !editor.isHidden
+    let color = active ? accent : (isDarkTheme ? ink : MathSVGIcon.colorFromHex("#1F2937"))
+    formulaButton.setTitleColor(color, for: .normal)
+    formulaButton.tintColor = color
+  }
+
+  @objc private func toggleAllOverlays() {
+    overlaysHidden.toggle()
+    applyOverlayVisibility()
+  }
+
+  @objc private func restoreAllOverlays() {
+    guard overlaysHidden else { return }
+    overlaysHidden = false
+    applyOverlayVisibility()
+  }
+
+  private func applyOverlayVisibility() {
+    let targets: [UIView] = [
+      topLeft, topRight, smartScroll, directorBar, presentBar, focusExitPill,
+      formulas, readingPill, statusBar, actions, dock, dockHandle, derivPanel, scan, divider, edge,
+    ]
+    restoreOverlayTap?.isEnabled = overlaysHidden
+    let alpha: CGFloat = overlaysHidden ? 0 : 1
+    let dur: TimeInterval = UIAccessibility.isReduceMotionEnabled ? 0.12 : 0.22
+    UIView.animate(withDuration: dur, delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
+      for v in targets { v.alpha = alpha }
+    }
+    for v in targets { v.isUserInteractionEnabled = !overlaysHidden && v !== edge && v !== readingPill }
+    if overlaysHidden { closeExpression() }
+  }
+
   @objc private func newExpression() { editExpression("", id: nil) }
   private func editExpression(_ value: String, id: String?) {
     editingID = id
     expression.text = value
     editor.isHidden = false
+    syncFormulaButtonColor()
     expression.becomeFirstResponder()
     checkExpression()
     view.setNeedsLayout()
@@ -5120,6 +5180,7 @@ extension NativeMathBoard {
     expression.resignFirstResponder()
     editor.isHidden = true
     editingID = nil
+    syncFormulaButtonColor()
     view.setNeedsLayout()
   }
   @objc private func checkExpression() {

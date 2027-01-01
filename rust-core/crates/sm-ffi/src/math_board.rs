@@ -4322,20 +4322,23 @@ pub unsafe extern "C" fn sf_math_frame(
                     color = [0.580,0.639,0.722];
                 }
                 if is_pt {
+                    let is_draggable = matches!(k, "point" | "glider" | "curvePoint");
                     let pr = st.map_or(
-                        match k {
-                            "point" => 4.5,
-                            "glider" | "curvePoint" => 5.0,
-                            _ => 4.0,
-                        },
-                        |x| x.width as f32 + 2.5,
+                        if is_draggable { 4.8 } else { 3.2 },
+                        |x| x.width as f32 + (if is_draggable { 2.5 } else { 1.2 }),
                     );
+                    if is_draggable && !is_constr && !(s.director_enabled && dstate == 2) {
+                        if !s.highlight.contains_key(&key) {
+                            color = [0.114, 0.306, 0.847]; // #1D4ED8
+                        }
+                        emit(x, y, x, y, pr + 3.4, blend_with_white(color, 0.20));
+                    }
                     if is_selected {
-                        emit(x, y, x, y, pr + 3.5, halo);
+                        emit(x, y, x, y, pr + 4.2, halo);
                     }
                     emit(x, y, x, y, pr, color);
-                    if is_constr || matches!(k, "glider" | "curvePoint") {
-                        emit(x, y, x, y, (pr - 2.2).max(1.5), [1.; 3]);
+                    if is_constr {
+                        emit(x, y, x, y, (pr - 2.0).max(1.4), [1.; 3]);
                     }
                     continue;
                 }
@@ -5119,6 +5122,48 @@ pub extern "C" fn sf_math_labels(
 
         let sketch = sketch_nodes(s);
         let node_dir_states = director_states_map(s);
+        // Precompute neighbor unit vectors in screen space for external angle bisector label placement.
+        let mut pt_neighbors: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
+        let mut record_edge = |a: usize, b_idx: usize| {
+            let va = b.value(a);
+            let vb = b.value(b_idx);
+            if va[0] != 0. || vb[0] != 0. {
+                return;
+            }
+            let (ax, ay) = to_scr(va[1], va[2]);
+            let (bx, by) = to_scr(vb[1], vb[2]);
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 2. {
+                pt_neighbors.entry(a).or_default().push((dx / len, dy / len));
+                pt_neighbors.entry(b_idx).or_default().push((-dx / len, -dy / len));
+            }
+        };
+        for (ei, end) in doc.nodes.iter().enumerate() {
+            if doc.is_hidden_node(ei) || (sketch[ei] && s.construction_vis != "visible") {
+                continue;
+            }
+            let dstate = node_dir_states.get(&format!("n{ei}")).copied().unwrap_or(1);
+            if s.director_enabled && dstate == 0 {
+                continue;
+            }
+            let ek = end.kind.as_str();
+            if matches!(ek, "segment" | "line" | "ray" | "vector") && end.nums.len() >= 2 {
+                let (p0, p1) = (end.nums[0] as i64, end.nums[1] as i64);
+                if p0 >= 0 && p1 >= 0 && (p0 as usize) < doc.nodes.len() && (p1 as usize) < doc.nodes.len() {
+                    record_edge(p0 as usize, p1 as usize);
+                }
+            } else if is_poly_kind(ek) && end.nums.len() >= 2 {
+                let ids: Vec<usize> = end.nums.iter().filter_map(|&n| {
+                    let v = n as i64;
+                    if v >= 0 && (v as usize) < doc.nodes.len() { Some(v as usize) } else { None }
+                }).collect();
+                for k_idx in 0..ids.len() {
+                    record_edge(ids[k_idx], ids[(k_idx + 1) % ids.len()]);
+                }
+            }
+        }
         for (i, nd) in doc.nodes.iter().enumerate() {
             if doc.is_hidden_node(i)
                 || matches!(nd.kind.as_str(), "exprScalar" | "conicEccentricity")
@@ -5215,6 +5260,25 @@ pub extern "C" fn sf_math_labels(
                 }
             };
             let (mut lx, mut ly) = (px + 8., py - 18.);
+            if is_point_kind(k) {
+                if let Some(dirs) = pt_neighbors.get(&i).filter(|v| !v.is_empty()) {
+                    let (mut sx_v, mut sy_v) = (0., 0.);
+                    for &(dx, dy) in dirs {
+                        sx_v += dx;
+                        sy_v += dy;
+                    }
+                    let mag = (sx_v * sx_v + sy_v * sy_v).sqrt();
+                    let (ox_dir, oy_dir) = if mag > 1e-3 {
+                        (-sx_v / mag, -sy_v / mag)
+                    } else {
+                        // Collinear fallback: perpendicular normal
+                        let (dx, dy) = dirs[0];
+                        (-dy, dx)
+                    };
+                    lx = px + ox_dir * 15. - 4.;
+                    ly = py + oy_dir * 15. - 6.;
+                }
+            }
             if is_finite_line_kind(k) {
                 let (qx, qy) = to_scr(u, v);
                 lx = (px + qx) * 0.5 + 6.;
