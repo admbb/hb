@@ -105,7 +105,7 @@ typealias BoardFields = [String: Any]
 
   func read(_ name: String) -> String {
     guard let i = tokens.firstIndex(of: name) else { return name }
-    return name + String(format: " = %.2f", values[i])
+    return name + " = " + SMDisplayPreferences.number(values[i])
   }
 
   // Superscript digits are also Unicode identifier characters. Normalize before tokenization.

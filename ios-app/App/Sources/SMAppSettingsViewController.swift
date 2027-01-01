@@ -7,6 +7,18 @@ extension Notification.Name {
 
 /// Shared display preferences for SampiMath.
 enum SMDisplayPreferences {
+  static let precisionKey = "sm.board.decimals"
+  static let pencilKey = "sm.board.pencil"
+  static let hapticKey = "sm.board.haptic"
+  static var pencil: Int { UserDefaults.standard.integer(forKey: pencilKey) }
+  static func number(_ value: Double) -> String {
+    let digits = UserDefaults.standard.integer(forKey: precisionKey)
+    return String(format: "%.*f", (1...3).contains(digits) ? digits : 2, value)
+  }
+  static func haptics(_ defaults: UserDefaults = .standard) -> Bool {
+    defaults.object(forKey: hapticKey) as? Bool ?? true
+  }
+
   static let hideStatusBarKey = "sm.ui.hideStatusBar"
 
   static func isStatusBarHidden(defaults: UserDefaults = .standard) -> Bool {
@@ -159,6 +171,7 @@ final class SMAppIconGrid: UIStackView {
 /// Houses Display (status bar toggle), App Icons (3 native themes), and Launch Animation controls.
 @MainActor
 final class SMAppSettingsViewController: UIViewController {
+  var onPrecisionChange: (() -> Void)?
   private let defaults: UserDefaults
   private weak var hostWindow: UIWindow?
 
@@ -274,6 +287,42 @@ final class SMAppSettingsViewController: UIViewController {
       self.setNeedsStatusBarAppearanceUpdate()
     }
     content.addArrangedSubview(makeCard([statusRow.row]))
+
+    typealias BoardPrefs = SMDisplayPreferences
+    content.addArrangedSubview(makeSectionHeader("画板与交互"))
+    func choice(_ title: String, _ options: [String], key: String, offset: Int = 0) -> UIView {
+      let caption = UILabel()
+      caption.text = title
+      caption.font = .systemFont(ofSize: 15, weight: .medium)
+      let picker = UISegmentedControl(items: options)
+      picker.accessibilityIdentifier = key
+      let index = defaults.integer(forKey: key) - offset
+      picker.selectedSegmentIndex = options.indices.contains(index) ? index : 1
+      picker.addAction(UIAction { [weak self, weak picker] _ in
+        guard let self, let picker else { return }
+        self.defaults.set(picker.selectedSegmentIndex + offset, forKey: key)
+        if key == BoardPrefs.precisionKey { self.onPrecisionChange?() }
+      }, for: .valueChanged)
+      let stack = UIStackView(arrangedSubviews: [caption, picker])
+      stack.axis = .vertical
+      stack.spacing = 8
+      return padded(stack, insets: .init(top: 12, left: 16, bottom: 12, right: 16))
+    }
+    let feedback = makeToggleRow("触觉反馈", subtitle: "吸附、对齐与滑动刻度", id: BoardPrefs.hapticKey,
+      isOn: BoardPrefs.haptics(defaults)) { [weak self] on in
+      self?.defaults.set(on, forKey: BoardPrefs.hapticKey)
+    }
+    content.addArrangedSubview(makeCard([
+      choice("数值小数精度", ["1 位", "2 位", "3 位"], key: BoardPrefs.precisionKey, offset: 1),
+      choice("Apple Pencil 双击", ["切草图", "撤销", "清屏"], key: BoardPrefs.pencilKey),
+      feedback.row
+    ]))
+    content.addArrangedSubview(makeSectionHeader("外接键盘快捷键"))
+    let keys = UILabel()
+    keys.numberOfLines = 0
+    keys.font = .systemFont(ofSize: 14)
+    keys.text = "H  清屏或恢复　 X  切换草图　 =  算式\n⌘Z  撤销　 ⇧⌘Z  重做　 ⇧回车  下一镜\n⌘S  保存　 ⌘O  打开　 Esc  退出输入\n演播时　← / →  切镜　 R  重播"
+    content.addArrangedSubview(makeCard([padded(keys, insets: .init(top: 14, left: 16, bottom: 14, right: 16))]))
 
     // 2. App Icons
     content.addArrangedSubview(makeSectionHeader("应用图标"))

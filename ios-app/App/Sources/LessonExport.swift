@@ -90,6 +90,7 @@ enum LessonExport {
     for line in lines {
       let a = line.endpoints
       let c = line.style
+      if c.w < 0 { continue } // Interaction halos are omitted from handouts.
       let p = CGPoint(x: CGFloat(a.x), y: CGFloat(a.y))
       let q = CGPoint(x: CGFloat(a.z), y: CGFloat(a.w))
       let width = p == q ? c.w * 2 : min(2, c.w * 2)

@@ -913,6 +913,10 @@ impl Board {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+    pub fn dragged_node(&self) -> Option<usize> {
+        self.drag.as_ref().map(|drag| drag.0)
+    }
+
     pub fn is_busy(&self) -> bool {
         self.drag.is_some() || self.sliding.is_some()
     }

@@ -163,7 +163,7 @@
         for s in strokes.prefix(count) {
           let a = s.endpoints
           var color = s.style
-          let r = CGFloat(color.w)
+          let r = CGFloat(abs(color.w))
           if theme != .pureWhite {
             if abs(color.w - 0.4) < 0.001 {
               color.x = gridRGB.x
@@ -178,7 +178,7 @@
           let p = CGPoint(x: CGFloat(a.x), y: CGFloat(a.y))
           let q = CGPoint(x: CGFloat(a.z), y: CGFloat(a.w))
           let rgb = CGColor(
-            red: CGFloat(color.x), green: CGFloat(color.y), blue: CGFloat(color.z), alpha: 1)
+            red: CGFloat(color.x), green: CGFloat(color.y), blue: CGFloat(color.z), alpha: color.w < 0 ? 0.18 : 1)
           if p == q {
             c.setFillColor(rgb)
             c.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))

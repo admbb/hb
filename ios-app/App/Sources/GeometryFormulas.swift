@@ -66,6 +66,8 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     let valueBtn: UIButton
     let constBadge: UIButton
     var wasConstant: Bool = false
+    var exactView: UIView?
+    var exactSource = ""
   }
 
   private struct ParamControl {
@@ -123,8 +125,8 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
         ? (7.0 + (num as NSString).size(withAttributes: numAttrs).width + 1.5)
         : (num as NSString).size(withAttributes: numAttrs).width
       let w = ceil(max(numW, denSize.width)) + 4
-      let h: CGFloat = 24
-      let barY: CGFloat = 12.2
+      let h: CGFloat = 27
+      let barY: CGFloat = 14.5
       let format = UIGraphicsImageRendererFormat()
       format.scale = renderScale
       format.opaque = false
@@ -137,7 +139,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
           (num as NSString).draw(at: CGPoint(x: (w - ns.width) / 2, y: 0.4), withAttributes: numAttrs)
         }
         ctx.setStrokeColor(ink.cgColor)
-        ctx.setLineWidth(0.95)
+        ctx.setLineWidth(1)
         ctx.move(to: CGPoint(x: 1.5, y: barY))
         ctx.addLine(to: CGPoint(x: w - 1.5, y: barY))
         ctx.strokePath()
@@ -209,7 +211,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
         savedColors.removeAll()
         savedAttrTitles.removeAll()
         ruleView?.backgroundColor = normalInk
-        ruleHeightConstraint?.constant = 1.5
+        ruleHeightConstraint?.constant = 1
       }
       superview?.layoutIfNeeded()
     }
@@ -282,7 +284,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
   private var candidate: Int?
   private var divide = false
   private var dwell: Timer?
-  private let alignGuide = UIView()
+  private let alignGuide = CAShapeLayer()
   private var lastAlignedX: CGFloat?
   private let previewBox = UIView()
   private let preview = UILabel()
@@ -326,7 +328,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
   }
 
   func applyTheme(isDark: Bool, paperColor: UIColor) {
-    let changed = (self.isDark != isDark)
+    let changed = self.isDark != isDark || self.paperColor != paperColor
     self.isDark = isDark
     self.paperColor = paperColor
     if changed {
@@ -381,6 +383,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     if next != signature {
       signature = next
       cancelMerge()
+      endAlignment()
       dragIndex = nil
       panels.values.forEach { $0.removeFromSuperview() }
       panels.removeAll()
@@ -399,7 +402,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     for (i, var out) in outputs {
       let card = doc.cards[i]
       let result = data.results[card.expr]
-      let val = result?.value.map { String(format: "%.2f", $0) } ?? "未定义"
+      let val = result?.value.map { SMDisplayPreferences.number($0) } ?? "未定义"
       let exact = result?.exact ?? ""
       let text = card.symbolic && !exact.isEmpty ? exact : val
       let hasError = result?.error != nil
@@ -416,15 +419,36 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
         ])
       let valueColor = hasError ? errorRed : accent
       let valueTitle = hasError ? "检查算式" : text
-      out.valueBtn.setAttributedTitle(
-        NSAttributedString(
-          string: valueTitle,
-          attributes: [
+      // The result remains a single toggle even when its contents use nested math views.
+      let typeset = exact.contains("sqrt") || exact.contains { "/√^÷".contains($0) }
+      let source = !hasError && card.symbolic && typeset ? exact : ""
+      if source != out.exactSource {
+        out.exactSource = source
+        out.exactView?.removeFromSuperview()
+        out.exactView = nil
+        if !source.isEmpty {
+          let tokens = tokenize(source)
+          let math = expression(tokens, tokens.indices, i, font, 0)
+          math.isUserInteractionEnabled = false
+          math.translatesAutoresizingMaskIntoConstraints = false
+          out.valueBtn.setAttributedTitle(nil, for: .normal)
+          out.valueBtn.addSubview(math)
+          NSLayoutConstraint.activate([
+            math.leadingAnchor.constraint(equalTo: out.valueBtn.leadingAnchor),
+            math.trailingAnchor.constraint(equalTo: out.valueBtn.trailingAnchor),
+            math.topAnchor.constraint(equalTo: out.valueBtn.topAnchor),
+            math.bottomAnchor.constraint(equalTo: out.valueBtn.bottomAnchor)
+          ])
+          out.exactView = math
+        }
+      }
+      if source.isEmpty {
+        out.valueBtn.setAttributedTitle(
+          NSAttributedString(string: valueTitle, attributes: [
             .font: UIFont.monospacedDigitSystemFont(ofSize: font, weight: .bold),
-            .foregroundColor: valueColor,
-            .shadow: haloShadow,
-          ]),
-        for: .normal)
+            .foregroundColor: valueColor, .shadow: haloShadow,
+          ]), for: .normal)
+      }
       out.valueBtn.accessibilityLabel = "切换符号值 " + valueTitle
 
       if locked && !out.wasConstant {
@@ -452,14 +476,14 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
         borderWidth: 0.5,
         shadowOpacity: isDark ? 0.25 : 0.06,
         interactive: false)
-      control.label.setTitle("\(control.key) = " + String(format: "%.3g", value), for: .normal)
+      control.label.setTitle("\(control.key) = " + SMDisplayPreferences.number(value), for: .normal)
       control.label.setTitleColor(ink, for: .normal)
       control.slider.minimumTrackTintColor = accent
       control.slider.maximumTrackTintColor = isDark ? UIColor.white.withAlphaComponent(0.16) : UIColor.black.withAlphaComponent(0.10)
       for (stop, chip) in control.chips {
         let hit = abs(value - stop) < 0.025
-        let tint = hit ? accent : (isDark ? mutedGray : .secondaryLabel)
-        chip.backgroundColor = hit ? accent.withAlphaComponent(isDark ? 0.24 : 0.14) : .clear
+        let tint = hit ? accent : ink.withAlphaComponent(0.82)
+        chip.backgroundColor = hit ? accent.withAlphaComponent(0.14) : .clear
         chip.tintColor = tint
         chip.setTitleColor(tint, for: .normal)
       }
@@ -614,20 +638,21 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
 
     for key in data.results[card.expr]?.params ?? [] {
       let glassBar = SampiGlassPillView()
-      glassBar.applyCornerRadius(17)
+      glassBar.isolatesBackground = true
+      glassBar.applyCornerRadius(18)
       glassBar.applyMaterial(
         solidColor: isDark ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 1) : .white,
         borderColor: plateBorderColor,
         borderWidth: 0.5,
         shadowOpacity: isDark ? 0.25 : 0.06,
         interactive: false)
-      glassBar.heightAnchor.constraint(equalToConstant: 34).isActive = true
+      glassBar.heightAnchor.constraint(equalToConstant: 36).isActive = true
       let row = glassBar.stack
       row.axis = .horizontal
       row.alignment = .center
       row.spacing = 4
       row.isLayoutMarginsRelativeArrangement = true
-      row.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 4)
+      row.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
 
       let label = button(key, font: 11.5, color: ink) { me, _ in me.editParameter(key) }
       label.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -646,7 +671,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
           if let snapped = stops.first(where: { abs($0 - x) < 0.025 }) {
             if self.lastSnappedStop[key] != snapped {
               self.lastSnappedStop[key] = snapped
-              self.haptic.selectionChanged()
+              if SMDisplayPreferences.haptics() { self.haptic.selectionChanged() }
               self.haptic.prepare()
             }
             self.doc.params[key] = snapped
@@ -685,20 +710,17 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
           chip.contentEdgeInsets = UIEdgeInsets(top: 0, left: 7, bottom: 0, right: 7)
         }
         chip.accessibilityLabel = tick
-        chip.layer.cornerRadius = 13
+        chip.layer.cornerRadius = 14
         chip.layer.cornerCurve = .continuous
         chip.backgroundColor = .clear
         chip.tintColor = isDark ? mutedGray : .secondaryLabel
         chip.setTitleColor(isDark ? mutedGray : .secondaryLabel, for: .normal)
-        chip.widthAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
-        chip.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        chip.widthAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
+        chip.heightAnchor.constraint(equalToConstant: 28).isActive = true
         chip.addAction(
           UIAction { [weak self] _ in
             guard let self else { return }
-            let raw = tick == "½" ? "1/2" : tick
-            if let val = self.evaluateConstant?(raw) ?? Double(raw) {
-              self.setParameter(key, val)
-            }
+            self.setParameter(key, stopVal)
           }, for: .touchUpInside)
         chips.append((stopVal, chip))
         row.addArrangedSubview(chip)
@@ -858,8 +880,20 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     dwell = nil
     candidate = nil
     previewBox.removeFromSuperview()
-    alignGuide.removeFromSuperview()
+  }
+
+  private func endAlignment() {
     lastAlignedX = nil
+    guard alignGuide.superlayer != nil, alignGuide.opacity > 0 else { return }
+    let fade = CABasicAnimation(keyPath: "opacity")
+    fade.fromValue = 1
+    fade.toValue = 0
+    fade.duration = 0.18
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    alignGuide.opacity = 0
+    CATransaction.commit()
+    alignGuide.add(fade, forKey: "fade")
   }
 
   private func clearActiveFractionBar() {
@@ -928,26 +962,31 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     case .changed:
       let delta = gesture.translation(in: self)
       var p = clamped(CGPoint(x: start.x + delta.x, y: start.y + delta.y), panel.frame.size)
-      var alignedX: CGFloat?
-      for (j, v) in panels where j != i && !v.isHidden && v.alpha > 0.5 {
-        if abs(p.x - v.frame.minX) < 8 {
-          alignedX = v.frame.minX
-          p.x = v.frame.minX
-          break
-        }
+      let edges = panels.compactMap { j, v -> CGFloat? in
+        guard j != i, !v.isHidden, v.alpha > 0.5 else { return nil }
+        return v.frame.minX
       }
-      if let ax = alignedX {
-        alignGuide.backgroundColor = accent.withAlphaComponent(0.55)
-        alignGuide.isUserInteractionEnabled = false
-        alignGuide.frame = CGRect(x: ax, y: 0, width: 0.5, height: bounds.height)
-        if alignGuide.superview !== self { addSubview(alignGuide) }
+      if let ax = edges.min(by: { abs(p.x - $0) < abs(p.x - $1) }), abs(p.x - ax) < 8 {
+        p.x = ax
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: ax, y: 0))
+        path.addLine(to: CGPoint(x: ax, y: bounds.height))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        alignGuide.removeAnimation(forKey: "fade")
+        alignGuide.opacity = 1
+        alignGuide.strokeColor = accent.withAlphaComponent(0.55).cgColor
+        alignGuide.lineDashPattern = [4, 4]
+        alignGuide.path = path.cgPath
+        if alignGuide.superlayer == nil { layer.addSublayer(alignGuide) }
+        CATransaction.commit()
         if lastAlignedX != ax {
           lastAlignedX = ax
-          haptic.selectionChanged()
+          if SMDisplayPreferences.haptics() { haptic.selectionChanged() }
           haptic.prepare()
         }
       } else {
-        alignGuide.removeFromSuperview()
+        alignGuide.removeFromSuperlayer()
         lastAlignedX = nil
       }
       panel.layer.setAffineTransform(originalTransform.concatenating(CGAffineTransform(translationX: p.x - start.x, y: p.y - start.y)))
@@ -975,7 +1014,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
       divide = bottom
       let timer = Timer(timeInterval: 0.28, repeats: false) { [weak self] _ in
         guard let self, let v = self.panels[j] else { return }
-        self.haptic.selectionChanged()
+        if SMDisplayPreferences.haptics() { self.haptic.selectionChanged() }
         self.haptic.prepare()
         self.preview.text = self.divide ? "松开合并成分式" : "松开相加"
         self.preview.textAlignment = .center
@@ -1004,6 +1043,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
       dwell = timer
       RunLoop.main.add(timer, forMode: .common)
     case .ended:
+      endAlignment()
       dragIndex = nil
       if hoveredIndex != i { setCardHighlighted(i, active: false) }
       defer { cancelMerge() }
@@ -1021,6 +1061,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
         publish()
       }
     case .cancelled, .failed:
+      endAlignment()
       dragIndex = nil
       if hoveredIndex != i { setCardHighlighted(i, active: false) }
       cancelMerge()
@@ -1101,11 +1142,11 @@ extension GeometryFormulas {
         line.heightAnchor.constraint(equalToConstant: 7).isActive = true
         let rule = UIView()
         rule.backgroundColor = ink
-        rule.layer.cornerRadius = 0.75
+        rule.layer.cornerRadius = 0.5
         rule.translatesAutoresizingMaskIntoConstraints = false
         rule.isUserInteractionEnabled = false
         line.addSubview(rule)
-        let ruleH = rule.heightAnchor.constraint(equalToConstant: 1.5)
+        let ruleH = rule.heightAnchor.constraint(equalToConstant: 1)
         line.ruleView = rule
         line.ruleHeightConstraint = ruleH
         NSLayoutConstraint.activate([
@@ -1155,6 +1196,17 @@ extension GeometryFormulas {
         return fraction
       }
       row.addArrangedSubview(expression(tokens, lhs, i, font, depth + 1))
+      if op == "^" {
+        let power = expression(tokens, rhs, i, max(10, font * 0.68), depth + 1)
+        let raised = stack(.vertical, spacing: 0)
+        raised.addArrangedSubview(power)
+        let spacer = UIView()
+        spacer.heightAnchor.constraint(equalToConstant: font * 0.9).isActive = true
+        raised.addArrangedSubview(spacer)
+        row.spacing = 0
+        row.addArrangedSubview(raised)
+        return row
+      }
       let symbol = op == "*" ? "·" : op
       row.addArrangedSubview(
         button(symbol, font: font, color: ink) { me, _ in

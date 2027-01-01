@@ -4327,14 +4327,11 @@ pub unsafe extern "C" fn sf_math_frame(
                         if is_draggable { 4.8 } else { 3.2 },
                         |x| x.width as f32 + (if is_draggable { 2.5 } else { 1.2 }),
                     );
+                    let active = is_draggable && (is_selected || b.dragged_node() == Some(i));
+                    let pr = if active { pr * 1.16 } else { pr };
                     if is_draggable && !is_constr && !(s.director_enabled && dstate == 2) {
-                        if !s.highlight.contains_key(&key) {
-                            color = [0.114, 0.306, 0.847]; // #1D4ED8
-                        }
-                        emit(x, y, x, y, pr + 3.4, blend_with_white(color, 0.20));
-                    }
-                    if is_selected {
-                        emit(x, y, x, y, pr + 4.2, halo);
+                        // Negative radius marks a translucent point halo in the stroke buffer.
+                        emit(x, y, x, y, -(pr + if active { 5.0 } else { 3.8 }), color);
                     }
                     emit(x, y, x, y, pr, color);
                     if is_constr {
@@ -5909,6 +5906,29 @@ mod tests {
             assert_eq!(sf_math_eval(h, 0, 2.), 7.);
             sf_math_destroy(h);
         }
+    }
+
+    #[test]
+    fn draggable_point_keeps_swatch_color_in_core_and_halo() {
+        let h = sf_math_create();
+        let point = exec_json(h, r#"{"action":"tool","tool":"point","picks":[{"kind":"world","x":1,"y":2}],"radius":0.1}"#);
+        assert_eq!(point.get("ok"), Some(&J::Bool(true)));
+        let result = exec_json(h, r##"{"action":"style","key":"n0","color":"#dc2626","width":4}"##);
+        assert_eq!(result.get("ok"), Some(&J::Bool(true)));
+        let mut buf = vec![Stroke::default(); 4096];
+        let count = unsafe {
+            sf_math_frame(h, 800., 600., 0., 0., 60., 0., 0., 0., buf.as_mut_ptr(), 4096)
+        };
+        assert!(count > 0);
+        let point = buf[..count as usize].iter().filter(|line| line.endpoints == [460., 180., 460., 180.]);
+        let mut radii = Vec::new();
+        for line in point {
+            assert_eq!(line.style[..3], hex_to_rgb("#dc2626"));
+            radii.push(line.style[3]);
+        }
+        assert_eq!(radii.len(), 2);
+        assert!(radii[0] < 0. && radii[1] > 0.);
+        sf_math_destroy(h);
     }
 
     #[test]

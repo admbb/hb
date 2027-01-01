@@ -26,7 +26,7 @@ vertex MathOut mathVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     float2 delta = ends.zw - ends.xy;
     float len = length(delta);
     float2 dir = len > 0 ? delta / len : float2(1,0);
-    float pad = style.w + 1;
+    float pad = abs(style.w) + 1;
     float2 local = float2((vid & 1) ? len+pad : -pad, (vid & 2) ? pad : -pad);
     float2 p = ends.xy + dir * local.x + float2(-dir.y,dir.x)*local.y;
     return {float4(p/size*float2(2,-2)+float2(-1,1),0,1),local,len,style};
@@ -35,6 +35,9 @@ fragment float4 mathFragment(MathOut in [[stage_in]]) {
     float2 d = in.local - float2(clamp(in.local.x,0.0f,in.length),0);
     float dist = length(d);
     float aa = max(0.15f, fwidth(dist)*0.5f);
-    float a = 1-smoothstep(in.style.w-aa,in.style.w+aa,dist);
+    float radius = abs(in.style.w);
+    float a = in.style.w < 0
+        ? 0.24f * (1 - smoothstep(radius * 0.5f, radius + aa, dist))
+        : 1 - smoothstep(radius-aa, radius+aa, dist);
     return float4(in.style.rgb*a,a);
 }

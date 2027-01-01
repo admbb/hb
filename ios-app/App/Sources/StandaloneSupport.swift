@@ -88,7 +88,7 @@ enum SFDesignTokens {
       return glass
     }
     #endif
-    return UIBlurEffect(style: .systemUltraThinMaterialLight)
+    return UIBlurEffect(style: .systemMaterial)
   }
 }
 
@@ -180,6 +180,7 @@ final class SampiGlassPillView: UIView {
   let stack = UIStackView()
   private let effectView = UIVisualEffectView(effect: nil)
   private let fallbackFill = UIView()
+  var isolatesBackground = false
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -237,7 +238,7 @@ final class SampiGlassPillView: UIView {
       effectView.effect = fx
       effectView.isHidden = (fx == nil)
       // Unified subtle translucent tint over single-layer glass.
-      fallbackFill.backgroundColor = isDark
+      fallbackFill.backgroundColor = isolatesBackground ? solidColor.withAlphaComponent(0.86) : isDark
         ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 0.18)
         : UIColor.white.withAlphaComponent(0.25)
       fallbackFill.isHidden = false
@@ -254,7 +255,7 @@ final class SampiGlassPillView: UIView {
 
 struct SFMotion {
   static func animatePresence(
-    _ view: UIView, show: Bool, slideOffsetX: CGFloat = 0, completion: (() -> Void)? = nil
+    _ view: UIView, show: Bool, slideOffsetX: CGFloat = 0, slideOffsetY: CGFloat = 0, completion: (() -> Void)? = nil
   ) {
     let reduce = UIAccessibility.isReduceMotionEnabled
     if show {
@@ -272,7 +273,7 @@ struct SFMotion {
         } completion: { _ in completion?() }
       } else {
         view.alpha = 0
-        let startTransform = CGAffineTransform(translationX: slideOffsetX, y: 0).scaledBy(x: 0.96, y: 0.96)
+        let startTransform = CGAffineTransform(translationX: slideOffsetX, y: slideOffsetY).scaledBy(x: 0.96, y: 0.96)
         view.transform = startTransform
         let animator = UIViewPropertyAnimator(duration: 0.32, dampingRatio: 0.86) {
           view.alpha = 1
@@ -291,13 +292,14 @@ struct SFMotion {
         UIView.animate(withDuration: 0.15, delay: 0, options: [.curveEaseIn, .beginFromCurrentState]) {
           view.alpha = 0
         } completion: { _ in
+          guard view.alpha < 0.05 else { completion?(); return }
           view.isHidden = true
           view.alpha = 1
           view.transform = .identity
           completion?()
         }
       } else {
-        let endTransform = CGAffineTransform(translationX: slideOffsetX, y: 0).scaledBy(x: 0.96, y: 0.96)
+        let endTransform = CGAffineTransform(translationX: slideOffsetX, y: slideOffsetY).scaledBy(x: 0.96, y: 0.96)
         let animator = UIViewPropertyAnimator(duration: 0.24, dampingRatio: 0.92) {
           view.alpha = 0
           view.transform = endTransform

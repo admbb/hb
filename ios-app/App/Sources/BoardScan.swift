@@ -411,7 +411,7 @@ final class BoardScan: UIView {
       target = e
       if lastSnappedExtremum != e {
         lastSnappedExtremum = e
-        haptic.selectionChanged()
+        if SMDisplayPreferences.haptics() { haptic.selectionChanged() }
         haptic.prepare()
       }
     } else {

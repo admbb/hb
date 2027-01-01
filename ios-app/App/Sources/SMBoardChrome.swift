@@ -64,10 +64,12 @@ import UIKit
       let next = SFDesignTokens.makeGlassEffect(interactive: interactive)
       fx.effect = next
       fx.isHidden = (next == nil)
+      let strong = host is SMSelectionStyleBar
       tint.backgroundColor = isDark
-        ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 0.18)
-        : UIColor.white.withAlphaComponent(0.25)
+        ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: strong ? 0.68 : 0.18)
+        : UIColor.white.withAlphaComponent(strong ? 0.72 : 0.25)
     }
+    host.isOpaque = false
     host.backgroundColor = .clear
     host.layer.borderColor = hairline.cgColor
     host.layer.borderWidth = hairlineWidth
@@ -85,6 +87,7 @@ import UIKit
     hairline: UIColor,
     hairlineWidth: CGFloat
   ) {
+    stack.isOpaque = false
     stack.backgroundColor = .clear
     stack.spacing = 2
     stack.isLayoutMarginsRelativeArrangement = true

@@ -162,9 +162,6 @@ import UniformTypeIdentifiers
     private var hairline: UIColor {
       isDarkTheme ? UIColor.white.withAlphaComponent(0.10) : UIColor.black.withAlphaComponent(0.08)
     }
-    private var dockBg: UIColor {
-      isDarkTheme ? UIColor(red: 0.086, green: 0.094, blue: 0.110, alpha: 1) : UIColor(red: 0.969, green: 0.973, blue: 0.965, alpha: 1)
-    }
     private var cardBg: UIColor {
       isDarkTheme ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 1) : .white
     }
@@ -302,7 +299,6 @@ import UniformTypeIdentifiers
     private let edge = UIView()
     private let divider = UIView()
     private let laser = UIView()
-    private let actions = UIStackView()
     private let readingPill = SampiGlassPillView()
     private let reading = UILabel()
     private let editor = UIStackView()
@@ -312,7 +308,6 @@ import UniformTypeIdentifiers
     private var selectedMetrics = [String]()
     private var addingMetric = false
     private var overlaysHidden = false
-    private var restoreOverlayTap: UITapGestureRecognizer?
     private var split: CGFloat = 0.62
     private var peek: String?
     private var lastBeat: String?
@@ -320,7 +315,6 @@ import UniformTypeIdentifiers
     private var revealStart = 0.0
     private var presentingBeat: Bool { directorEnabled && directorMode == "present" }
     private var hud = BoardHUD()
-    private var lastTap = CGPoint(x: 60, y: 120)
     private let restoreBeatPill = SFDesignTokens.button()
 
     // UI v2: Unified Top-Center Workspace Mode Switcher (2D | 3D | 自由表达式)
@@ -403,12 +397,7 @@ import UniformTypeIdentifiers
     private let settingsTopBtn = SFDesignTokens.button()
     private let toggleDockBtn = SFDesignTokens.button(type: .custom)
     private let focusExitPill = SFDesignTokens.button()
-    private let vpGridBtn = SFDesignTokens.button()
-    private let vpSnapBtn = SFDesignTokens.button()
-    private let vpAxisBtn = SFDesignTokens.button()
-    private let vpAngleBtn = SFDesignTokens.button()
-
-    private var vpExpandedViews: [UIView] = []
+    private weak var brandPanel: SMBrandPopoverView?
     private let tabContainer = UIView()
     private var tabContainerHeight: NSLayoutConstraint!
     private var pagesTopConstraint: NSLayoutConstraint!
@@ -417,8 +406,9 @@ import UniformTypeIdentifiers
     private let keyStrip = UIStackView()
     private var sepViews: [UIView] = []
     private var hairlineViews: [UIView] = []
-    private let smartScroll = UIScrollView()
-    private let smartBar = UIStackView()
+    private let selectionMath = SMSelectionMathBar()
+    private let selectionStyle = SMSelectionStyleBar()
+    private var selectionState: SelectionBarState?
     private let statusBar = UIStackView()
     private let pauseStatusBtn = SFDesignTokens.button()
     private let settingWrap = UIStackView()
@@ -432,7 +422,6 @@ import UniformTypeIdentifiers
     private let cancelBtn = SFDesignTokens.button()
 
 
-    private let output = SFDesignTokens.button()
     private let dock = UIStackView()
     private let dockHandle = UIView()
     private let pages = UIStackView()
@@ -448,7 +437,9 @@ import UniformTypeIdentifiers
     private let driverButton = SFDesignTokens.button()
     private let phaseLabel = UILabel()
     private let locusButton = SFDesignTokens.button()
-    private let objects = UITableView(frame: .zero, style: .plain)
+    private let objects = UITableView(frame: .zero, style: .grouped)
+    // Store original curve-first indices so a layer change never renumbers engine keys.
+    private var algebraSections: [[Int]] = [[], []]
     private let selector = SFDesignTokens.button()
     private let input = UITextField()
     private let probeBar = UIStackView()
@@ -573,7 +564,6 @@ import UniformTypeIdentifiers
       applyThemeColors()
       refreshTools()
       objects.reloadData()
-      buildSmartBar()
     }
 
     @objc private func accessibilityDidChange() {
@@ -585,7 +575,7 @@ import UniformTypeIdentifiers
       view.tintColor = accent
       plot.paperTheme = paperTheme
 
-      for p in [topLeft, topRight, directorBar, actions, editor, presentBar, dock, derivPanel, scan] {
+      for p in [topLeft, topRight, directorBar, selectionMath, selectionStyle, editor, presentBar, dock, derivPanel, scan] {
         updateGlassBackdrop(for: p)
       }
       derivTopLine.isHidden = true
@@ -594,7 +584,7 @@ import UniformTypeIdentifiers
       derivReadoutLabel.textColor = ink2
       derivTitleLabel.textColor = .label
       formulas.applyTheme(isDark: isDarkTheme, paperColor: paperTheme.bgColor)
-      updateGlassBackdrop(for: smartScroll)
+      syncSelectionBars()
       updateGlassBackdrop(for: focusExitPill)
       readingPill.applyMaterial(
         solidColor: isDarkTheme ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 1) : .white,
@@ -607,6 +597,7 @@ import UniformTypeIdentifiers
       for v in sepViews { v.backgroundColor = hairline }
       for v in hairlineViews { v.backgroundColor = hairline }
 
+      tabContainer.isOpaque = false
       tabContainer.backgroundColor = .clear
       pages.backgroundColor = isDarkTheme ? UIColor.white.withAlphaComponent(0.08) : UIColor.black.withAlphaComponent(0.05)
       pages.layer.cornerRadius = 18
@@ -624,7 +615,7 @@ import UniformTypeIdentifiers
       readout.textColor = ink
       propertiesBtn.setTitleColor(ink2, for: .normal)
       propertiesBtn.tintColor = ink2
-      parameterBar.backgroundColor = cardBg
+      parameterBar.backgroundColor = .clear
       parameterButton.setTitleColor(ink, for: .normal)
       slider.minimumTrackTintColor = accent
       playback.tintColor = accent
@@ -641,13 +632,12 @@ import UniformTypeIdentifiers
         ink: ink, ink2: ink2, ink3: ink3,
         cardBg: cardBg, hoverBg: hoverBg,
         actionFill: actionFill, onActionFill: onActionFill)
-      brandLogoBtn.menu = buildBrandMenu()
+      brandPanel?.update(brandState)
 
       undoTopBtn.tintColor = ink2
       redoTopBtn.tintColor = ink2
       focusTopBtn.tintColor = focusMode ? accent : ink2
       settingsTopBtn.tintColor = ink2
-      output.tintColor = ink2
       syncFormulaButtonColor()
 
       if let doneKey = entryRow.arrangedSubviews.last as? UIButton {
@@ -695,6 +685,11 @@ import UniformTypeIdentifiers
     func presentAppSettings() {
       guard presentedViewController == nil else { return }
       let vc = SMAppSettingsViewController(hostWindow: view.window)
+      vc.onPrecisionChange = { [weak self] in
+        self?.hud.refresh(fast: false)
+        self?.syncSelectionBars()
+        self?.checkExpression()
+      }
       present(vc, animated: true)
     }
 
@@ -794,11 +789,11 @@ import UniformTypeIdentifiers
       twoFingerHide.numberOfTouchesRequired = 2
       twoFingerHide.cancelsTouchesInView = false
       plot.addGestureRecognizer(twoFingerHide)
-      let restoreTap = UITapGestureRecognizer(target: self, action: #selector(restoreAllOverlays))
-      restoreTap.numberOfTouchesRequired = 1
-      restoreTap.isEnabled = false
-      plot.addGestureRecognizer(restoreTap)
-      restoreOverlayTap = restoreTap
+      let blankTap = UITapGestureRecognizer(target: self, action: #selector(doubleTapBlank(_:)))
+      blankTap.numberOfTapsRequired = 2
+      blankTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+      blankTap.cancelsTouchesInView = false
+      plot.addGestureRecognizer(blankTap)
       let pencilInteraction = UIPencilInteraction()
       pencilInteraction.delegate = self
       view.addInteraction(pencilInteraction)
@@ -1106,22 +1101,23 @@ import UniformTypeIdentifiers
         self, selector: #selector(refreshBrandLogo), name: .smAppIconDidChange, object: nil)
       refreshBrandLogo()
       brandLogoBtn.titleLabel?.numberOfLines = 1
-      brandLogoBtn.setTitle(" ▾", for: .normal)
+      brandLogoBtn.setTitle(" SampiMath ▾", for: .normal)
       brandLogoBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
       brandLogoBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
       brandLogoBtn.layer.cornerRadius = 18
       brandLogoBtn.layer.cornerCurve = .continuous
       brandLogoBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
-      brandLogoBtn.accessibilityLabel = "文件"
-      brandLogoBtn.showsMenuAsPrimaryAction = true
-      brandLogoBtn.menu = buildBrandMenu()
-
+      brandLogoBtn.accessibilityLabel = "SampiMath"
+      brandLogoBtn.addTarget(self, action: #selector(openBrandPanel), for: .touchUpInside)
       topLeft.addArrangedSubview(brandLogoBtn)
 
 
       // 2. Top-Right Adaptive Liquid Glass Actions Pill (Undo / Redo / = 算式 / ▶ 演播 / ▤)
       makePill(topRight, interactive: true)
+      topRight.insetsLayoutMarginsFromSafeArea = false
       topRight.spacing = 5
+      topRight.layer.cornerCurve = .circular
+      topRight.clipsToBounds = true
       undoTopBtn.setImage(
         UIImage(systemName: "arrow.uturn.backward", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)),
         for: .normal)
@@ -1160,7 +1156,7 @@ import UniformTypeIdentifiers
       toggleDockBtn.setTitle(nil, for: .normal)
       toggleDockBtn.setImage(UIImage(systemName: "sidebar.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)), for: .normal)
       toggleDockBtn.layer.cornerRadius = 18
-      toggleDockBtn.layer.cornerCurve = .continuous
+      toggleDockBtn.layer.cornerCurve = .circular
       toggleDockBtn.clipsToBounds = true
       toggleDockBtn.adjustsImageWhenHighlighted = false
       toggleDockBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
@@ -1189,7 +1185,6 @@ import UniformTypeIdentifiers
       topRight.addArrangedSubview(undoTopBtn)
       topRight.addArrangedSubview(redoTopBtn)
       topRight.addArrangedSubview(hudSep())
-      setupExport()
       topRight.addArrangedSubview(formulaButton)
       topRight.addArrangedSubview(directorModeToggleBtn)
       topRight.addArrangedSubview(toggleDockBtn)
@@ -1210,28 +1205,13 @@ import UniformTypeIdentifiers
       focusExitPill.addAction(UIAction { [weak self] _ in self?.exitFocusMode() }, for: .touchUpInside)
       view.addSubview(focusExitPill)
 
-      // 3. Top-Center Context Smart Action Capsule
-      smartScroll.showsHorizontalScrollIndicator = false
-      smartScroll.backgroundColor = .clear
-      smartScroll.layer.cornerRadius = 22
-      smartScroll.layer.cornerCurve = .continuous
-      attachGlassBackdrop(to: smartScroll, cornerRadius: 22, interactive: true)
-      updateGlassBackdrop(for: smartScroll)
-      smartScroll.isHidden = true
-      smartBar.spacing = 4
-      smartBar.alignment = .center
-      smartBar.isLayoutMarginsRelativeArrangement = true
-      smartBar.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
-      smartBar.translatesAutoresizingMaskIntoConstraints = false
-      smartScroll.addSubview(smartBar)
-      NSLayoutConstraint.activate([
-        smartBar.leadingAnchor.constraint(equalTo: smartScroll.contentLayoutGuide.leadingAnchor),
-        smartBar.trailingAnchor.constraint(equalTo: smartScroll.contentLayoutGuide.trailingAnchor),
-        smartBar.topAnchor.constraint(equalTo: smartScroll.contentLayoutGuide.topAnchor),
-        smartBar.bottomAnchor.constraint(equalTo: smartScroll.contentLayoutGuide.bottomAnchor),
-        smartBar.heightAnchor.constraint(equalTo: smartScroll.frameLayoutGuide.heightAnchor),
-      ])
-      view.addSubview(smartScroll)
+      selectionMath.installClose()
+      selectionMath.accessibilityIdentifier = "selection.math"
+      selectionStyle.accessibilityIdentifier = "selection.style"
+      for bar in [selectionMath, selectionStyle] as [SMSelectionBar] {
+        bar.delegate = self
+        attachGlassBackdrop(to: bar, cornerRadius: 22, interactive: false)
+      }
 
       // 4. Bottom-Center Dark Tool Status Bar
       statusBar.backgroundColor = statusDark
@@ -1352,100 +1332,7 @@ import UniformTypeIdentifiers
       }
 
 
-      vpGridBtn.setTitle(" 网格", for: .normal)
-      vpGridBtn.setImage(MathSVGIcon.image(path: MathSVGIcon.grid, size: 14), for: .normal)
-      vpGridBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
-      vpGridBtn.layer.cornerRadius = 14
-      vpGridBtn.widthAnchor.constraint(equalToConstant: 52).isActive = true
-      vpGridBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
-      vpGridBtn.accessibilityLabel = "网格"
-      vpGridBtn.addAction(UIAction { [weak self] _ in
-        guard let self else { return }
-        self.resetDraft()
-        let turningOn = !self.showGrid
-        if self.session.apply(39) {
-          self.autoSnapEnabled = turningOn
-          if turningOn && !self.snapGrid { _ = self.session.apply(40) }
-          if !turningOn && self.snapGrid { _ = self.session.apply(40) }
-          self.updateMenu(); self.plot.refresh()
-        }
-      }, for: .touchUpInside)
-
-      vpSnapBtn.setTitle("吸附", for: .normal)
-      vpSnapBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
-      vpSnapBtn.layer.cornerRadius = 14
-      vpSnapBtn.widthAnchor.constraint(equalToConstant: 38).isActive = true
-      vpSnapBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
-      vpSnapBtn.accessibilityLabel = "吸附"
-      vpSnapBtn.addAction(UIAction { [weak self] _ in
-        guard let self else { return }
-        self.resetDraft()
-        let turningOn = !(self.snapGrid || (self.showGrid && self.autoSnapEnabled))
-        if turningOn != self.snapGrid {
-          _ = self.session.apply(40)
-        }
-        self.autoSnapEnabled = turningOn
-        self.updateMenu(); self.plot.refresh()
-      }, for: .touchUpInside)
-
-      vpAxisBtn.setTitle(" 坐标轴", for: .normal)
-      vpAxisBtn.setImage(MathSVGIcon.image(path: MathSVGIcon.axes, size: 14), for: .normal)
-      vpAxisBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
-      vpAxisBtn.layer.cornerRadius = 14
-      vpAxisBtn.widthAnchor.constraint(equalToConstant: 64).isActive = true
-      vpAxisBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
-      vpAxisBtn.accessibilityLabel = "坐标轴"
-      vpAxisBtn.addAction(UIAction { [weak self] _ in
-        guard let self else { return }
-        self.resetDraft()
-        if self.session.apply(41) { self.updateMenu(); self.plot.refresh() }
-      }, for: .touchUpInside)
-
-      vpAngleBtn.setTitle("RAD", for: .normal)
-      vpAngleBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .semibold)
-      vpAngleBtn.layer.cornerRadius = 14
-      vpAngleBtn.widthAnchor.constraint(equalToConstant: 40).isActive = true
-      vpAngleBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
-      vpAngleBtn.accessibilityLabel = "角度制"
-      vpAngleBtn.addAction(UIAction { [weak self] _ in
-        guard let self else { return }
-        self.resetDraft()
-        if self.exec(["action": "toggle_angle_unit"]) != nil {
-          self.updateMenu()
-          self.plot.refresh()
-        }
-      }, for: .touchUpInside)
-
-      let zoomOutBtn = sfControl("", "minus", 28) { owner in
-        owner.resetDraft()
-        owner.plot.zoom = max(1, owner.plot.zoom * 0.8)
-        owner.commitViewport()
-        owner.plot.refresh()
-      }
-      zoomOutBtn.accessibilityLabel = "缩小"
-      let zoomInBtn = sfControl("", "plus", 28) { owner in
-        owner.resetDraft()
-        owner.plot.zoom = min(1e6, owner.plot.zoom * 1.25)
-        owner.commitViewport()
-        owner.plot.refresh()
-      }
-      zoomInBtn.accessibilityLabel = "放大"
-      let homeBtn = sfControl("", "scope", 28) { owner in
-        owner.resetDraft()
-        owner.plot.centerWorld = .zero
-        owner.plot.zoom = 62
-        owner.commitViewport()
-        owner.plot.refresh()
-      }
-      homeBtn.accessibilityLabel = "回到原点"
-      let fitBtn = control("", MathSVGIcon.image(path: MathSVGIcon.fitAll, size: 14), 28) { owner in
-        owner.fitAll()
-      }
-      fitBtn.accessibilityLabel = "适配全部"
-
-      vpExpandedViews = [vpGridBtn,vpSnapBtn,vpAxisBtn,vpAngleBtn,zoomOutBtn,zoomInBtn,homeBtn,fitBtn]
-
-      // 6. Right Dock (Sampi L1 Sheet — single-layer solid, physical 1px border!)
+      // Right drawer
       dock.axis = .vertical
       dock.backgroundColor = .clear
       dock.isOpaque = false
@@ -1453,6 +1340,7 @@ import UniformTypeIdentifiers
       dock.layer.borderWidth = hairlineWidth
       view.addSubview(dock)
 
+      tabContainer.isOpaque = false
       tabContainer.backgroundColor = .clear
       tabContainerHeight = tabContainer.heightAnchor.constraint(equalToConstant: 52)
       tabContainerHeight.isActive = true
@@ -1496,7 +1384,8 @@ import UniformTypeIdentifiers
       dock.addArrangedSubview(hairlineView())
 
       // Setup Layers Tab (m10 & m11 visible right inside the inspector!)
-      layersScroll.backgroundColor = dockBg
+      layersScroll.isOpaque = false
+      layersScroll.backgroundColor = .clear
       layersScroll.isHidden = true
       layersStack.axis = .vertical
       layersStack.spacing = 6
@@ -1519,11 +1408,15 @@ import UniformTypeIdentifiers
       algebra.addArrangedSubview(parameterBar)
       algebra.addArrangedSubview(motion)
 
+      objects.sectionFooterHeight = .leastNormalMagnitude
+      objects.estimatedSectionFooterHeight = 0
+      objects.sectionHeaderTopPadding = 0
       objects.dataSource = self
       objects.delegate = self
       objects.separatorInset = UIEdgeInsets(top: 0, left: 40, bottom: 0, right: 16)
       objects.separatorColor = hairline
-      objects.backgroundColor = dockBg
+      objects.backgroundColor = .clear
+      objects.isOpaque = false
       objects.keyboardDismissMode = .interactive
       objects.register(AlgebraRowCell.self, forCellReuseIdentifier: AlgebraRowCell.reuseID)
       algebra.addArrangedSubview(objects)
@@ -1578,7 +1471,8 @@ import UniformTypeIdentifiers
       entryRow.addArrangedSubview(input)
       entryRow.addArrangedSubview(doneKey)
       entryWrap.frame = CGRect(x: 0, y: 0, width: panelWidth, height: 94)
-      entryWrap.backgroundColor = dockBg
+      entryWrap.isOpaque = false
+      entryWrap.backgroundColor = .clear
       entryRow.translatesAutoresizingMaskIntoConstraints = false
       entryWrap.addSubview(entryRow)
       NSLayoutConstraint.activate([
@@ -1592,7 +1486,8 @@ import UniformTypeIdentifiers
       // Command autocomplete bar powered by Rust `command_catalog_json()`
       cmdSuggestScroll.showsHorizontalScrollIndicator = false
       cmdSuggestScroll.isHidden = true
-      cmdSuggestScroll.backgroundColor = dockBg
+      cmdSuggestScroll.isOpaque = false
+      cmdSuggestScroll.backgroundColor = .clear
       cmdSuggestScroll.heightAnchor.constraint(equalToConstant: 36).isActive = true
       cmdSuggestStack.axis = .horizontal
       cmdSuggestStack.spacing = 6
@@ -1658,112 +1553,22 @@ import UniformTypeIdentifiers
       refreshDisplay()
     }
 
-    private func buildBrandMenu() -> UIMenu {
-      let fileActions = [
-        UIAction(title: useDebugSandboxFile ? "保存" : "保存 .sfgraph", image: UIImage(systemName: "arrow.down.doc")) { [weak self] _ in self?.save() },
-        UIAction(title: useDebugSandboxFile ? "重开" : "打开 .sfgraph", image: UIImage(systemName: "folder")) { [weak self] _ in self?.reopen() },
-        UIAction(title: "清空画板", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
-          guard let self else { return }
-          let alert = UIAlertController(title:"清空画板和分镜？",message:"此操作同时移除算式和分镜，之后可撤销。",preferredStyle:.alert)
-          alert.addAction(UIAlertAction(title:"取消",style:.cancel))
-          alert.addAction(UIAlertAction(title:"新建空白画板",style:.destructive) { [weak self] _ in
-            guard let self else { return }
-            self.pause()
-            self.scan.close()
-            if self.exec(["action": "clear"]) != nil {
-            self.selectedKey = nil
-            self.picks.removeAll()
-            self.updateMenu()
-            self.plot.refresh()
-            self.setHint("画板已清空")
-            }
-          })
-          self.present(alert,animated:true)
-        },
-      ]
-      let calcMenu = UIMenu(
-        title: "示例 · 函数与微积分",
-        children: MathCatalog.calculusDemos.map { demo in
-          UIAction(title: "\(demo.title)  ·  \(demo.tag)") { [weak self] _ in self?.loadDemo(demo) }
-        })
-      let geoMenu = UIMenu(
-        title: "示例 · 几何与轨迹",
-        children: MathCatalog.geometryDemos.map { demo in
-          UIAction(title: "\(demo.title)  ·  \(demo.tag)") { [weak self] _ in self?.loadDemo(demo) }
-        })
-      // m10: Sketch / Construction layer submenu
-      let layerMenu = UIMenu(
-        title: "草图构造层",
-        image: UIImage(systemName: "square.3.layers.3d"),
-        children: [
-          UIAction(
-            title: drawLayer == "construction" ? "正在绘制草图（点此切回正式层）" : "切换到草图构造层绘制",
-            state: drawLayer == "construction" ? .on : .off
-          ) { [weak self] _ in
-            guard let self else { return }
-            let next = self.drawLayer == "construction" ? "formal" : "construction"
-            if self.exec(["action": "set_draw_layer", "layer": next]) != nil {
-              self.updateMenu(); self.plot.refresh()
-              self.setHint(next == "construction" ? "当前绘制：草图构造层" : "当前绘制：正式层")
-            }
-          },
-          UIMenu(
-            title: "草图可见性",
-            children: [("visible", "显示"), ("ghost", "淡化"), ("hidden", "隐藏")].map { val, title in
-              UIAction(title: title, state: constructionVis == val ? .on : .off) { [weak self] _ in
-                guard let self, self.exec(["action": "set_construction_vis", "vis": val]) != nil else { return }
-                self.updateMenu(); self.plot.refresh()
-              }
-            }),
-        ])
-      // m10: Director mode submenu
-      var dirItems: [UIAction] = [
-        UIAction(title: "自动拆分并启动分步推演", image: UIImage(systemName: "play.rectangle")) { [weak self] _ in
-          guard let self else { return }
-          if self.exec(["action": "director_auto_split"]) != nil {
-            self.updateMenu(); self.plot.refresh()
-            self.setHint(self.directorEnabled ? "导演模式已启动" : "暂无可拆分的正式对象")
-          }
-        },
-      ]
-      if !directorBeats.isEmpty {
-        dirItems.append(UIAction(title: directorEnabled ? "暂停退出导演模式" : "恢复导演模式") { [weak self] _ in
-          guard let self else { return }
-          if self.exec(["action": "director_set", "enabled": !self.directorEnabled]) != nil {
-            self.updateMenu(); self.plot.refresh()
-          }
-        })
-        dirItems.append(UIAction(title: "清除分步脚本", attributes: .destructive) { [weak self] _ in
-          guard let self else { return }
-          if self.exec(["action": "director_clear"]) != nil {
-            self.updateMenu(); self.plot.refresh()
-          }
-        })
-      }
-      dirItems.append(UIAction(title:"新图元仅本镜",state:onlyThisBeat ? .on : .off) { [weak self] _ in
+    private func confirmClear() {
+      let alert = UIAlertController(title:"清空画板和分镜？",message:"此操作同时移除算式和分镜，之后可撤销。",preferredStyle:.alert)
+      alert.addAction(UIAlertAction(title:"取消",style:.cancel))
+      alert.addAction(UIAlertAction(title:"新建空白画板",style:.destructive) { [weak self] _ in
         guard let self else { return }
-        self.runBoard(["action":"director_set_only_this_beat","enabled":!self.onlyThisBeat])
+        self.pause()
+        self.scan.close()
+        if self.exec(["action": "clear"]) != nil {
+          self.selectedKey = nil
+          self.picks.removeAll()
+          self.updateMenu()
+          self.plot.refresh()
+          self.setHint("画板已清空")
+        }
       })
-      let directorMenu = UIMenu(title: "分步推演（导演模式）", image: UIImage(systemName: "rectangle.stack.person.crop"), children: dirItems)
-      // m11: Symbolic & Dual Viewport toggles
-      let m11Menu = UIMenu(
-        title: "解析与符号",
-        image: UIImage(systemName: "function"),
-        children: [
-          UIAction(title: "精确符号值", state: exactLabels ? .on : .off) { [weak self] _ in
-            guard let self else { return }
-            if self.exec(["action": "set_m11_options", "exactLabels": !self.exactLabels]) != nil {
-              self.updateMenu(); self.plot.refresh()
-            }
-          },
-          UIAction(title: "导数同步双视口", state: dualView ? .on : .off) { [weak self] _ in
-            guard let self else { return }
-            if self.exec(["action": "set_m11_options", "dualView": !self.dualView]) != nil {
-              self.updateMenu(); self.plot.refresh()
-            }
-          },
-        ])
-      return UIMenu(children: fileActions + workspaceMenus() + [layerMenu, directorMenu, m11Menu, calcMenu, geoMenu])
+      present(alert, animated: true)
     }
 
     private func loadDemo(_ demo: MathDemoTemplate) {
@@ -1785,47 +1590,6 @@ import UniformTypeIdentifiers
       }
       onFileReplacement?()
       setHint("已载入示例：\(demo.title)")
-    }
-
-    private func setupExport() {
-      output.accessibilityLabel = "导出"
-      output.setImage(
-        UIImage(
-          systemName: "square.and.arrow.up",
-          withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)),
-        for: .normal)
-      output.tintColor = ink2
-      output.showsMenuAsPrimaryAction = true
-      output.layer.cornerRadius = 18
-      output.layer.cornerCurve = .continuous
-      output.widthAnchor.constraint(equalToConstant: 36).isActive = true
-      output.heightAnchor.constraint(equalToConstant: 36).isActive = true
-      var items = [
-        UIAction(title: "导出工程、PNG 和 PDF") { [weak self] _ in self?.exportPlot(nil) },
-        UIAction(title: "导出 LaTeX / TikZ") { [weak self] _ in self?.exportTikz() },
-      ]
-      if prepareCard != nil {
-        items.append(UIAction(title: "插入笔记卡片") { [weak self] _ in self?.exportPlot(false) })
-        items.append(UIAction(title: "更新原卡片") { [weak self] _ in self?.exportPlot(true) })
-      }
-      if cardSource != nil {
-        items.append(
-          UIAction(title: "读取卡片") { [weak self] _ in
-            guard let self, let model = self.cardSource?() else { return }
-            self.pause()
-            self.openCardModel(model)
-          })
-      }
-      if undoCard != nil {
-        items.append(
-          UIAction(title: "撤销卡片操作") { [weak self] _ in
-            guard let self else { return }
-            self.invalidateExport()
-            self.setHint(self.undoCard?() ?? "")
-          })
-      }
-      output.menu = UIMenu(children: items)
-
     }
 
     private func buildValueTablePanel() {
@@ -2102,6 +1866,9 @@ import UniformTypeIdentifiers
       let active = !picks.isEmpty
       let hasNum = MathCatalog.numericSpecs[selectedTool] != nil
       let isMulti = MathCatalog.multiIDs.contains(selectedTool)
+      if let state = selectionState, state.attaching != (attachingNode != nil) || state.playing != (clock != nil) {
+        syncSelectionBars()
+      }
       pauseStatusBtn.isHidden = clock == nil
       settingWrap.isHidden = !hasNum
       if let spec = MathCatalog.numericSpecs[selectedTool] {
@@ -2243,7 +2010,7 @@ import UniformTypeIdentifiers
 
       layersStack.addArrangedSubview(hairlineView())
       layersStack.addArrangedSubview(sectionLabel("草图可见性"))
-      let visSeg = UISegmentedControl(items: ["显示", "淡化", "隐藏"])
+      let visSeg = UISegmentedControl(items: SketchVisibility.allCases.map { $0.title })
       visSeg.selectedSegmentIndex = constructionVis == "hidden" ? 2 : (constructionVis == "ghost" ? 1 : 0)
       visSeg.addAction(UIAction { [weak self] _ in
         guard let self else { return }
@@ -2420,6 +2187,9 @@ import UniformTypeIdentifiers
         view.endEditing(true)
       }
       attachingNode = nil
+      if selectedKey != nil && !["move", "select"].contains(id) {
+        runBoard(["action": "select"])
+      }
       selectedTool = id
       picks.removeAll()
       penPoints.removeAll()
@@ -2521,7 +2291,7 @@ import UniformTypeIdentifiers
       parameterBar.spacing = 3
       parameterBar.isHidden = true
       parameterBar.alignment = .center
-      parameterBar.backgroundColor = .white
+      parameterBar.backgroundColor = .clear
       parameterBar.isLayoutMarginsRelativeArrangement = true
       parameterBar.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
       parameterButton.showsMenuAsPrimaryAction = true
@@ -2831,21 +2601,20 @@ import UniformTypeIdentifiers
     }
 
     private func refreshDisplay() {
-      let gridSnapOn = showGrid && (snapGrid || autoSnapEnabled)
-      mark(vpGridBtn, showGrid)
-      mark(vpSnapBtn, gridSnapOn)
-      mark(vpAxisBtn, showAxes)
-      brandLogoBtn.menu = buildBrandMenu()
-      vpAngleBtn.setTitle(angleDeg ? "DEG" : "RAD", for: .normal)
-      mark(vpAngleBtn, angleDeg)
       undoTopBtn.isEnabled = canUndo
       undoTopBtn.alpha = canUndo ? 1 : 0.62
       redoTopBtn.isEnabled = canRedo
       redoTopBtn.alpha = canRedo ? 1 : 0.62
       plot.axesVisible = showAxes
-      brandLogoBtn.menu = buildBrandMenu()
-      sketchButton.setTitle(drawLayer == "construction" ? "✓ 草图" : "草图", for: .normal)
-      visibilityButton.setTitle(["visible":"全亮","hidden":"隐藏","ghost":"透视"][constructionVis], for: .normal)
+      brandPanel?.update(brandState)
+      let sketching = drawLayer == "construction"
+      sketchButton.configuration = boardPill("草图", symbol: "pencil.and.outline",
+        color: sketching ? accent : ink2, fill: sketching ? accentSoft : .clear)
+      sketchButton.accessibilityTraits = sketching ? [.button, .selected] : .button
+      let visibility = SketchVisibility(rawValue: constructionVis) ?? .visible
+      visibilityButton.configuration = boardPill(visibility.title, symbol: visibility.symbol, color: ink2)
+      visibilityButton.accessibilityLabel = "草图" + visibility.title
+      visibilityButton.accessibilityHint = visibility == .hidden ? "轻点全亮，长按临时查看" : "轻点切换草图可见性"
       syncHUD()
       syncPresentation()
       if activeTab == 2 { rebuildLayersTab() }
@@ -2854,10 +2623,35 @@ import UniformTypeIdentifiers
     }
 
 
+    private enum SketchVisibility: String, CaseIterable {
+      case visible, ghost, hidden
+      var title: String {
+        switch self { case .visible: return "全亮"; case .ghost: return "透视"; case .hidden: return "隐藏" }
+      }
+      var symbol: String {
+        switch self { case .visible: return "eye"; case .ghost: return "circle.lefthalf.filled"; case .hidden: return "eye.slash" }
+      }
+    }
+
+    private func boardPill(_ title: String, symbol: String, color: UIColor, fill: UIColor = .clear) -> UIButton.Configuration {
+      var cfg = UIButton.Configuration.plain()
+      cfg.title = title
+      cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium))
+      cfg.imagePadding = 5
+      cfg.contentInsets = .init(top: 0, leading: 9, bottom: 0, trailing: 9)
+      cfg.baseForegroundColor = color
+      cfg.background.backgroundColor = fill
+      cfg.cornerStyle = .capsule
+      cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+        var attrs = $0
+        attrs.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        return attrs
+      }
+      return cfg
+    }
+
     private func updateDirectorBar() {
       guard directorEnabled, !directorBeats.isEmpty else {
-        directorBar.isHidden = false
-
         return
       }
       let idx = min(max(0, directorBeat), directorBeats.count - 1)
@@ -2892,13 +2686,8 @@ import UniformTypeIdentifiers
           self.updateMenu()
           self.plot.refresh()
         }, for: .touchUpInside)
-        target.setTitle("镜 \(i + 1)", for: .normal)
-        target.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        target.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
-        target.setTitleColor(i == idx ? .white : ink2, for: .normal)
-        target.backgroundColor = i == idx ? accent : .clear
-        target.layer.cornerRadius = 18
-        target.layer.cornerCurve = .continuous
+        target.configuration = boardPill(String(i + 1), symbol: "film",
+          color: i == idx ? .white : ink2, fill: i == idx ? accent : .clear)
         target.heightAnchor.constraint(equalToConstant: 36).isActive = true
         directorDotsStack.addArrangedSubview(target)
       }
@@ -3022,6 +2811,10 @@ import UniformTypeIdentifiers
       guard let st = session.state(view: plot.viewBox()) else { return }
       curvesState = st["curves"] as? [[String: Any]] ?? []
       nodesState = st["nodes"] as? [[String: Any]] ?? []
+      algebraSections = [[], []]
+      for (index, item) in (curvesState + nodesState).enumerated() {
+        algebraSections[item["layer"] as? String == "construction" ? 1 : 0].append(index)
+      }
       showGrid = st["grid"] as? Bool ?? true
       showAxes = st["axes"] as? Bool ?? true
       snapGrid = st["snapGrid"] as? Bool ?? false
@@ -3108,26 +2901,7 @@ import UniformTypeIdentifiers
             }
           })
       }
-      let styleMenus = curvesState.enumerated().compactMap { i, c -> UIMenu? in
-        guard let formula = c["raw"] as? String else { return nil }
-        return UIMenu(
-          title: "样式 · " + formula,
-          children: [("蓝色", "#2563eb"), ("红色", "#dc2626"), ("绿色", "#059669"), ("紫色", "#7c3aed")].map { name, color in
-            UIMenu(
-              title: name,
-              children: [1, 2, 4, 6].map { w in
-                UIAction(title: "线宽 \(w)") { [weak self] _ in
-                  guard let self else { return }
-                  self.pause()
-                  if self.exec(["action": "style", "key": "f\(i)", "color": color, "width": w]) != nil {
-                    self.updateMenu()
-                    self.plot.refresh()
-                  }
-                }
-              })
-          })
-      }
-      selector.menu = UIMenu(children: edits + analysisMenus + styleMenus + [templatesMenu])
+      selector.menu = UIMenu(children: edits + analysisMenus + [templatesMenu])
       propertiesBtn.menu = selector.menu
 
       if let algTab = pages.arrangedSubviews[0] as? UIButton {
@@ -3139,240 +2913,11 @@ import UniformTypeIdentifiers
       }
       updateMotion()
       refreshDisplay()
-      buildSmartBar()
       objects.reloadData()
       if input.isFirstResponder, let footer = objects.tableFooterView {
         objects.scrollRectToVisible(footer.frame, animated: false)
       }
       view.setNeedsLayout()
-    }
-
-    // MARK: - Top-Center Context Smart Action Bar
-    private func buildSmartBar() {
-      smartBar.arrangedSubviews.forEach { $0.removeFromSuperview() }
-      guard let key = selectedKey else { return }
-      let isCurve = key.hasPrefix("f")
-      guard let idx = Int(key.dropFirst()),
-        let item = isCurve
-          ? (curvesState.indices.contains(idx) ? curvesState[idx] : nil)
-          : (nodesState.indices.contains(idx) ? nodesState[idx] : nil)
-      else { return }
-
-      let colorHex = item["color"] as? String ?? "#2563eb"
-      let badgeText = isCurve
-        ? (item["raw"] as? String ?? "曲线")
-        : (item["display"] as? String ?? "对象")
-      let badge = UILabel()
-      badge.text = String(badgeText.prefix(20))
-      badge.font = .systemFont(ofSize: 11.5, weight: .semibold)
-      badge.textColor = ink
-      let dot = UIImageView(image: MathSVGIcon.dot(color: MathSVGIcon.colorFromHex(colorHex), filled: true, size: 10))
-      smartBar.addArrangedSubview(dot)
-      smartBar.addArrangedSubview(badge)
-      smartBar.addArrangedSubview(hudSep())
-
-      func smartBtn(_ title: String, danger: Bool = false, _ fn: @escaping (NativeMathBoard) -> Void) -> UIButton {
-        var cfg = UIButton.Configuration.plain()
-        cfg.title = title
-        cfg.baseForegroundColor = danger ? self.danger : ink2
-        cfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 6, bottom: 3, trailing: 6)
-        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { val in
-          var copy = val
-          copy.font = .systemFont(ofSize: 11.5, weight: .medium)
-          return copy
-        }
-        let b = SFDesignTokens.button(configuration: cfg, primaryAction: UIAction { [weak self] _ in if let self { fn(self) } })
-        b.layer.cornerRadius = 6
-        return b
-      }
-
-      let layer = item["layer"] as? String == "construction" ? "formal" : "construction"
-      smartBar.addArrangedSubview(smartBtn(layer == "formal" ? "转正式" : "转草图") {
-        $0.runBoard(["action":"set_object_layer","key":key,"layer":layer])
-      })
-      if directorEnabled && layer == "construction" {
-        let birth = max(0,item["bornBeat"] as? Int ?? directorBeat)
-        for (name,offset) in [("← 提前",-1),("推后 →",1)] {
-          let button = smartBtn(name) {
-            $0.runBoard(["action":"director_shift_item_beat","key":key,"targetBeat":birth+offset])
-          }
-          button.isEnabled = directorBeats.indices.contains(birth+offset)
-          smartBar.addArrangedSubview(button)
-        }
-        smartBar.addArrangedSubview(smartBtn("仅本镜") {
-          $0.runBoard(["action":"director_toggle_only_current","key":key])
-        })
-      }
-      if isCurve {
-        let ck = item["kind"] as? Int ?? 0
-        if ck == 0 {
-          for (j, lbl) in [(0, "零点"), (1, "极值"), (5, "导数"), (2, "切线"), (3, "积分")] {
-            smartBar.addArrangedSubview(smartBtn(lbl) { owner in
-              if j == 5 {
-                owner.changed(owner.session.apply(35, slot: Int32(idx)))
-              } else {
-                owner.analyze(Int32(idx), UInt32(j + 20), lbl)
-              }
-            })
-          }
-          smartBar.addArrangedSubview(smartBtn("数值表") { owner in
-            owner.openValueTable(curveIndex: idx, colorHex: colorHex)
-          })
-          smartBar.addArrangedSubview(hudSep())
-        }
-      } else {
-        let type = item["type"] as? String ?? ""
-        if item["isConic"] as? Bool == true, let nm = item["name"] as? String, !nm.isEmpty {
-          for (lbl, cmd) in [("焦点", "Focus"), ("顶点", "Vertex"), ("中心", "Center"), ("渐近线", "Asymptote"), ("准线", "Directrix"), ("离心率", "Eccentricity")] {
-            if lbl == "中心" && type == "parabola" { continue }
-            if lbl == "渐近线" && type != "hyperbola" && type != "conic" { continue }
-            smartBar.addArrangedSubview(smartBtn(lbl) { owner in
-              if owner.exec(["action": "command", "text": "\(cmd)(\(nm))"]) != nil {
-                owner.updateMenu()
-                owner.plot.refresh()
-              }
-            })
-          }
-          smartBar.addArrangedSubview(hudSep())
-        } else if item["isPoint"] as? Bool == true {
-          if type == "point" {
-            smartBar.addArrangedSubview(smartBtn("改坐标") { owner in owner.promptPointCoords(idx) })
-            smartBar.addArrangedSubview(smartBtn("附着") { owner in
-              owner.attachingNode = idx
-              owner.setHint("请点选要附着的直线、圆或曲线")
-            })
-          } else if type == "glider" || type == "curvePoint" {
-            smartBar.addArrangedSubview(smartBtn("脱离") { owner in
-              if owner.exec(["action": "detach", "index": idx]) != nil {
-                owner.updateMenu()
-                owner.plot.refresh()
-              }
-            })
-            if item["isDriver"] as? Bool == true {
-              smartBar.addArrangedSubview(smartBtn("动画") { owner in
-                owner.driver = idx
-                guard owner.session.apply(32, slot: Int32(idx)) else { return }
-                owner.orbiting = true
-                owner.startClock()
-              })
-            }
-          }
-          smartBar.addArrangedSubview(hudSep())
-        } else if ["area", "dynArea", "areaBetween", "tangent", "dynTangent"].contains(type) {
-          smartBar.addArrangedSubview(smartBtn(type.contains("Tangent") || type == "tangent" ? "改切点" : "改区间") { owner in
-            owner.promptAnalysisEdit(idx, isTangent: type.lowercased().contains("tangent"))
-          })
-          smartBar.addArrangedSubview(hudSep())
-        }
-      }
-
-      // Sampi Ecosystem 6-color palette drawer button + quick swatches
-      let styleMenuBtn = smartBtn("样式") { _ in }
-      styleMenuBtn.setImage(
-        UIImage(systemName: "slider.horizontal.3", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)),
-        for: .normal)
-      styleMenuBtn.showsMenuAsPrimaryAction = true
-      let colorMenu = UIMenu(
-        title: "颜色（生态 6 色板）",
-        children: MathCatalog.quickSwatches.map { hex in
-          UIAction(title: hex, state: colorHex.lowercased() == hex ? .on : .off) { [weak self] _ in
-            guard let self, self.exec(["action": "style", "key": key, "color": hex]) != nil else { return }
-            self.updateMenu(); self.plot.refresh()
-          }
-        })
-      let widthSub = UIMenu(
-        title: "粗细",
-        children: [(1, "细"), (2, "标准"), (4, "粗"), (6, "特粗")].map { w, lbl in
-          UIAction(title: lbl) { [weak self] _ in
-            guard let self, self.exec(["action": "style", "key": key, "width": w]) != nil else { return }
-            self.updateMenu(); self.plot.refresh()
-          }
-        })
-      let labelSub = UIMenu(
-        title: "标签模式",
-        children: [(0, "隐藏标签"), (1, "仅名称"), (2, "仅数值"), (3, "名称与数值")].map { m, lbl in
-          UIAction(title: lbl) { [weak self] _ in
-            guard let self, self.exec(["action": "label_mode", "key": key, "mode": m]) != nil else { return }
-            self.updateMenu(); self.plot.refresh()
-          }
-        })
-      var styles = [colorMenu, widthSub, labelSub]
-      smartBar.addArrangedSubview(styleMenuBtn)
-      if item["isPoint"] as? Bool != true {
-        let current = item["dash"] as? Int ?? 0
-        let labels = ["实线", "虚线", "点线", "点划线"]
-        let menu = UIMenu(title: "线型", options: .singleSelection, children: labels.enumerated().map { d, label in
-          UIAction(title: label, state: current == d ? .on : .off) { [weak self] _ in
-            guard let self, d != current else { return }
-            self.pause()
-            guard self.exec(["action": "style", "key": key, "dash": d]) != nil else { return }
-            self.updateMenu()
-            self.plot.refresh()
-            self.setHint("线型 · " + label)
-          }
-        })
-        styles.insert(menu, at: 1)
-        let dashBtn = smartBtn("线型") { _ in }
-        dashBtn.accessibilityValue = labels.indices.contains(current) ? labels[current] : nil
-        dashBtn.showsMenuAsPrimaryAction = true
-        dashBtn.menu = menu
-        smartBar.insertArrangedSubview(dashBtn, at: 3)
-      }
-      styleMenuBtn.menu = UIMenu(children: styles)
-
-      for hex in MathCatalog.quickSwatches {
-        let sw = SFDesignTokens.button()
-        sw.backgroundColor = MathSVGIcon.colorFromHex(hex)
-        sw.layer.cornerRadius = 7
-        sw.layer.borderWidth = colorHex.lowercased() == hex ? 2 : 0.8
-        sw.layer.borderColor = colorHex.lowercased() == hex ? accent.cgColor : hairline.cgColor
-        sw.widthAnchor.constraint(equalToConstant: 14).isActive = true
-        sw.heightAnchor.constraint(equalToConstant: 14).isActive = true
-        sw.addAction(UIAction { [weak self] _ in
-          guard let self, self.exec(["action": "style", "key": key, "color": hex]) != nil else { return }
-          self.updateMenu()
-          self.plot.refresh()
-        }, for: .touchUpInside)
-        smartBar.addArrangedSubview(sw)
-      }
-      smartBar.addArrangedSubview(hudSep())
-
-      // Width & Dash menus
-      let widthBtn = smartBtn("粗细") { _ in }
-      widthBtn.showsMenuAsPrimaryAction = true
-      widthBtn.menu = UIMenu(children: [(1, "细"), (2, "标准"), (4, "粗"), (6, "特粗")].map { w, lbl in
-        UIAction(title: lbl) { [weak self] _ in
-          guard let self, self.exec(["action": "style", "key": key, "width": w]) != nil else { return }
-          self.updateMenu(); self.plot.refresh()
-        }
-      })
-      smartBar.addArrangedSubview(widthBtn)
-
-      let hidden = item["hidden"] as? Bool ?? false
-      smartBar.addArrangedSubview(smartBtn(hidden ? "显示" : "隐藏") { owner in
-        if owner.exec(["action": "style", "key": key, "hidden": !hidden]) != nil {
-          owner.updateMenu(); owner.plot.refresh()
-        }
-      })
-      let labelBtn = smartBtn("标签") { _ in }
-      labelBtn.showsMenuAsPrimaryAction = true
-      labelBtn.menu = UIMenu(children: [(0, "隐藏标签"), (1, "仅名称"), (2, "仅数值"), (3, "名称与数值")].map { m, lbl in
-        UIAction(title: lbl) { [weak self] _ in
-          guard let self, self.exec(["action": "label_mode", "key": key, "mode": m]) != nil else { return }
-          self.updateMenu(); self.plot.refresh()
-        }
-      })
-      smartBar.addArrangedSubview(labelBtn)
-      smartBar.addArrangedSubview(smartBtn("重命名") { owner in owner.promptRename(key, current: item["name"] as? String ?? "") })
-      smartBar.addArrangedSubview(smartBtn("删除", danger: true) { owner in
-        owner.deleteWithGuard(key)
-      })
-      let close = sfControl("", "xmark", 24) { owner in
-        _ = owner.exec(["action": "select"])
-        owner.selectedKey = nil
-        owner.updateMenu(); owner.plot.refresh()
-      }
-      smartBar.addArrangedSubview(close)
     }
 
     private func promptPointCoords(_ idx: Int) {
@@ -3424,14 +2969,58 @@ import UniformTypeIdentifiers
     }
 
     // MARK: - Algebra TableView & Value Table
+    func numberOfSections(in tableView: UITableView) -> Int {
+      tableView === objects ? algebraSections.count : 1
+    }
+
+    func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+      tableView === objects ? 40 : 0
+    }
+
+    func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+      guard tableView === objects else { return nil }
+      let sketch = section == 1
+      let active = sketch == (drawLayer == "construction")
+      let color = active ? accent : ink2
+      let icon = UIImageView(image: UIImage(systemName: sketch ? "pencil.and.outline" : "square.on.square",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)))
+      icon.tintColor = color
+      icon.contentMode = .center
+      icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+      let title = UILabel()
+      title.text = sketch ? "草图构造层" : "正式图元层"
+      title.font = .systemFont(ofSize: 13, weight: .semibold)
+      title.textColor = color
+      let note = UILabel()
+      note.text = sketch ? "（隐藏不断算）" : nil
+      note.font = .systemFont(ofSize: 11.5)
+      note.textColor = ink3
+      let count = UILabel()
+      count.text = String(algebraSections[section].count)
+      count.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+      count.textColor = ink3
+      let row = UIStackView(arrangedSubviews: [icon, title, note, UIView(), count])
+      row.alignment = .center
+      row.spacing = 6
+      row.setCustomSpacing(0, after: title)
+      row.isLayoutMarginsRelativeArrangement = true
+      row.directionalLayoutMargins = .init(top: 0, leading: 13, bottom: 0, trailing: 16)
+      row.backgroundColor = active ? accent.withAlphaComponent(0.065) : ink.withAlphaComponent(0.035)
+      row.isAccessibilityElement = true
+      row.accessibilityTraits = .header
+      row.accessibilityLabel = [title.text, note.text, "\(algebraSections[section].count) 个图元",
+        active ? "当前绘制层" : nil].compactMap { $0 }.joined(separator: "，")
+      return row
+    }
+
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
       if tableView === vtTable { return vtRows.count }
-      return curvesState.count + nodesState.count
+      return algebraSections[section].count
     }
 
     func tableView(_ tableView: UITableView, heightForRowAt path: IndexPath) -> CGFloat {
       if tableView === vtTable { return 26 }
-      let i = path.row
+      let i = algebraSections[path.section][path.row]
       if i >= curvesState.count {
         let j = i - curvesState.count
         if nodesState.indices.contains(j), let eq = nodesState[j]["equation"] as? String, !eq.isEmpty {
@@ -3455,7 +3044,7 @@ import UniformTypeIdentifiers
         return cell
       }
       let cell = tableView.dequeueReusableCell(withIdentifier: AlgebraRowCell.reuseID, for: path) as! AlgebraRowCell
-      let i = path.row
+      let i = algebraSections[path.section][path.row]
       let isCurve = i < curvesState.count
       let key = isCurve ? "f\(i)" : "n\(i - curvesState.count)"
       let item = isCurve ? curvesState[i] : nodesState[i - curvesState.count]
@@ -3485,7 +3074,6 @@ import UniformTypeIdentifiers
         cell.titleLabel.textColor = (hidden || isConstr) ? ink3 : ink
         let symD = item["symbolicDerivative"] as? String ?? ""
         var subParts: [String] = []
-        if isConstr { subParts.append("草图") }
         if !symD.isEmpty && exactLabels { subParts.append("f′ = \(symD)") }
         if exactLabels, let second = item["symbolicDerivative2"] as? String, !second.isEmpty {
           subParts.append("f″ = \(second)")
@@ -3516,8 +3104,8 @@ import UniformTypeIdentifiers
             .font: UIFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
           ]))
         }
-        if isConstr {
-          let badge = refCount > 0 ? "  草图 · 引用 \(refCount)" : "  草图"
+        if isConstr && refCount > 0 {
+          let badge = "引用 \(refCount)"
           subAttr.append(NSAttributedString(string: badge, attributes: [.foregroundColor: ink3, .font: UIFont.systemFont(ofSize: 10.5, weight: .semibold)]))
         }
         cell.eqLabel.attributedText = subAttr
@@ -3603,32 +3191,37 @@ import UniformTypeIdentifiers
 
       // UI v2: Algebra row birth-beat badge (click to shift beat or toggle 仅本镜!)
       if directorMode != "off" && !directorBeats.isEmpty {
-        let itemDict = isCurve ? curvesState[path.row] : nodesState[path.row - curvesState.count]
-        let born = itemDict["bornBeat"] as? Int ?? -1
-        let isOnly = itemDict["onlyCurrentBeat"] as? Bool ?? false
-        let isConstr = (itemDict["layer"] as? String) == "construction"
-        let refCount = itemDict["formalRefCount"] as? Int ?? 0
+        let born = item["bornBeat"] as? Int ?? -1
+        let isOnly = item["onlyCurrentBeat"] as? Bool ?? false
+        let isConstr = (item["layer"] as? String) == "construction"
+        let refCount = item["formalRefCount"] as? Int ?? 0
         var bCfg = cell.beatBadge.configuration ?? UIButton.Configuration.plain()
         bCfg.contentInsets = NSDirectionalEdgeInsets(top: 2.5, leading: 6, bottom: 2.5, trailing: 6)
         bCfg.background.cornerRadius = 6
+        bCfg.image = UIImage(systemName: "film", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .medium))
+        bCfg.imagePadding = 3
         bCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
           var o = $0; o.font = .systemFont(ofSize: 10, weight: .semibold); return o
         }
         if isOnly {
           let amber = isDarkTheme ? UIColor(red: 0.98, green: 0.75, blue: 0.14, alpha: 1) : UIColor(red: 0.71, green: 0.33, blue: 0.04, alpha: 1)
-          bCfg.title = "仅镜\(directorBeat + 1)"
+          bCfg.title = "仅 \(directorBeat + 1)"
+          cell.beatBadge.accessibilityLabel = "仅第 \(directorBeat + 1) 镜"
           bCfg.baseForegroundColor = amber
           bCfg.background.backgroundColor = amber.withAlphaComponent(0.16)
         } else if isConstr && refCount > 0 {
-          bCfg.title = born >= 0 ? "继承 镜\(born + 1)" : "继承"
+          bCfg.title = born >= 0 ? "继承 \(born + 1)" : "继承"
+          cell.beatBadge.accessibilityLabel = born >= 0 ? "继承第 \(born + 1) 镜" : "继承分镜"
           bCfg.baseForegroundColor = accent
           bCfg.background.backgroundColor = accentSoft
         } else if born >= 0 {
-          bCfg.title = "镜\(born + 1)"
+          bCfg.title = String(born + 1)
+          cell.beatBadge.accessibilityLabel = "第 \(born + 1) 镜"
           bCfg.baseForegroundColor = ink2
           bCfg.background.backgroundColor = subtleBg
         } else {
-          bCfg.title = "+镜"
+          bCfg.title = "+"
+          cell.beatBadge.accessibilityLabel = "添加到分镜"
           bCfg.baseForegroundColor = ink3
           bCfg.background.backgroundColor = subtleBg
         }
@@ -3655,7 +3248,8 @@ import UniformTypeIdentifiers
     func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) {
       if tableView === vtTable { return }
       tableView.deselectRow(at: path, animated: true)
-      let i = path.row
+      let i = algebraSections[path.section][path.row]
+      if narrow { view.endEditing(true); collapsed = true }
       if i < curvesState.count {
         let key = "f\(i)"
         _ = exec(["action": "select", "key": key])
@@ -3666,7 +3260,7 @@ import UniformTypeIdentifiers
         if let footer = objects.tableFooterView { objects.scrollRectToVisible(footer.frame, animated: false) }
         updateMenu()
         plot.refresh()
-        input.becomeFirstResponder()
+        if !narrow { input.becomeFirstResponder() }
       } else {
         let j = i - curvesState.count
         let key = "n\(j)"
@@ -3710,7 +3304,7 @@ import UniformTypeIdentifiers
         let zh = item["zh"] ?? ""
         var cfg = UIButton.Configuration.tinted()
         cfg.title = zh.isEmpty ? sig : "\(zh) · \(sig)"
-        cfg.baseForegroundColor = SFDesignTokens.brandText.resolvedColor(with: traitCollection)
+        cfg.baseForegroundColor = SFDesignTokens.brandText
         cfg.cornerStyle = .capsule
         cfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 10, bottom: 3, trailing: 10)
         cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
@@ -4252,6 +3846,7 @@ import UniformTypeIdentifiers
     }
 
     @objc private func interact(_ g: UILongPressGestureRecognizer) {
+      guard !overlaysHidden || presentingBeat || ["move", "select"].contains(selectedTool) else { return }
       pause()
       if ignoringPress && g.state != .began {
         if g.state != .changed { ignoringPress = false }
@@ -4266,7 +3861,6 @@ import UniformTypeIdentifiers
       case .began:
         stopReveal()
         if (g as? PlotPress)?.shift == true { addingMetric = true }
-        lastTap = loc
         readingPill.isHidden = true
         if !editor.isHidden {
           if let k = hitTest(filter:"any",at:p,radius:radius)?["key"] as? String,
@@ -4344,6 +3938,7 @@ import UniformTypeIdentifiers
             updateMenu()
             setHint("已附着 · 可撤销")
           }
+          syncStatusBar()
           plot.refresh()
           return
         }
@@ -4494,7 +4089,7 @@ import UniformTypeIdentifiers
     }
 
     private var isGridSnapActive: Bool {
-      showGrid && (snapGrid || autoSnapEnabled)
+      snapGrid || (showGrid && autoSnapEnabled)
     }
 
     private func snapPreviewPoint(_ p: CGPoint) -> CGPoint {
@@ -4523,7 +4118,7 @@ import UniformTypeIdentifiers
       let snapped = CGPoint(x: gx, y: gy)
       if lastSnappedGrid != snapped {
         lastSnappedGrid = snapped
-        gridHaptic.selectionChanged()
+        if SMDisplayPreferences.haptics() { gridHaptic.selectionChanged() }
         gridHaptic.prepare()
       }
       return snapped
@@ -4595,55 +4190,101 @@ extension NativeMathBoard {
     plot.refresh()
   }
 
-  private func workspaceMenus() -> [UIMenuElement] {
-    let modes = [("2d", "二维画板"), ("3d", "3D 立体"), ("geometry", "动点预设"), ("dyn", "多式扫描实验")]
-    let workspace = UIMenu(
-      title: "工作区",
-      children: modes.map { key, name in
-        UIAction(title: name, state: workspaceMode == key ? .on : .off) { [weak self] _ in
-          self?.setWorkspaceMode(key)
-        }
-      })
-    let viewport = UIMenu(
-      title: "网格与视口",
-      children: vpExpandedViews.compactMap { v -> UIAction? in
-        guard let b = v as? UIButton else { return nil }
-        return UIAction(
-          title: b.accessibilityLabel ?? b.currentTitle ?? "", state: b.isSelected ? .on : .off
-        ) { [weak b] _ in
-          b?.sendActions(for: .touchUpInside)
-        }
-      })
-    let theme = UIMenu(
-      title: "纸张",
-      children: MathPaperTheme.allCases.map { t in
-        UIAction(title: t.title, state: paperTheme == t ? .on : .off) { [weak self] _ in
-          self?.paperTheme = t
-          self?.overrideUserInterfaceStyle = t.isDark ? .dark : .light
-          self?.applyThemeColors()
-          self?.plot.refresh()
-        }
-      })
-    return [
-      workspace, viewport, theme,
-      UIMenu(
-        title: "导出",
-        children: (output.menu?.children ?? []) + [
-          UIAction(title: "分镜讲义 · SVG 和 PDF") { [weak self] _ in self?.handouts() }
-        ]),
-      UIAction(title: "代数 · 图层与分镜设置") { [weak self] _ in
-        guard let self else { return }
-        self.setWorkspaceMode("2d")
-        if self.collapsed { self.toggleDrawer() }
-        self.selectTab(2)
-      },
-      UIAction(title: "应用设置") { [weak self] _ in self?.presentAppSettings() },
-    ]
+  private var brandState: SMBrandPopoverView.State {
+    .init(workspace: workspaceMode, grid: showGrid, snap: isGridSnapActive,
+          axes: showAxes, degrees: angleDeg, exact: exactLabels, dual: dualView, paper: paperTheme,
+          sketch: drawLayer == "construction", visibility: constructionVis, onlyBeat: onlyThisBeat,
+          hasBeats: !directorBeats.isEmpty, directing: directorEnabled, sandbox: useDebugSandboxFile,
+          canInsert: prepareCard != nil, canRead: cardSource != nil, canUndoCard: undoCard != nil)
+  }
+
+  @objc private func openBrandPanel() {
+    view.endEditing(true)
+    if !editor.isHidden { closeExpression() }
+    let panel = SMBrandPopoverView(in: stage.modal, anchor: topLeft, model: brandState) { [weak self] action in
+      self?.handleBrandAction(action)
+    }
+    brandPanel = panel
+  }
+
+  private func handleBrandAction(_ action: SMBrandPopoverView.Action) {
+    switch action {
+    case .workspace(let mode): setWorkspaceMode(mode)
+    case .grid:
+      resetDraft()
+      let on = !showGrid
+      guard session.apply(39) else { return }
+      autoSnapEnabled = on
+      if snapGrid != on { _ = session.apply(40) }
+      updateMenu()
+      plot.refresh()
+    case .snap:
+      resetDraft()
+      let on = !brandState.snap
+      if snapGrid != on { _ = session.apply(40) }
+      autoSnapEnabled = on
+      updateMenu()
+      plot.refresh()
+    case .axes:
+      resetDraft()
+      if session.apply(41) { updateMenu(); plot.refresh() }
+    case .angle:
+      resetDraft()
+      runBoard(["action": "toggle_angle_unit"])
+    case .exact: runBoard(["action": "set_m11_options", "exactLabels": !exactLabels])
+    case .dual: runBoard(["action": "set_m11_options", "dualView": !dualView])
+    case .zoomOut, .zoomIn, .origin:
+      resetDraft()
+      switch action {
+      case .zoomOut: plot.zoom = max(1, plot.zoom * 0.8)
+      case .zoomIn: plot.zoom = min(1e6, plot.zoom * 1.25)
+      default: plot.centerWorld = .zero; plot.zoom = 62
+      }
+      commitViewport()
+      plot.refresh()
+    case .fit: fitAll()
+    case .hide:
+      if workspaceMode != "2d" { setWorkspaceMode("2d") }
+      toggleAllOverlays()
+    case .paper(let theme):
+      paperTheme = theme
+      overrideUserInterfaceStyle = theme.isDark ? .dark : .light
+      applyThemeColors()
+      plot.refresh()
+    case .sketch: sketchToggle()
+    case .visibility(let mode): runBoard(["action": "set_construction_vis", "vis": mode])
+    case .onlyBeat: runBoard(["action": "director_set_only_this_beat", "enabled": !onlyThisBeat])
+    case .split:
+      runBoard(["action": "director_auto_split"])
+      setHint(directorEnabled ? "导演模式已启动" : "暂无可拆分的正式对象")
+    case .director: runBoard(["action": "director_set", "enabled": !directorEnabled])
+    case .clearDirector: runBoard(["action": "director_clear"])
+    case .save: save()
+    case .open: reopen()
+    case .export(let update): exportPlot(update)
+    case .tikz: exportTikz()
+    case .handouts: handouts()
+    case .readCard:
+      guard let model = cardSource?() else { return }
+      pause()
+      openCardModel(model)
+    case .undoCard:
+      invalidateExport()
+      setHint(undoCard?() ?? "")
+    case .demo(let demo):
+      setWorkspaceMode("2d")
+      loadDemo(demo)
+    case .layers:
+      setWorkspaceMode("2d")
+      if collapsed { toggleDrawer() }
+      selectTab(2)
+    case .settings: presentAppSettings()
+    case .clear: confirmClear()
+    }
   }
 
   private func installStage() {
     stage.install(in: view)
-    makePill(actions, interactive: true)
     makePill(editor, interactive: true)
     makePill(presentBar, interactive: true)
     presentBar.spacing = 4
@@ -4670,7 +4311,6 @@ extension NativeMathBoard {
     presentBar.addArrangedSubview(replayButton)
     presentBar.addArrangedSubview(hudSep())
     presentBar.addArrangedSubview(exitPresentButton)
-    actions.isHidden = true
     editor.isHidden = true
     readingPill.isHidden = true
     readingPill.isUserInteractionEnabled = false
@@ -4691,11 +4331,20 @@ extension NativeMathBoard {
     divider.addGestureRecognizer(
       UIPanGestureRecognizer(target: self, action: #selector(resizeSplit)))
     for v in [plot, derivPanel, scan, divider] { stage.canvas.addSubview(v) }
+    plot.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      plot.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      plot.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      plot.topAnchor.constraint(equalTo: view.topAnchor),
+      plot.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+    ])
+    formulas.backgroundColor = .clear
+    formulas.isOpaque = false
     stage.laser.addSubview(laser)
     stage.content.addSubview(formulas)
-    for v in [actions, readingPill, statusBar] { stage.micro.addSubview(v) }
+    for v in [readingPill, statusBar] { stage.micro.addSubview(v) }
     for v in [
-      edge, topLeft, smartScroll, topRight, directorBar, restoreBeatPill, focusExitPill,
+      edge, topLeft, selectionMath, selectionStyle, topRight, directorBar, restoreBeatPill, focusExitPill,
       presentBar,
     ] {
       stage.chrome.addSubview(v)
@@ -4707,7 +4356,7 @@ extension NativeMathBoard {
     for item in [dock, derivPanel, scan] {
       item.layer.cornerRadius = 22
       item.layer.cornerCurve = .continuous
-      item.clipsToBounds = false
+      item.clipsToBounds = true
       attachGlassBackdrop(to: item, cornerRadius: 22, interactive: false)
       updateGlassBackdrop(for: item)
     }
@@ -4758,36 +4407,34 @@ extension NativeMathBoard {
     let board = workspaceMode == "2d"
     let show = presentingBeat && board
     let hide = focusMode || show
-    let dual = board && !focusMode && (scan.open || (dualView && !curvesState.isEmpty))
+    let dual = board && !overlaysHidden && !focusMode && (scan.open || (dualView && !curvesState.isEmpty))
     if dual && w < 1500 { collapsed = true }
-    let wantDock = !collapsed && !hide && board
+    let wantDock = !overlaysHidden && !collapsed && !hide && board
+    let width = min(panelWidth, w - 24)
+    let free = !wantDock ? w : max(1, w - width - 24)
+    let narrowTop = w < 660
+    let rightY = top + (narrowTop ? 50 : 0)
+    let y = rightY + 54
+    dock.frame = CGRect(x: w - width - 12, y: y, width: width, height: max(1, h - y - bottom))
     if dock.isHidden && wantDock {
-      dock.frame = CGRect(x: w - min(panelWidth, w - 24) - 12, y: (top + (w < 535 ? 50 : 0)) + 54, width: min(panelWidth, w - 24), height: max(1, h - ((top + (w < 535 ? 50 : 0)) + 54) - bottom))
       SFMotion.animatePresence(dock, show: true, slideOffsetX: 24)
     } else if !wantDock {
       dock.isHidden = true
     }
     dockHandle.isHidden = !wantDock || narrow
-    let width = min(panelWidth, w - 24)
-    let free = !wantDock ? w : max(1, w - width - 24)
-    let narrowTop = w < 535
-    let rightY = top + (narrowTop ? 50 : 0)
-    let y = rightY + 54
-    dock.frame = CGRect(x: w - width - 12, y: y, width: width, height: max(1, h - y - bottom))
     dockHandle.frame = CGRect(x: dock.frame.minX - 8, y: y, width: 16, height: dock.frame.height)
     keys.isHidden = folded ?? (dock.frame.height < 480)
     foldKey.setTitle(keys.isHidden ? "展开 ⌃" : "收起 ⌄", for: .normal)
     keyHeight.constant = min(220, max(136, dock.frame.height * 0.27))
     mark(toggleDockBtn, wantDock)
     toggleDockBtn.backgroundColor = wantDock
-      ? SFDesignTokens.brandAccent.withAlphaComponent(isDarkTheme ? 0.22 : 0.12) : .clear
+      ? accent.withAlphaComponent(0.14) : .clear
     toggleDockBtn.tintColor = wantDock ? accent : ink2
     toggleDockBtn.layer.cornerRadius = 18
-    toggleDockBtn.layer.cornerCurve = .continuous
+    toggleDockBtn.layer.cornerCurve = .circular
     let stageW = narrow && !dual ? w : free
     let left = dual ? floor(stageW * split) : stageW
     // Keep Metal canvas 100% edge-to-edge behind all floating glass capsules, drawers, and dual viewports.
-    plot.frame = CGRect(x: 0, y: 0, width: w, height: h)
     plot.isHidden = !board
     if board { fitDocument() }
     let card = CGRect(
@@ -4823,6 +4470,7 @@ extension NativeMathBoard {
       max(44, w - 24),
       ceil(topLeft.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width))
     topLeft.frame = CGRect(x: 12, y: top, width: topLeftW, height: 44)
+    brandPanel?.setNeedsLayout()
     let topRightW = min(
       max(44, w - 24),
       ceil(topRight.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width))
@@ -4832,20 +4480,16 @@ extension NativeMathBoard {
     focusExitPill.frame = CGRect(x: w - 12 - focusExitW, y: top, width: focusExitW, height: 44)
     edge.isHidden = hide || !board || drawLayer != "construction"
     edge.frame = CGRect(x: 0, y: 0, width: w, height: 2)
-    let selected = board && !hide && selectedKey != nil && !(narrow && !dock.isHidden)
-    let appear = smartScroll.isHidden
-    if selected {
-      let gap = topRight.frame.minX - topLeft.frame.maxX - 20
-      let sw = gap >= 220 ? gap : min(free - 24, 520)
-      smartScroll.frame = CGRect(
-        x: gap >= 220 ? topLeft.frame.maxX + 10 : (free - sw) / 2,
-        y: gap >= 220 ? top : y, width: max(1, sw), height: 44)
-      if appear { SFMotion.animatePresence(smartScroll, show: true) }
-    } else {
-      smartScroll.isHidden = true
-    }
+    let selected = board && !hide && selectionState != nil && editor.isHidden
+      && !(narrow && wantDock)
+    let available = max(1, left - 24)
+    let keyboardTop = view.keyboardLayoutGuide.layoutFrame.minY
+    let bottomEdge = min(h - view.safeAreaInsets.bottom, keyboardTop > 0 ? keyboardTop : h)
+    let styleY = max(y + 52, bottomEdge - 16 - 44)
+    selectionMath.place(centerX: left / 2, top: y, available: available, visible: selected)
+    selectionStyle.place(centerX: left / 2, top: styleY, available: available, visible: selected)
     let single = !directorEnabled || directorBeats.count < 2
-    directorBar.isHidden = !board || focusMode || (!dock.isHidden && narrow)
+    directorBar.isHidden = selected || !board || focusMode || (!dock.isHidden && narrow)
     directorBar.alpha = show ? 0.96 : 1
     directorPrevBtn.isHidden = single
     directorNextBtn.isHidden = single
@@ -4869,21 +4513,15 @@ extension NativeMathBoard {
     presentBar.frame = CGRect(x: (w - presentW) / 2, y: top, width: max(44, presentW), height: 44)
     restoreBeatPill.isHidden = !show || !directorDirty
     restoreBeatPill.frame = CGRect(x: left / 2 - 60, y: h - bottom - 90, width: 120, height: 36)
-    statusBar.isHidden = !board || hide || !shouldShowStatusBar()
+    statusBar.isHidden = selected || !board || hide || !shouldShowStatusBar()
     let sw = min(
       max(1, left - 24),
       max(180, statusBar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width))
     statusBar.frame = CGRect(x: (left - sw) / 2, y: h - bottom - 92, width: sw, height: 36)
     formulas.isHidden = !board || focusMode || (narrow && !dock.isHidden)
     formulas.isUserInteractionEnabled = !show
-    formulas.safeInsets = UIEdgeInsets(top: 10, left: 12, bottom: 16, right: 12)
+    formulas.safeInsets = UIEdgeInsets(top: selected ? 52 : 10, left: 12, bottom: 16, right: 12)
     formulas.frame = CGRect(x: 0, y: y, width: left, height: max(1, h - y - bottom - 54))
-    actions.isHidden = !selected || actions.arrangedSubviews.isEmpty || !editor.isHidden
-    let aw = min(
-      max(1, left - 16), actions.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
-    actions.frame = CGRect(
-      x: max(8, min(left - aw - 8, lastTap.x - aw / 2)),
-      y: max(y + 48, min(h - bottom - 143, lastTap.y + 24)), width: aw, height: 44)
     let ew = min(620, w - 24)
     editor.frame = CGRect(x: (w - ew) / 2, y: y, width: ew, height: 54)
   }
@@ -5051,41 +4689,27 @@ extension NativeMathBoard {
     } else if let key = selectedKey, !addingMetric {
       selectedMetrics = hud.token(key).map { [$0] } ?? []
     }
-    actions.arrangedSubviews.forEach { $0.removeFromSuperview() }
-    guard let a = selectedMetrics.first else { return }
-    func action(_ name: String, _ body: @escaping (NativeMathBoard) -> Void) {
-      let b = UIButton(type: .system)
-      b.titleLabel?.adjustsFontSizeToFitWidth = true
-      b.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-      b.setTitle(" " + name + " ", for: .normal)
-      b.addAction(UIAction { [weak self] _ in if let self { body(self) } }, for: .touchUpInside)
-      actions.addArrangedSubview(b)
-    }
-    if selectedMetrics.count == 1 {
-      action(hud.read(a)) { $0.editExpression(a, id: nil) }
-      action("显算式") { $0.pin(a) }
-      action("绘函数") { $0.plotMetric(a) }
-      action(addingMetric ? "✓ 多选" : "＋ 多选") {
-        $0.addingMetric.toggle()
-        $0.syncHUD()
-      }
-    } else {
-      let b = selectedMetrics[1]
-      var choices = [
-        "\(a)+\(b)", "abs(\(a)-\(b))", "\(a)/\(b)", "\(a)*\(b)", "\(a)²+\(b)²", "\(b)/\(a)",
-      ]
+    syncSelectionBars()
+  }
+
+  private func syncSelectionBars() {
+    var choices = [String]()
+    if selectedMetrics.count >= 2 {
+      let a = selectedMetrics[0], b = selectedMetrics[1]
+      choices = ["\(a)+\(b)", "abs(\(a)-\(b))", "\(a)/\(b)", "\(a)*\(b)", "\(a)²+\(b)²", "\(b)/\(a)"]
       if selectedMetrics.count == 3 {
         let c = selectedMetrics[2]
-        choices = ["\(a)+\(b)+\(c)", "(\(a)+\(b))/\(c)", "\(a)*\(b)/\(c)", "\(a)²+\(b)²+\(c)²"]
+        choices = ["\(a)+\(b)+\(c)", "(\(a)+\(b))/\(c)", "\(a)*\(b)*\(c)", "\(a)²+\(b)²+\(c)²"]
       }
-      for value in choices where hud.metadata(value)["ok"] as? Bool == true {
-        action(value) { $0.pin(value) }
-      }
-      action("×") {
-        $0.addingMetric = false
-        $0.syncHUD()
-      }
+      choices = choices.filter { hud.metadata($0)["ok"] as? Bool == true }
     }
+    selectionState = SelectionBarState(key: selectedKey, curves: curvesState, nodes: nodesState,
+      directorCount: directorEnabled ? directorBeats.count : 0, currentBeat: directorBeat,
+      metrics: selectedMetrics, reading: selectedMetrics.first.map(hud.read) ?? "",
+      combinations: choices, addingMetric: addingMetric, attaching: attachingNode != nil,
+      playing: clock != nil, paper: paperTheme)
+    selectionMath.update(selectionState)
+    selectionStyle.update(selectionState)
     view.setNeedsLayout()
   }
 
@@ -5148,7 +4772,8 @@ extension NativeMathBoard {
   }
   private func syncFormulaButtonColor() {
     let active = !editor.isHidden
-    let color = active ? accent : (isDarkTheme ? ink : MathSVGIcon.colorFromHex("#1F2937"))
+    let color = active ? accent : ink
+    formulaButton.backgroundColor = active ? accent.withAlphaComponent(0.14) : .clear
     formulaButton.setTitleColor(color, for: .normal)
     formulaButton.tintColor = color
   }
@@ -5158,25 +4783,24 @@ extension NativeMathBoard {
     applyOverlayVisibility()
   }
 
-  @objc private func restoreAllOverlays() {
-    guard overlaysHidden else { return }
-    overlaysHidden = false
-    applyOverlayVisibility()
+  @objc private func doubleTapBlank(_ tap: UITapGestureRecognizer) {
+    let point = plot.world(tap.location(in: plot))
+    guard hitTest(filter: "any", at: point, radius: 16 / plot.zoom) == nil else { return }
+    toggleAllOverlays()
   }
 
   private func applyOverlayVisibility() {
-    let targets: [UIView] = [
-      topLeft, topRight, smartScroll, directorBar, presentBar, focusExitPill,
-      formulas, readingPill, statusBar, actions, dock, dockHandle, derivPanel, scan, divider, edge,
-    ]
-    restoreOverlayTap?.isEnabled = overlaysHidden
-    let alpha: CGFloat = overlaysHidden ? 0 : 1
-    let dur: TimeInterval = UIAccessibility.isReduceMotionEnabled ? 0.12 : 0.22
-    UIView.animate(withDuration: dur, delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
-      for v in targets { v.alpha = alpha }
+    brandPanel?.dismiss()
+    if overlaysHidden {
+      view.endEditing(true)
+      closeExpression()
     }
-    for v in targets { v.isUserInteractionEnabled = !overlaysHidden && v !== edge && v !== readingPill }
-    if overlaysHidden { closeExpression() }
+    let targets = [stage.chrome, stage.micro, stage.drawer, stage.content, stage.modal, stage.laser]
+    view.setNeedsLayout()
+    UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0.1 : 0.22,
+                   delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
+      for layer in targets { layer.alpha = self.overlaysHidden ? 0 : 1 }
+    }
   }
 
   @objc private func newExpression() { editExpression("", id: nil) }
@@ -5203,7 +4827,7 @@ extension NativeMathBoard {
       text.isEmpty
       ? ""
       : meta["error"] as? String
-        ?? ((hud.evaluate(text)["value"] as? Double).map { String(format: "= %.5g", $0) } ?? "未定义")
+        ?? ((hud.evaluate(text)["value"] as? Double).map { "= " + SMDisplayPreferences.number($0) } ?? "未定义")
   }
   @objc private func submitExpression() {
     let text = expression.text ?? ""
@@ -5229,7 +4853,12 @@ extension NativeMathBoard {
   }
 
   func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
-    handlePencilToggle()
+    guard workspaceMode == "2d" else { return }
+    switch SMDisplayPreferences.pencil {
+    case 1: undoEdit()
+    case 2: toggleAllOverlays()
+    default: sketchToggle()
+    }
   }
 
   @available(iOS 17.5, *)
@@ -5285,6 +4914,76 @@ extension NativeMathBoard {
         }
         self.present(share, animated: true)
       }
+    }
+  }
+}
+
+extension NativeMathBoard: SelectionBarDelegate {
+  func selectionBarNeedsLayout() { view.setNeedsLayout() }
+
+  func selectionBar(_ state: SelectionBarState, didChoose action: SelectionBarAction) {
+    guard state.key == selectedKey else { return }
+    let key = state.key, idx = state.index
+    func style(_ field: String, _ value: Any) {
+      // A first partial style edit would otherwise replace the engine's default color and dash.
+      var payload: BoardFields = ["action": "style", "key": key, "color": state.color, "dash": state.dash]
+      payload[field] = value
+      runBoard(payload)
+    }
+    switch action {
+    case .close:
+      attachingNode = nil
+      syncStatusBar()
+      runBoard(["action": "select"])
+    case .coordinates: promptPointCoords(idx)
+    case .attach:
+      attachingNode = attachingNode == nil ? idx : nil
+      if attachingNode != nil {
+        chromeManager.showToast("请点选要附着的直线、圆或曲线", in: view.bounds,
+          topY: selectionMath.frame.maxY + 8, isDark: isDarkTheme,
+          ink: ink, hairline: hairline, hairlineWidth: hairlineWidth)
+      }
+      syncStatusBar()
+    case .pause: pause()
+    case .detach: runBoard(["action": "detach", "index": idx])
+    case .animate:
+      guard session.apply(32, slot: Int32(idx)) else { return }
+      driver = idx
+      orbiting = true
+      startClock()
+    case .tangent: promptAnalysisEdit(idx, isTangent: true)
+    case .interval: promptAnalysisEdit(idx, isTangent: false)
+    case .analyze(let command, let title): analyze(Int32(idx), command, title)
+    case .derivative: changed(session.apply(35, slot: Int32(idx)))
+    case .table:
+      if collapsed { toggleDrawer() }
+      selectTab(0)
+      openValueTable(curveIndex: idx, colorHex: state.color)
+    case .conic(let command): runBoard(["action": "command", "text": "\(command)(\(state.name))"])
+    case .moveBeat(let target):
+      guard directorBeats.indices.contains(target) else { return }
+      runBoard(["action": "director_shift_item_beat", "key": key, "targetBeat": target])
+    case .onlyCurrent: runBoard(["action": "director_toggle_only_current", "key": key])
+    case .layer:
+      runBoard(["action": "set_object_layer", "key": key, "layer": state.construction ? "formal" : "construction"])
+    case .color(let hex): if state.color != hex { style("color", hex) }
+    case .dash(let value):
+      guard state.dash != value else { return }
+      pause()
+      style("dash", value)
+    case .width(let value): if state.width != value { style("width", value) }
+    case .label(let value):
+      guard state.labelMode != value else { return }
+      runBoard(["action": "label_mode", "key": key, "mode": value])
+    case .rename: promptRename(key, current: state.name)
+    case .visibility: style("hidden", !state.hidden)
+    case .delete: deleteWithGuard(key)
+    case .edit(let token): editExpression(token, id: nil)
+    case .pin(let expr): pin(expr)
+    case .plot(let token): plotMetric(token)
+    case .multi:
+      addingMetric.toggle()
+      syncHUD()
     }
   }
 }
