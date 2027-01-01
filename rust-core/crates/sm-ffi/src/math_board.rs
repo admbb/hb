@@ -42,6 +42,7 @@ struct FuncViewportSpec {
     expr: String,
     title: String,
     compares: Vec<String>,
+    deriv_order: usize,
     trace_mode: bool,
 }
 
@@ -921,6 +922,7 @@ pub unsafe extern "C" fn sf_math_apply(
         if s.rev != rev {
             return -2;
         }
+        let before = (s.board.document().nodes.len(), s.board.document().curves.len());
         let b = &mut s.board;
         if s.orbit && !matches!(op, 33 | 34) {
             return -3;
@@ -1020,6 +1022,12 @@ pub unsafe extern "C" fn sf_math_apply(
         };
         if res.is_err() {
             return -3;
+        }
+        if !matches!(op, 8 | 9 | 11 | 28) {
+            record_new_objects(s, before.0, before.1);
+            if matches!(op, 6 | 7 | 10 | 18 | 26 | 33) {
+                save_author_snapshot(s);
+            }
         }
         if !matches!(op, 28 | 33) {
             s.trail.clear();
@@ -1890,6 +1898,9 @@ pub unsafe extern "C" fn sf_math_exec(
                     s.draw_layer = "formal".into();
                     s.construction_vis = "visible".into();
                     s.director_enabled = false;
+                    s.director_mode = "off".into();
+                    s.only_this_beat = false;
+                    s.pinned_formulas.clear();
                     s.director_beat = 0;
                     s.director_beats.clear();
                     s.dual_view_curve = 0;
@@ -2078,7 +2089,9 @@ pub unsafe extern "C" fn sf_math_exec(
                     });
                     s.director_beat = 0;
                 }
+                let entering = s.director_beats.len() == 1 && s.director_beats[0].func_viewport.is_none();
                 s.director_mode = mode.into();
+                if entering { save_author_snapshot(s); }
                 s.director_enabled = mode != "off" && !s.director_beats.is_empty();
                 if mode == "present" && !s.director_beats.is_empty() {
                     apply_beat_snapshot(s, s.director_beat);
@@ -2092,45 +2105,27 @@ pub unsafe extern "C" fn sf_math_exec(
             }
             "director_capture_next" => {
                 let next_idx = s.director_beats.len() + 1;
-                let mut auto_dismiss = Vec::new();
-                if let Some(prev) = s.director_beats.get(s.director_beat) {
-                    auto_dismiss = prev.auto_dismiss_next.clone();
-                }
-                let fv = if s.dual_view && !s.board.document().curves.is_empty() {
-                    Some(FuncViewportSpec {
-                        open: true,
-                        expr: s.board.document().curves.get(s.dual_view_curve).cloned().unwrap_or_default(),
-                        title: String::new(),
-                        compares: Vec::new(),
-                        trace_mode: false,
-                    })
-                } else {
-                    Some(FuncViewportSpec {
-                        open: false,
-                        expr: String::new(),
-                        title: String::new(),
-                        compares: Vec::new(),
-                        trace_mode: false,
-                    })
-                };
+                save_author_snapshot(s);
+                let pinned_formula_ids = s.director_beats.get(s.director_beat)
+                    .and_then(|b| b.pinned_formula_ids.clone());
                 s.director_beats.push(DirectorBeat {
                     id: format!("beat-{next_idx}"),
                     title: format!("第 {next_idx} 步"),
                     callout: "新绘制图元自动归入本镜".into(),
                     focus: Vec::new(),
                     muted: Vec::new(),
-                    dismiss: auto_dismiss,
+                    dismiss: Vec::new(),
                     params: s.board.document().params.clone(),
                     glider_ts: capture_glider_ts(s),
                     formula_params: BTreeMap::new(),
-                    pinned_formula_ids: None,
-                    func_viewport: fv,
+                    pinned_formula_ids,
+                    func_viewport: None,
                     auto_dismiss_next: Vec::new(),
                 });
                 s.director_beat = s.director_beats.len() - 1;
                 s.director_enabled = true;
                 s.director_mode = "author".into();
-                s.director_dirty = false;
+                save_author_snapshot(s);
                 mutated = true;
                 Ok(BTreeMap::from([
                     ("beat".into(), J::Number(s.director_beat as f64)),
@@ -2223,7 +2218,18 @@ pub unsafe extern "C" fn sf_math_exec(
                     .get("id")
                     .and_then(J::as_str)
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("pf_{}", s.pinned_formulas.len() + 1));
+                    .unwrap_or_else(|| {
+                        let mut n = s.pinned_formulas.len() + 1;
+                        while s.pinned_formulas.iter().any(|p| p.id == format!("pf_{n}")) { n += 1; }
+                        format!("pf_{n}")
+                    });
+                if s.director_mode == "author" {
+                    let old: Vec<_> = s.pinned_formulas.iter().map(|p| p.id.clone()).collect();
+                    for (i, beat) in s.director_beats.iter_mut().enumerate() {
+                        let ids = beat.pinned_formula_ids.get_or_insert_with(|| old.clone());
+                        if i >= s.director_beat && !ids.contains(&id) { ids.push(id.clone()); }
+                    }
+                }
                 let x = req.get("x").and_then(J::as_f64).unwrap_or(24.0);
                 let y = req.get("y").and_then(J::as_f64).unwrap_or(96.0);
                 let scale = req.get("scale").and_then(J::as_str).unwrap_or("M").to_owned();
@@ -2274,6 +2280,10 @@ pub unsafe extern "C" fn sf_math_exec(
             "remove_pinned_formula" => {
                 let id = req.get("id").and_then(J::as_str).unwrap_or("");
                 s.pinned_formulas.retain(|p| p.id != id);
+                for beat in &mut s.director_beats {
+                    if let Some(ids) = &mut beat.pinned_formula_ids { ids.retain(|k| k != id); }
+                    beat.formula_params.remove(id);
+                }
                 mutated = true;
                 Ok(BTreeMap::new())
             }
@@ -2511,49 +2521,10 @@ pub unsafe extern "C" fn sf_math_exec(
         match res {
             Ok(mut map) => {
                 if mutated {
-                    if s.draw_layer == "construction"
-                        && !matches!(
-                            action,
-                            "delete" | "clear" | "set_draw_layer" | "set_object_layer"
-                        )
-                    {
-                        let d = s.board.document();
-                        for i in prev_nodes_len..d.nodes.len() {
-                            s.layers.insert(format!("n{i}"), "construction".into());
-                        }
-                        for i in prev_curves_len..d.curves.len() {
-                            s.layers.insert(format!("f{i}"), "construction".into());
-                        }
-                    }
-                    // Live Author-While-Drawing (边画边导): auto-tag newly constructed items into active beat
-                    if s.director_mode == "author"
-                        && !s.director_beats.is_empty()
-                        && !action.starts_with("director_")
-                        && !matches!(
-                            action,
-                            "delete" | "clear" | "load_ssot_demo" | "set_draw_layer" | "set_object_layer"
-                        )
-                    {
-                        let bi = s.director_beat.min(s.director_beats.len() - 1);
-                        let d = s.board.document();
-                        let beat = &mut s.director_beats[bi];
-                        for i in prev_nodes_len..d.nodes.len() {
-                            let k = format!("n{i}");
-                            if !beat.focus.iter().any(|x| x == &k) {
-                                beat.focus.push(k.clone());
-                            }
-                            if s.only_this_beat && !beat.auto_dismiss_next.iter().any(|x| x == &k) {
-                                beat.auto_dismiss_next.push(k);
-                            }
-                        }
-                        for i in prev_curves_len..d.curves.len() {
-                            let k = format!("f{i}");
-                            if !beat.focus.iter().any(|x| x == &k) {
-                                beat.focus.push(k.clone());
-                            }
-                            if s.only_this_beat && !beat.auto_dismiss_next.iter().any(|x| x == &k) {
-                                beat.auto_dismiss_next.push(k);
-                            }
+                    if !action.starts_with("director_") && !matches!(action, "delete" | "clear" | "load_ssot_demo") {
+                        record_new_objects(s, prev_nodes_len, prev_curves_len);
+                        if matches!(action, "set_m11_options" | "update_pinned_formula" | "pin_formula" | "command") {
+                            save_author_snapshot(s);
                         }
                     }
                     s.trail.clear();
@@ -2750,6 +2721,10 @@ fn remap_session_metadata(s: &mut Session, old_n_ids: &[String], old_f_ids: &[St
             .iter()
             .filter_map(|k| key_map.get(k).cloned())
             .collect();
+        beat.auto_dismiss_next = beat.auto_dismiss_next.iter()
+            .filter_map(|k| key_map.get(k).cloned()).collect();
+        beat.glider_ts = beat.glider_ts.iter()
+            .filter_map(|(k, v)| key_map.get(k).map(|nk| (nk.clone(), *v))).collect();
         beat.dismiss = beat
             .dismiss
             .iter()
@@ -2789,6 +2764,7 @@ fn encode_func_viewport(fv: &FuncViewportSpec) -> J {
             "compares".into(),
             J::Array(fv.compares.iter().cloned().map(J::String).collect()),
         ),
+        ("derivOrder".into(), J::Number(fv.deriv_order as f64)),
         ("traceMode".into(), J::Bool(fv.trace_mode)),
     ]))
 }
@@ -2804,6 +2780,7 @@ fn decode_func_viewport(v: Option<&J>) -> Option<FuncViewportSpec> {
             .and_then(J::as_array)
             .map(|a| a.iter().filter_map(J::as_str).map(str::to_owned).collect())
             .unwrap_or_default(),
+        deriv_order: if obj.get("derivOrder").and_then(J::as_i64) == Some(2) { 2 } else { 1 },
         trace_mode: obj.get("traceMode").and_then(J::as_bool).unwrap_or(false),
     })
 }
@@ -2932,6 +2909,49 @@ fn capture_glider_ts(s: &Session) -> BTreeMap<String, f64> {
     out
 }
 
+fn record_new_objects(s: &mut Session, nodes: usize, curves: usize) {
+    let doc = s.board.document();
+    let keys = (nodes..doc.nodes.len()).map(|i| format!("n{i}"))
+        .chain((curves..doc.curves.len()).map(|i| format!("f{i}")));
+    for key in keys {
+        if s.draw_layer == "construction" {
+            s.layers.insert(key.clone(), "construction".into());
+        }
+        if s.director_mode == "author" {
+            if let Some(beat) = s.director_beats.get_mut(s.director_beat) {
+                if !beat.focus.contains(&key) {
+                    beat.focus.push(key.clone());
+                }
+                if s.only_this_beat && !beat.auto_dismiss_next.contains(&key) {
+                    beat.auto_dismiss_next.push(key);
+                }
+            }
+        }
+    }
+    if nodes < doc.nodes.len() || curves < doc.curves.len() {
+        save_author_snapshot(s);
+    }
+}
+
+fn save_author_snapshot(s: &mut Session) {
+    if s.director_mode != "author" { return; }
+    let gliders = capture_glider_ts(s);
+    let Some(beat) = s.director_beats.get_mut(s.director_beat) else { return };
+    let doc = s.board.document();
+    beat.params = doc.params.clone();
+    beat.glider_ts = gliders;
+    let fv = beat.func_viewport.get_or_insert_with(Default::default);
+    fv.open = s.dual_view && !doc.curves.is_empty();
+    fv.expr = doc.curves.get(s.dual_view_curve).cloned().unwrap_or_default();
+    fv.deriv_order = s.deriv_order;
+    for pf in &s.pinned_formulas {
+        if !pf.param_vals.is_empty() && beat.pinned_formula_ids.as_ref().is_none_or(|ids| ids.contains(&pf.id)) {
+            beat.formula_params.insert(pf.id.clone(), pf.param_vals.clone());
+        }
+    }
+    s.director_dirty = false;
+}
+
 fn apply_beat_snapshot(s: &mut Session, beat_idx: usize) {
     let Some(beat) = s.director_beats.get(beat_idx).cloned() else {
         return;
@@ -2971,6 +2991,10 @@ fn apply_beat_snapshot(s: &mut Session, beat_idx: usize) {
         }
     }
     if let Some(fv) = &beat.func_viewport {
+        s.deriv_order = fv.deriv_order.clamp(1, 2);
+        if let Some(i) = s.board.document().curves.iter().position(|expr| expr == &fv.expr) {
+            s.dual_view_curve = i;
+        }
         s.dual_view = fv.open && !s.board.document().curves.is_empty();
     }
     s.director_dirty = false;
@@ -3113,10 +3137,14 @@ fn director_states_map(s: &Session) -> BTreeMap<String, u8> {
     };
     let focus: Vec<Vec<usize>> = s.director_beats.iter().map(|b| map_list(&b.focus)).collect();
     let muted: Vec<Vec<usize>> = s.director_beats.iter().map(|b| map_list(&b.muted)).collect();
-    let dismiss: Vec<Vec<usize>> = s
-        .director_beats
-        .iter()
-        .map(|b| map_list(&b.dismiss))
+    let dismiss: Vec<Vec<usize>> = s.director_beats.iter().enumerate()
+        .map(|(i, beat)| {
+            let mut ids = map_list(&beat.dismiss);
+            if i > 0 {
+                ids.extend(map_list(&s.director_beats[i - 1].auto_dismiss_next));
+            }
+            ids
+        })
         .collect();
     let (parents, is_constr, is_pt) = build_node_graph(s);
     let resolved = resolve_unified_director_states(
@@ -3152,6 +3180,10 @@ fn apply_session_meta(s: &mut Session, text: &str) {
     s.director_beats.clear();
     s.director_beat = 0;
     s.director_enabled = false;
+    s.director_mode = "off".into();
+    s.only_this_beat = false;
+    s.director_dirty = false;
+    s.pinned_formulas.clear();
     s.director_auto_dimming = true;
     s.exact_labels = false;
     let Ok(j) = parse(text) else { return };
@@ -3216,7 +3248,9 @@ pub extern "C" fn sf_math_state(
     owned_bytes(access(h, |s| {
         let doc = s.board.document();
         let w = s.board.world();
-        let (parents, is_constr, _) = build_node_graph(s);
+        let (parents, is_constr, points) = build_node_graph(s);
+        let effective = smapimath_core::scene::resolve_anchor_effective_beats(
+            &parents, &is_constr, &points, &node_born_beats(s));
         let formal_refs = compute_formal_ref_counts(&parents, &is_constr);
         let dir_states = director_states_map(s);
         let curves: Vec<J> = doc
@@ -3388,7 +3422,7 @@ pub extern "C" fn sf_math_state(
                     ("layer".into(), J::String(layer.into())),
                     ("formalRefCount".into(), J::Number(frefs as f64)),
                     ("directorState".into(), J::Number(dstate as f64)),
-                    ("bornBeat".into(), J::Number(item_born_beat(s, &key) as f64)),
+                    ("bornBeat".into(), J::Number(effective[i] as f64)),
                     ("onlyCurrentBeat".into(), J::Bool(is_item_only_current(s, &key))),
                     ("exactX".into(), J::String(exact_x)),
                     ("exactY".into(), J::String(exact_y)),
@@ -5555,6 +5589,44 @@ mod tests {
             exec_json(h, r#"{"action":"rename","key":"n0","name":"P0"}"#).get("ok"),
             Some(&J::Bool(true))
         );
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn live_author_curve_visibility_and_viewport() {
+        let h = sf_math_create();
+        let run = |p: &str| {
+            let r = exec_json(h, p);
+            assert_eq!(r.get("ok"), Some(&J::Bool(true)), "{p} -> {}", r.to_json_string());
+        };
+        run(r#"{"action":"director_set_mode","mode":"author"}"#);
+        run(r#"{"action":"director_capture_next"}"#);
+        run(r#"{"action":"director_capture_next"}"#);
+        run(r#"{"action":"director_step","delta":-1}"#);
+        run(r#"{"action":"director_set_only_this_beat","enabled":true}"#);
+        let expr = b"x^2";
+        let result = unsafe {
+            sf_math_apply(h, sf_math_revision(h), 10, -1, 0., 0., 0., 0., 0.1, expr.as_ptr(), expr.len() as u32)
+        };
+        assert_eq!(result, 1);
+        run(r#"{"action":"set_m11_options","dualView":true,"derivOrder":2}"#);
+        run(r#"{"action":"pin_formula","expr":"2+3"}"#);
+        run(r#"{"action":"director_set_mode","mode":"present"}"#);
+        access(h, |s| {
+            assert_eq!(director_states_map(s)["f0"], 1);
+            assert_eq!(s.director_beats[0].pinned_formula_ids, Some(vec![]));
+            assert_eq!(s.director_beats[1].pinned_formula_ids, Some(vec!["pf_1".into()]));
+        });
+        run(r#"{"action":"director_step","delta":1}"#);
+        access(h, |s| {
+            assert_eq!(director_states_map(s)["f0"], 0);
+            assert!(!s.dual_view);
+        });
+        run(r#"{"action":"director_step","delta":-1}"#);
+        access(h, |s| assert!(s.dual_view && s.deriv_order == 2));
+        run(r#"{"action":"director_toggle_only_current","key":"f0"}"#);
+        run(r#"{"action":"director_step","delta":1}"#);
+        access(h, |s| assert_ne!(director_states_map(s)["f0"], 0));
         sf_math_destroy(h);
     }
 

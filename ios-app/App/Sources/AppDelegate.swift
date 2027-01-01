@@ -92,7 +92,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     if let dMode = env["MATH_DIRECTOR_MODE"], !dMode.isEmpty {
       board.setDebugDirectorMode(dMode)
     }
-    if let wsMode = env["MATH_WORKSPACE_MODE"], wsMode == "3d" || wsMode == "dyn" || wsMode == "2d" {
+    if let wsMode = env["MATH_WORKSPACE_MODE"], wsMode == "geometry" || wsMode == "3d" || wsMode == "dyn" || wsMode == "2d" {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
         board.setWorkspaceMode(wsMode)
       }

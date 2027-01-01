@@ -272,6 +272,7 @@ import UniformTypeIdentifiers
     private var workspaceMode = "2d" // "2d" | "3d" | "dyn"
     private let modeSwitcher = UIStackView()
     private var modeButtons: [(String, UIButton)] = []
+    private lazy var geometryLab = FreeGeometryController()
     private var embeddedLabVC: UIViewController?
 
     // UI v2: Live Author-While-Drawing (边画边导) quick strip
@@ -740,6 +741,14 @@ import UniformTypeIdentifiers
     }
 
     func setWorkspaceMode(_ mode: String) {
+      if mode == "geometry" {
+        guard presentedViewController == nil else { return }
+        pause()
+        view.endEditing(true)
+        geometryLab.modalPresentationStyle = .fullScreen
+        present(geometryLab, animated: true)
+        return
+      }
       let target = (mode == "3d" || mode == "dyn") ? mode : "2d"
       guard workspaceMode != target || (target != "2d" && embeddedLabVC == nil) else { return }
       workspaceMode = target
@@ -981,7 +990,7 @@ import UniformTypeIdentifiers
       directorTextStack.addArrangedSubview(directorSubLabel)
 
       directorDotsStack.axis = .horizontal
-      directorDotsStack.spacing = 4
+      directorDotsStack.spacing = 0
       directorDotsStack.alignment = .center
 
       directorNextBtn.setImage(UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)), for: .normal)
@@ -1049,7 +1058,8 @@ import UniformTypeIdentifiers
       authorStrip.alignment = .center
       authorStrip.isHidden = true
       let aLbl = UILabel()
-      aLbl.text = "入镜:"
+      aLbl.text = "新绘制自动入镜"
+      aLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
       aLbl.font = .systemFont(ofSize: 10.5, weight: .semibold)
       aLbl.textColor = ink3
       func configureAuthorChip(_ btn: UIButton, title: String) {
@@ -1078,7 +1088,17 @@ import UniformTypeIdentifiers
         guard let self, self.exec(["action": "director_set_only_this_beat", "enabled": !self.onlyThisBeat]) != nil else { return }
         self.updateMenu()
       }, for: .touchUpInside)
-      for v in [aLbl, authorFormalBtn, authorSketchBtn, hudSep(), authorOnlyBtn] {
+      let draw = SFDesignTokens.button()
+      configureAuthorChip(draw, title: "＋ 画新对象")
+      draw.accessibilityIdentifier = "director.draw"
+      draw.accessibilityHint = "选择工具后在画布绘制，自动加入本镜"
+      draw.showsMenuAsPrimaryAction = true
+      let drawingTools = [("point", "点"), ("segment", "线段"), ("circle", "圆"),
+                          ("polygon", "多边形"), ("tangent", "切线")]
+      draw.menu = UIMenu(title: "选择工具后在画布绘制", children: drawingTools.map { id, title in
+        UIAction(title: title) { [weak self] _ in self?.chooseTool(id) }
+      } + [UIAction(title: "全部工具…") { [weak self] _ in self?.collapsed = false; self?.selectTab(1) }])
+      for v in [aLbl, authorFormalBtn, authorSketchBtn, hudSep(), draw, authorOnlyBtn] {
         authorStrip.addArrangedSubview(v)
       }
 
@@ -1088,7 +1108,7 @@ import UniformTypeIdentifiers
       modeSwitcher.alignment = .center
       modeSwitcher.layoutMargins = UIEdgeInsets(top: 3, left: 3, bottom: 3, right: 3)
       modeButtons.removeAll()
-      for (id, title) in [("2d", "2D 画板"), ("3d", "3D 立体"), ("dyn", "自由表达式")] {
+      for (id, title) in [("2d", "2D 画板"), ("3d", "3D 立体"), ("dyn", "自由表达式"), ("geometry", "动态几何")] {
         var mCfg = UIButton.Configuration.plain()
         mCfg.title = title
         mCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 11, bottom: 5, trailing: 11)
@@ -1688,7 +1708,7 @@ import UniformTypeIdentifiers
       }
       let algTab = makeTab("代数", 0)
       let toolTab = makeTab("工具", 1)
-      let layerTab = makeTab("图层", 2)
+      let layerTab = makeTab("图层/分镜", 2)
       pages.addArrangedSubview(algTab)
       pages.addArrangedSubview(toolTab)
       pages.addArrangedSubview(layerTab)
@@ -1778,14 +1798,14 @@ import UniformTypeIdentifiers
       entryRow.addArrangedSubview(entrySep)
       entryRow.addArrangedSubview(input)
       entryRow.addArrangedSubview(doneKey)
-      entryWrap.frame = CGRect(x: 0, y: 0, width: panelWidth, height: 58)
+      entryWrap.frame = CGRect(x: 0, y: 0, width: panelWidth, height: 94)
       entryWrap.backgroundColor = dockBg
       entryRow.translatesAutoresizingMaskIntoConstraints = false
       entryWrap.addSubview(entryRow)
       NSLayoutConstraint.activate([
         entryRow.leadingAnchor.constraint(equalTo: entryWrap.leadingAnchor, constant: 10),
         entryRow.trailingAnchor.constraint(equalTo: entryWrap.trailingAnchor, constant: -10),
-        entryRow.topAnchor.constraint(equalTo: entryWrap.topAnchor, constant: 7),
+        entryRow.topAnchor.constraint(equalTo: entryWrap.topAnchor, constant: 43),
         entryRow.bottomAnchor.constraint(equalTo: entryWrap.bottomAnchor, constant: -7),
       ])
       objects.tableFooterView = entryWrap
@@ -1807,8 +1827,15 @@ import UniformTypeIdentifiers
         cmdSuggestStack.bottomAnchor.constraint(equalTo: cmdSuggestScroll.contentLayoutGuide.bottomAnchor, constant: -3),
         cmdSuggestStack.heightAnchor.constraint(equalToConstant: 30),
       ])
-      algebra.addArrangedSubview(cmdSuggestScroll)
+      cmdSuggestScroll.translatesAutoresizingMaskIntoConstraints = false
+      entryWrap.addSubview(cmdSuggestScroll)
+      NSLayoutConstraint.activate([
+        cmdSuggestScroll.leadingAnchor.constraint(equalTo: entryWrap.leadingAnchor),
+        cmdSuggestScroll.trailingAnchor.constraint(equalTo: entryWrap.trailingAnchor),
+        cmdSuggestScroll.topAnchor.constraint(equalTo: entryWrap.topAnchor, constant: 4)
+      ])
       loadCommandCatalog()
+      updateCommandSuggestions()
 
       // Function value table panel
       buildValueTablePanel()
@@ -2442,7 +2469,7 @@ import UniformTypeIdentifiers
       let showModeSwitcher = !focusMode && !showSmart
       modeSwitcher.isHidden = !showModeSwitcher
       if showModeSwitcher {
-        let mw = min(264, min(canvas.width - 24, max(180, modeSwitcher.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)))
+        let mw = min(364, min(canvas.width - 24, max(180, modeSwitcher.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)))
         let gapMin = topLeft.frame.maxX + 10
         let gapMax = topRight.frame.minX - 10
         if gapMax - gapMin >= mw {
@@ -3486,7 +3513,7 @@ import UniformTypeIdentifiers
       directorCaptureBtn.isHidden = !isAuthor
       let em = isDarkTheme ? UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1) : UIColor(red: 0.02, green: 0.59, blue: 0.41, alpha: 1)
       if var tCfg = directorModeToggleBtn.configuration {
-        tCfg.title = isAuthor ? "▶ 演播" : "✎ 录制"
+        tCfg.title = isAuthor ? "▶ 演播" : "✎ 返回录制"
         tCfg.baseForegroundColor = isAuthor ? em : accent
         tCfg.background.backgroundColor = isAuthor ? em.withAlphaComponent(0.14) : accentSoft
         directorModeToggleBtn.configuration = tCfg
@@ -3511,15 +3538,32 @@ import UniformTypeIdentifiers
       }
 
       directorDotsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-      for i in 0..<min(directorBeats.count, 6) {
+      let start = max(0, min(idx - 2, directorBeats.count - 6))
+      for i in start..<min(start + 6, directorBeats.count) {
+        let target = UIButton(type: .custom)
+        target.accessibilityLabel = "第 \(i + 1) 镜"
+        target.accessibilityTraits = i == idx ? [.button, .selected] : .button
+        target.addAction(UIAction { [weak self] _ in
+          guard let self, self.exec(["action": "director_set", "beat": i]) != nil else { return }
+          self.updateMenu()
+          self.plot.refresh()
+        }, for: .touchUpInside)
         let dot = UIView()
+        dot.isUserInteractionEnabled = false
+        target.addSubview(dot)
+        NSLayoutConstraint.activate([
+          target.widthAnchor.constraint(equalToConstant: i == idx ? 20 : 13),
+          target.heightAnchor.constraint(equalToConstant: 32),
+          dot.centerXAnchor.constraint(equalTo: target.centerXAnchor),
+          dot.centerYAnchor.constraint(equalTo: target.centerYAnchor)
+        ])
         let on = (i == idx)
         dot.backgroundColor = on ? accent : ink3.withAlphaComponent(0.45)
         dot.layer.cornerRadius = 3
         dot.translatesAutoresizingMaskIntoConstraints = false
         dot.widthAnchor.constraint(equalToConstant: on ? 16 : 6).isActive = true
         dot.heightAnchor.constraint(equalToConstant: 6).isActive = true
-        directorDotsStack.addArrangedSubview(dot)
+        directorDotsStack.addArrangedSubview(target)
       }
       directorPrevBtn.isEnabled = idx > 0
       directorPrevBtn.alpha = idx > 0 ? 1 : 0.62
@@ -4093,6 +4137,9 @@ import UniformTypeIdentifiers
         var subParts: [String] = []
         if isConstr { subParts.append("草图") }
         if !symD.isEmpty && exactLabels { subParts.append("f′ = \(symD)") }
+        if exactLabels, let second = item["symbolicDerivative2"] as? String, !second.isEmpty {
+          subParts.append("f″ = \(second)")
+        }
         let sub = subParts.joined(separator: " · ")
         cell.eqLabel.text = sub
         cell.eqLabel.isHidden = sub.isEmpty
@@ -4223,7 +4270,7 @@ import UniformTypeIdentifiers
           bCfg.baseForegroundColor = amber
           bCfg.background.backgroundColor = amber.withAlphaComponent(0.16)
         } else if isConstr && refCount > 0 {
-          bCfg.title = born >= 0 ? "继承\(born + 1)" : "继承"
+          bCfg.title = born >= 0 ? "继承 镜\(born + 1)" : "继承"
           bCfg.baseForegroundColor = accent
           bCfg.background.backgroundColor = accentSoft
         } else if born >= 0 {
@@ -4292,21 +4339,22 @@ import UniformTypeIdentifiers
 
     private func updateCommandSuggestions() {
       let query = (input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-      guard !query.isEmpty, !commandCatalog.isEmpty else {
+      guard !commandCatalog.isEmpty else {
         cmdSuggestScroll.isHidden = true
         return
       }
-      let matches = commandCatalog.filter { item in
+      let favorites = ["Tangent", "Integral", "Derivative"].compactMap { name in
+        commandCatalog.first { $0["name"] == name }
+      }
+      let filtered = commandCatalog.filter { item in
         let name = (item["name"] ?? "").lowercased()
         let zh = (item["zh"] ?? "").lowercased()
         let sig = (item["sig"] ?? "").lowercased()
         return name.contains(query) || zh.contains(query) || sig.contains(query)
       }.prefix(8)
       cmdSuggestStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-      if matches.isEmpty {
-        cmdSuggestScroll.isHidden = true
-        return
-      }
+      let matches = query.isEmpty || filtered.isEmpty ? favorites : Array(filtered)
+      cmdSuggestScroll.contentOffset = .zero
       for item in matches {
         let sig = item["sig"] ?? item["name"] ?? ""
         let zh = item["zh"] ?? ""
@@ -4320,8 +4368,10 @@ import UniformTypeIdentifiers
         }
         let b = SFDesignTokens.button(configuration: cfg, primaryAction: UIAction { [weak self] _ in
           guard let self else { return }
+          self.slot = -1
+          self.selector.setTitle("＋", for: .normal)
           self.input.text = sig
-          self.cmdSuggestScroll.isHidden = true
+          self.updateCommandSuggestions()
           self.input.becomeFirstResponder()
         })
         cmdSuggestStack.addArrangedSubview(b)
@@ -4420,6 +4470,7 @@ import UniformTypeIdentifiers
       }
       slot = -1
       input.text = ""
+      updateCommandSuggestions()
       selector.setTitle("＋", for: .normal)
       input.placeholder = "输入公式或指令…"
       updateMenu()
