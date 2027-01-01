@@ -404,7 +404,7 @@ pub fn frame(req: &J) -> Result<Map, String> {
                 )
             })
             .collect();
-        let eval = |v: &[f64; 9]| dynexpr::eval_ast(&ast, &ids, v, &params, &pv);
+        let eval = |v: &[f64; 9]| crate::classroom::value(&ast, &ids, v, &params, &pv);
         let value = eval(&vals);
         let ys: Vec<f64> = samples.iter().map(eval).collect();
         let (min, max) = ys
@@ -425,7 +425,7 @@ pub fn frame(req: &J) -> Result<Map, String> {
         let (lo, hi, clipped) = if ys.is_empty() && value.is_finite() {
             (value - 0.5, value + 0.5, false)
         } else {
-            dynexpr::robust_y_bounds(&ys)
+            crate::classroom::bounds(&mut ys.iter().copied().filter(|v|v.is_finite()).collect::<Vec<_>>())
         };
         let mut critical = vec![];
         if !constant {

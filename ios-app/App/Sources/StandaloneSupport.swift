@@ -7,7 +7,7 @@ enum SFDesignTokens {
     case (.dark, .high): return UIColor(red: 0xAE/255.0, green: 0xD6/255.0, blue: 1.0, alpha: 1)
     case (.dark, _): return UIColor(red: 0x40/255.0, green: 0x9C/255.0, blue: 1.0, alpha: 1)
     case (_, .high): return UIColor(red: 0x00/255.0, green: 0x47/255.0, blue: 0x9E/255.0, alpha: 1)
-    default: return UIColor(red: 0x00/255.0, green: 0x7A/255.0, blue: 1.0, alpha: 1)
+    default: return UIColor(red: 0x1D/255.0, green: 0x4E/255.0, blue: 0xD8/255.0, alpha: 1)
     }
   }
 
@@ -21,7 +21,7 @@ enum SFDesignTokens {
   }
 
   /// Safe solid primary fill that guarantees ≥ 4.5:1 contrast with white text in BOTH light and dark mode.
-  static let primaryFill = UIColor(red: 0x00/255.0, green: 0x5F/255.0, blue: 0xCC/255.0, alpha: 1)
+  static let primaryFill = UIColor(red: 0x1D/255.0, green: 0x4E/255.0, blue: 0xD8/255.0, alpha: 1)
 
   static let ink = UIColor(red: 0x1D/255.0, green: 0x27/255.0, blue: 0x3B/255.0, alpha: 1)
 
@@ -75,7 +75,7 @@ enum SFDesignTokens {
   // MARK: - 3-Tier Single-Layer Glass Material (§3.1 / §3.2)
   /// Creates a single-layer blur/glass effect view respecting Reduce Transparency.
   /// Tier 1: iOS 26+ UIGlassEffect(.regular, isInteractive: false)
-  /// Tier 2: UIBlurEffect(.systemThinMaterial)
+  /// Tier 2: UIBlurEffect(.systemUltraThinMaterialLight)
   /// Tier 3: Reduce Transparency -> nil effect (caller shows solid fallback color).
   static func makeGlassEffect() -> UIVisualEffect? {
     if UIAccessibility.isReduceTransparencyEnabled {
@@ -88,7 +88,7 @@ enum SFDesignTokens {
       return glass
     }
     #endif
-    return UIBlurEffect(style: .systemThinMaterial)
+    return UIBlurEffect(style: .systemUltraThinMaterialLight)
   }
 }
 

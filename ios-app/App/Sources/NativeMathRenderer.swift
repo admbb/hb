@@ -526,6 +526,9 @@
           let layer = CATextLayer()
           layer.contentsScale = gpu.contentsScale
           layer.alignmentMode = .left
+          layer.shadowOpacity = 1
+          layer.shadowRadius = 3
+          layer.shadowOffset = .zero
           gpu.addSublayer(layer)
           labelLayers.append(layer)
         }
@@ -535,6 +538,7 @@
         layer.font = font
         layer.fontSize = fontSize
         layer.foregroundColor = color.cgColor
+        layer.shadowColor = paperTheme.bgColor.cgColor
         layer.string = text
         layer.frame = CGRect(x: lx, y: ly, width: ceil(size.width) + 6, height: ceil(size.height) + 4)
         layer.isHidden = false

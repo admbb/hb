@@ -23,8 +23,8 @@ final class GeometrySurface: UIView {
 
   private let ink = UIColor.label
   private let slate = UIColor.secondaryLabel
-  private let blue = UIColor.systemBlue
-  private let red = UIColor.systemRed
+  private let blue = MathSVGIcon.colorFromHex("#1D4ED8")
+  private let red = MathSVGIcon.colorFromHex("#DC2626")
   private var hovered = ""
   private var driver = ""
   private var start = CGPoint.zero
@@ -242,7 +242,7 @@ final class GeometrySurface: UIView {
       ctx.setAlpha(1)
     }
     if selection.count > 1 {
-      for (i, id) in selection.enumerated() where alpha(id) > 0 {
+      for (i, id) in selection.enumerated() where alpha(id) == 1 {
         if let anchor = anchors[id] {
           dot(anchor, 10, blue, ring: .systemBackground)
           label(String(i + 1), anchor, .white)
@@ -411,7 +411,7 @@ final class GeometrySurface: UIView {
       sendDrag(q, false)
     } else {
       let p = coordinates
-      for id in ["P", "A", "B", "C"] where alpha(id) > 0 {
+      for id in ["P", "A", "B", "C"] where alpha(id) == 1 {
         if let v = p[id], hypot(v.x - q.x, v.y - q.y) <= (id == "P" ? 22 : 18) {
           driver = id
           return

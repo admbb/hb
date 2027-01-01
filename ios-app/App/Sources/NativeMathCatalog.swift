@@ -156,7 +156,7 @@
       MathDemoTemplate(id: "circle", title: "圆与半径", tag: "尺规基础", curves: [], nodes: [["point", 0, 0], ["point", 2, 0], ["circle", 0, 1], ["segment", 0, 1]], box: [-6, 4, 6, -4]),
     ]
 
-    static let quickSwatches = ["#0f172a", "#1d4ed8", "#dc2626", "#059669", "#7c3aed", "#d97706"]
+    static let quickSwatches = ["#1f2937", "#1d4ed8", "#dc2626", "#047857", "#64748b"]
     static let paletteColors = [
       "#0f172a", "#475569", "#94a3b8", "#2563eb", "#0284c7", "#0891b2",
       "#0d9488", "#16a34a", "#65a30d", "#ca8a04", "#d97706", "#ea580c",

@@ -80,6 +80,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         board.present3DLab()
       }
     }
+    if env["MATH_CLASSROOM_CHECK"] == "1" {
+      DispatchQueue.main.asyncAfter(deadline:.now()+0.5) { board.checkClassroom() }
+    }
     if env["MATH_OPEN_DYN"] == "1" {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
         board.presentDynLab()

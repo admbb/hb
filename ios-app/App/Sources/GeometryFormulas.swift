@@ -5,6 +5,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
   weak var host: UIViewController?
   var onChange: ((GeometryDocument, Bool) -> Void)?
   var onHighlight: (([String]) -> Void)?
+  var onFraction: ((String?) -> Void)?
   var onEdit: ((Int) -> Void)?
   var evaluateConstant: ((String) -> Double?)?
 
@@ -16,6 +17,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
   private var signature: [String] = []
   private var dragIndex: Int?
   private var start = CGPoint.zero
+  private var originalTransform = CGAffineTransform.identity
   private var candidate: Int?
   private var divide = false
   private var dwell: Timer?
@@ -43,7 +45,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     let b = UIButton(type: .system)
     b.setTitle(text, for: .normal)
     b.setTitleColor(color, for: .normal)
-    b.titleLabel?.font = .systemFont(ofSize: font, weight: .semibold)
+    b.titleLabel?.font = .monospacedDigitSystemFont(ofSize: font, weight: .semibold)
     b.heightAnchor.constraint(greaterThanOrEqualToConstant: 27).isActive = true
     b.addAction(
       UIAction { [weak self, weak b] _ in
@@ -74,7 +76,8 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
       controls.removeAll()
       for (i, card) in doc.cards.enumerated() where !card.sketch || visibility != "hidden" {
         let panel = build(card, i)
-        panel.alpha = card.sketch && visibility == "ghost" ? 0.42 : 1
+        panel.alpha = card.sketch && visibility == "ghost" ? 0.2 : 1
+        panel.isUserInteractionEnabled = panel.alpha > 0.5
         panels[i] = panel
         addSubview(panel)
       }
@@ -82,14 +85,18 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     for (i, out) in outputs {
       let card = doc.cards[i]
       let result = data.results[card.expr]
-      let val = result?.value.map { String(format: "%.3f", $0) } ?? "—"
+      let val = result?.value.map { String(format: "%.3f", $0) } ?? "未定义"
       let exact = result?.exact ?? ""
       let text = card.symbolic && !exact.isEmpty ? exact : val
       let locked = result?.constant == true
+      if locked && out.currentTitle?.contains("定值") != true {
+        out.alpha = 0.55
+        UIView.animate(withDuration:0.24) { out.alpha = 1 }
+      }
       out.setTitle(
         result?.error == nil ? "= " + text + (locked ? "  定值" : "") : "检查算式", for: .normal)
       out.setTitleColor(
-        result?.error != nil ? .systemRed : (locked ? .systemGreen : ink), for: .normal)
+        result?.error != nil ? .systemRed : (locked ? MathSVGIcon.colorFromHex("#047857") : ink), for: .normal)
       out.accessibilityLabel = "切换符号值 " + text
     }
     for (k, slider, label) in controls {
@@ -110,11 +117,11 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     var taken = [CGRect]()
     for i in doc.cards.indices {
       guard let panel = panels[i] else { continue }
+      if dragIndex == i { continue }
       let size = panel.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
       let fit = min(1, max(0.1, (bounds.width - 12) / max(1, size.width)))
       panel.bounds = CGRect(origin: .zero, size: size)
       panel.transform = CGAffineTransform(scaleX: fit, y: fit)
-      if dragIndex == i { continue }
       let card = doc.cards[i]
       var rect = panel.frame
       rect.origin = clamped(CGPoint(x: card.x, y: card.y), rect.size)
@@ -135,7 +142,14 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
   private func build(_ card: GeometryCard, _ i: Int) -> UIView {
     let root = stack(.vertical, spacing: 0)
     root.alignment = .leading
-    root.backgroundColor = .systemBackground.withAlphaComponent(0.82)
+    root.backgroundColor = .clear
+    root.layer.shadowColor = UIColor.systemBackground.cgColor
+    root.layer.shadowOpacity = 1
+    root.layer.shadowRadius = 4
+    root.layer.shadowOffset = .zero
+    let edit = UITapGestureRecognizer(target:self, action:#selector(editCard))
+    edit.numberOfTapsRequired = 2
+    root.addGestureRecognizer(edit)
     root.layer.cornerRadius = 11
     root.isLayoutMarginsRelativeArrangement = true
     root.layoutMargins = UIEdgeInsets(top: 2, left: 8, bottom: 4, right: 8)
@@ -146,10 +160,6 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
       UIHoverGestureRecognizer(target: self, action: #selector(hoverFormula(_:))))
     root.tag = i
     let tools = stack(.horizontal, spacing: 7)
-    let handle = UILabel()
-    handle.text = "⠿"
-    handle.textColor = .tertiaryLabel
-    tools.addArrangedSubview(handle)
     tools.addArrangedSubview(
       button(card.large ? "A−" : "A+") { me, _ in
         me.doc.cards[i].large.toggle()
@@ -178,7 +188,14 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
         me.remove(i)
         me.publish()
       })
-    root.addArrangedSubview(tools)
+    let more = UIButton(type:.system)
+    more.setImage(UIImage(systemName:"ellipsis.circle"),for:.normal)
+    more.accessibilityLabel = "算式操作"
+    more.showsMenuAsPrimaryAction = true
+    more.menu = UIMenu(children:tools.arrangedSubviews.compactMap { v -> UIAction? in
+      guard let b = v as? UIButton, let title = b.currentTitle else { return nil }
+      return UIAction(title:title == "×" ? "移除算式" : title,attributes:title == "×" ? .destructive : []) { _ in b.sendActions(for:.touchUpInside) }
+    })
     let line = stack(.horizontal, spacing: 6)
     let font: CGFloat = card.large ? 26 : 19
     let tokens = tokenize(card.expr)
@@ -193,6 +210,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     }
     outputs[i] = out
     line.addArrangedSubview(out)
+    line.addArrangedSubview(more)
     root.addArrangedSubview(line)
     for key in data.results[card.expr]?.params ?? [] {
       let row = stack(.horizontal)
@@ -203,7 +221,9 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
       slider.addAction(
         UIAction { [weak self, weak slider] _ in
           guard let self, let slider else { return }
-          self.doc.params[key] = Double(slider.value)
+          let x = Double(slider.value)
+          let stops = [0.5,sqrt(2.0)/2,1,sqrt(3.0)]
+          self.doc.params[key] = stops.first { abs($0-x) < 0.025 } ?? x
           self.publish(!slider.isTracking)
         }, for: .valueChanged)
       slider.addAction(
@@ -212,7 +232,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
       controls.append((key, slider, label))
       row.addArrangedSubview(label)
       row.addArrangedSubview(slider)
-      for tick in ["½", "√2/2", "√3/2", "1"] {
+      for tick in ["½", "√2/2", "√3/2", "1", "√3"] {
         row.addArrangedSubview(
           button(tick) { me, _ in
             let raw = tick == "½" ? "1/2" : tick
@@ -333,9 +353,14 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
         return
       }
       let expression = doc.cards[v.tag].expr
+      onFraction?(expression)
       onHighlight?(data.metrics.keys.filter { expression.contains($0) })
-    default: onHighlight?([])
+    default: onHighlight?([]); onFraction?(nil)
     }
+  }
+
+  @objc private func editCard(_ g:UITapGestureRecognizer) {
+    if let i = g.view?.tag { onEdit?(i) }
   }
 
   @objc private func dragFormula(_ gesture: UIPanGestureRecognizer) {
@@ -345,23 +370,25 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     case .began:
       dragIndex = i
       start = panel.frame.origin
+      originalTransform = panel.transform
       bringSubviewToFront(panel)
     case .changed:
       let delta = gesture.translation(in: self)
       let p = clamped(CGPoint(x: start.x + delta.x, y: start.y + delta.y), panel.frame.size)
-      panel.center = CGPoint(x: p.x + panel.frame.width / 2, y: p.y + panel.frame.height / 2)
+      panel.layer.setAffineTransform(originalTransform.concatenating(CGAffineTransform(translationX:p.x-start.x,y:p.y-start.y)))
       var target: Int?
       var bottom = false
       for (j, v) in panels where j != i {
         let r = v.frame
-        if abs(panel.center.x - r.midX) < max(70, r.width * 0.65),
-          (-10...56).contains(panel.center.y - r.maxY)
+        guard !v.isHidden, v.alpha > 0.5 else { continue }
+        if abs(panel.frame.midX - r.midX) < max(70, r.width * 0.65),
+          (-10...56).contains(panel.frame.midY - r.maxY)
         {
           target = j
           bottom = true
           break
         }
-        if abs(panel.center.y - r.midY) < 34, (-10...90).contains(panel.center.x - r.maxX) {
+        if abs(panel.frame.midY - r.midY) < 34, (-10...90).contains(panel.frame.midX - r.maxX) {
           target = j
           break
         }
@@ -472,6 +499,8 @@ extension GeometryFormulas {
         fraction.addArrangedSubview(expression(tokens, lhs, i, max(14, font * 0.92), depth + 1))
         let line = UIButton(type: .system)
         line.accessibilityLabel = "分式操作"
+        line.addAction(UIAction { [weak self] _ in self?.onFraction?(tokens.joined()) },for:.touchDown)
+        line.addAction(UIAction { [weak self] _ in self?.onFraction?(nil) },for:[.touchUpInside,.touchCancel,.touchUpOutside,.menuActionTriggered])
         line.heightAnchor.constraint(equalToConstant: 17).isActive = true
         let rule = UIView()
         rule.backgroundColor = ink
@@ -494,6 +523,7 @@ extension GeometryFormulas {
           UIAction(title: "拆分为两条") { [weak self] _ in
             guard let self else { return }
             var extra = self.doc.cards[i]
+            extra.id = nil
             extra.expr = b
             extra.y += 110
             self.doc.cards.append(extra)

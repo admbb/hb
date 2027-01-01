@@ -48,6 +48,8 @@ struct FuncViewportSpec {
 
 #[derive(Clone, Debug, Default)]
 struct PinnedFormula {
+    sketch: bool,
+    temporary: bool,
     id: String,
     expr: String,
     x: f64,
@@ -75,7 +77,14 @@ struct DirectorBeat {
     auto_dismiss_next: Vec<String>,
 }
 
+#[path = "history.rs"]
+mod history;
 struct Session {
+    history: history::History,
+    reveal: f64,
+    peeking: bool,
+    ink: BTreeMap<String,String>,
+    highlight: BTreeMap<String,[f32;3]>,
     geometry: Option<J>,
     board: Board,
     rev: u64,
@@ -188,6 +197,7 @@ pub extern "C" fn sf_math_create() -> u64 {
                 continuity_tracking: true,
                 pinned_formulas: Vec::new(),
                 director_dirty: false,
+                history: Default::default(), reveal:1., peeking:false, ink: Default::default(), highlight: Default::default(),
             },
         )
     });
@@ -663,6 +673,9 @@ fn encode(s: &Session) -> Option<Vec<u8>> {
             ])),
         );
     }
+    if !s.ink.is_empty() {
+        map.insert("beatInk".into(), J::Object(s.ink.iter().map(|(k,v)| (k.clone(),J::String(v.clone()))).collect()));
+    }
     if !s.layers.is_empty() {
         map.insert(
             "layers".into(),
@@ -930,6 +943,19 @@ pub unsafe extern "C" fn sf_math_apply(
         if s.rev != rev {
             return -2;
         }
+        if matches!(op, 8 | 9) {
+            return if s.restore_history(op == 9) { 1 } else { -3 };
+        }
+        if op == 16 {
+            if let Some(i) = s.board.point_at(x,y,r) {
+                if !interactive(s, "n", i, false) { return -3; }
+            }
+        }
+        let checkpoint = match op {
+            17 | 19 | 25 | 27 | 28 | 34 | 11 => None,
+            18 | 26 | 33 => s.history.pending.take(),
+            _ => Some(s.checkpoint()),
+        };
         let before = (s.board.document().nodes.len(), s.board.document().curves.len());
         let b = &mut s.board;
         if s.orbit && !matches!(op, 33 | 34) {
@@ -941,6 +967,7 @@ pub unsafe extern "C" fn sf_math_apply(
                 if b.begin_orbit(id as usize).is_err() {
                     return -3;
                 }
+                s.history.pending = checkpoint;
                 s.orbit = true;
                 s.trail.clear();
                 return 1;
@@ -962,7 +989,7 @@ pub unsafe extern "C" fn sf_math_apply(
                 };
                 b.move_point(i, u, v, r, op == 7)
             }
-            16 => return if b.begin_drag(x, y, r).is_ok() { 1 } else { -3 },
+            16 => return if b.begin_drag(x, y, r).is_ok() { s.history.pending = checkpoint; 1 } else { -3 },
             17 => {
                 return if b.preview_drag(x, y, r).is_ok() {
                     1
@@ -980,7 +1007,7 @@ pub unsafe extern "C" fn sf_math_apply(
             19 => return if b.end_drag(false).is_ok() { 1 } else { -3 },
             20..=23 if id >= 0 => b.analyze(id as usize, op as usize - 4, x, y),
             24 => {
-                return if b.begin_slider(id as usize).is_ok() {
+                return if b.begin_slider(id as usize).is_ok() { s.history.pending = checkpoint;
                     1
                 } else {
                     -3
@@ -1003,7 +1030,7 @@ pub unsafe extern "C" fn sf_math_apply(
             35 if id >= 0 => b.analyze(id as usize, 21, 0., 0.),
             29 => b.configure_slider(id as usize, [x, y, u], v),
             30 if x.fract() == 0. => b.set_curve_style(id as usize, text, x as u8),
-            8 | 9 => b.history(op == 9),
+
             10 => b.curve(usize::try_from(id).ok(), text),
             11 => {
                 let Some((d, view)) = decode(text) else {
@@ -1013,6 +1040,10 @@ pub unsafe extern "C" fn sf_math_apply(
                 if fresh.replace(d).is_err() {
                     return -4;
                 }
+                s.history = Default::default();
+                s.peeking=false; s.reveal=1.;
+                s.highlight.clear();
+                s.dual_view = false;
                 s.board = fresh;
                 s.view = view;
                 s.selected = None;
@@ -1031,6 +1062,7 @@ pub unsafe extern "C" fn sf_math_apply(
         if res.is_err() {
             return -3;
         }
+        if let Some(old) = checkpoint { s.history.push(old); }
         if !matches!(op, 8 | 9 | 11 | 28) {
             record_new_objects(s, before.0, before.1);
             if matches!(op, 6 | 7 | 10 | 18 | 26 | 33) {
@@ -1308,6 +1340,7 @@ pub unsafe extern "C" fn sf_math_exec(
         let read_only = matches!(
             action,
             "hit"
+                | "reveal" | "peek" | "ink_state" | "highlight" | "live_metrics"
                 | "draft"
                 | "clear_draft"
                 | "select"
@@ -1337,10 +1370,59 @@ pub unsafe extern "C" fn sf_math_exec(
             .and_then(J::as_f64)
             .unwrap_or(0.2)
             .max(1e-6);
+        let checkpoint = (!read_only && !matches!(action,"director_step" | "director_restore_beat")).then(|| s.checkpoint());
         let prev_nodes_len = s.board.document().nodes.len();
         let prev_curves_len = s.board.document().curves.len();
         let mut mutated = false;
         let res: Result<BTreeMap<String, J>, String> = match action {
+            "reveal" => {
+                s.reveal = req.get("progress").and_then(J::as_f64).unwrap_or(1.).clamp(0.,1.);
+                Ok(BTreeMap::new())
+            }
+            "peek" => {
+                s.peeking = req.get("enabled").and_then(J::as_bool).unwrap_or(false);
+                Ok(BTreeMap::new())
+            }
+            "live_metrics" => Ok(BTreeMap::from([("values".into(),J::Array((0..prev_nodes_len).map(|i| {
+                let v = s.board.world().metric(i);
+                if v.is_finite() { J::Number(v) } else { J::Null }
+            }).collect()))])),
+            "highlight" => {
+                s.highlight.clear();
+                for (part,color) in [("numerator",[0.114,0.306,0.847]),("denominator",[0.863,0.149,0.149])] {
+                    for key in req.get(part).and_then(J::as_array).unwrap_or(&[]).iter().filter_map(J::as_str) {
+                        s.highlight.insert(key.into(),color);
+                    }
+                }
+                Ok(BTreeMap::new())
+            }
+            "ink_state" => Ok(BTreeMap::from([("drawings".into(), J::Object(s.ink.iter().map(|(k,v)| (k.clone(),J::String(v.clone()))).collect()))])),
+            "ink_commit" => {
+                let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                let data = req.get("data").and_then(J::as_str).unwrap_or("");
+                if key != "*" && !s.director_beats.iter().any(|b|b.id==key) { return err_vec("分镜不存在"); }
+                let old = s.ink.insert(key.into(),data.into());
+                if encode(s).is_none_or(|v| v.len()>LIMIT) {
+                    s.ink.remove(key);
+                    if let Some(v)=old { s.ink.insert(key.into(),v); }
+                    return err_vec("墨迹超过工程容量");
+                }
+                mutated = true;
+                Ok(BTreeMap::new())
+            }
+            "drive" => {
+                let i = req.get("index").and_then(J::as_i64).unwrap_or(-1) as usize;
+                let Some(t) = req.get("t").and_then(J::as_f64) else { return err_vec("缺少参数"); };
+                let mut d = s.board.document().clone();
+                let Some(node) = d.nodes.get_mut(i) else { return err_vec("动点不存在"); };
+                let slot = match node.kind.as_str() { "glider"=>2, "curvePoint"=>1, _=>return err_vec("非动点") };
+                node.nums[slot]=t;
+                if s.board.replace(d).is_err() { return err_vec("反驱失败"); }
+                s.director_dirty = s.director_enabled;
+                if req.get("end").and_then(J::as_bool)==Some(true) { save_author_snapshot(s); }
+                mutated=true;
+                Ok(BTreeMap::new())
+            }
             "command" => {
                 let raw = req.get("text").and_then(J::as_str).unwrap_or("").trim();
                 if raw.is_empty() {
@@ -1590,7 +1672,11 @@ pub unsafe extern "C" fn sf_math_exec(
                 let filter = req.get("filter").and_then(J::as_str).unwrap_or("any");
                 let x = req.get("x").and_then(J::as_f64).unwrap_or(0.);
                 let y = req.get("y").and_then(J::as_f64).unwrap_or(0.);
-                let pick = s.board.hit_test(filter, x, y, radius, view);
+                let pick = s.board.hit_test(filter, x, y, radius, view).filter(|p| match p {
+                    Pick::Node(i) => interactive(s,"n",*i,filter!="any"),
+                    Pick::Curve(i) => interactive(s,"f",*i,filter!="any"),
+                    _=>true,
+                });
                 let val = match pick {
                     None => J::Null,
                     Some(Pick::Node(i)) => J::Object(BTreeMap::from([
@@ -1674,96 +1760,57 @@ pub unsafe extern "C" fn sf_math_exec(
                 s.selected = req.get("key").and_then(J::as_str).map(str::to_owned);
                 Ok(BTreeMap::new())
             }
-            "delete_guard" => {
-                let key = req.get("key").and_then(J::as_str).unwrap_or("");
-                let Some(Target::Node(idx)) = parse_target_key(key) else {
-                    return ok_vec(BTreeMap::from([
-                        ("guarded".into(), J::Bool(false)),
-                        ("affected".into(), J::Array(vec![])),
-                        ("refCount".into(), J::Number(0.)),
-                        ("revision".into(), J::Number(s.rev as f64)),
-                    ]));
-                };
-                let (parents, is_constr, is_pt) = build_node_graph(s);
-                let refs = compute_formal_ref_counts(&parents, &is_constr);
-                let mut affected = delete_guard_affected(&parents, &is_constr, &is_pt, idx);
-                let mut cross_beat = Vec::new();
-                if s.director_enabled && !s.director_beats.is_empty() {
-                    let born = node_born_beats(s);
-                    cross_beat = cross_beat_delete_guard(
-                        &parents,
-                        &is_constr,
-                        &is_pt,
-                        &born,
-                        s.director_beat as i32,
-                        idx,
-                    );
-                    for &cb in &cross_beat {
-                        if !affected.contains(&cb) {
-                            affected.push(cb);
+            "delete_guard" | "delete" => {
+                let key=req.get("key").and_then(J::as_str).unwrap_or("");
+                let Some(target)=parse_target_key(key) else {return err_vec("对象无效")};
+                let force=req.get("force").and_then(J::as_bool)==Some(true);
+                if !force || action=="delete_guard" {
+                    let (parents,sketch,points)=build_node_graph(s);
+                    let born=node_born_beats(s);
+                    let mut refs=0;
+                    let mut affected=vec![];
+                    let mut cross=vec![];
+                    match target {
+                        Target::Node(i)=>{
+                            refs=compute_formal_ref_counts(&parents,&sketch).get(i).copied().unwrap_or(0);
+                            affected=delete_guard_affected(&parents,&sketch,&points,i);
+                            if !s.director_beats.is_empty() {
+                                cross=cross_beat_delete_guard(&parents,&sketch,&points,&born,s.director_beat as i32,i);
+                                cross.retain(|&j|born[j]>s.director_beat as i32);
+                            }
                         }
-                    }
-                }
-                let keys: Vec<J> = affected.into_iter().map(|i| J::String(format!("n{i}"))).collect();
-                let cross_keys: Vec<J> = cross_beat.into_iter().map(|i| J::String(format!("n{i}"))).collect();
-                Ok(BTreeMap::from([
-                    ("guarded".into(), J::Bool(!keys.is_empty())),
-                    ("affected".into(), J::Array(keys)),
-                    ("crossBeatAffected".into(), J::Array(cross_keys)),
-                    (
-                        "refCount".into(),
-                        J::Number(refs.get(idx).copied().unwrap_or(0) as f64),
-                    ),
-                ]))
-            }
-            "delete" => {
-                let key = req.get("key").and_then(J::as_str).unwrap_or("");
-                let force = req.get("force").and_then(J::as_bool).unwrap_or(false);
-                let Some(target) = parse_target_key(key) else {
-                    return err_vec("对象无效");
-                };
-                if !force {
-                    if let Target::Node(idx) = target {
-                        let (parents, is_constr, is_pt) = build_node_graph(s);
-                        let mut affected = delete_guard_affected(&parents, &is_constr, &is_pt, idx);
-                        let mut is_cross = false;
-                        if s.director_enabled && !s.director_beats.is_empty() {
-                            let born = node_born_beats(s);
-                            let cross = cross_beat_delete_guard(
-                                &parents,
-                                &is_constr,
-                                &is_pt,
-                                &born,
-                                s.director_beat as i32,
-                                idx,
-                            );
-                            if !cross.is_empty() {
-                                is_cross = true;
-                                for cb in cross {
-                                    if !affected.contains(&cb) {
-                                        affected.push(cb);
-                                    }
+                        Target::Curve(ci)=>{
+                            let mut dead=vec![false;parents.len()];
+                            for (i,nd) in s.board.document().nodes.iter().enumerate() {
+                                dead[i]=smapimath_core::board::function_slots(&nd.kind).iter()
+                                    .any(|&k|nd.nums.get(k)==Some(&(ci as f64)))
+                                    || s.board.world().node_expr_curve_deps(i).contains(&(ci as u32))
+                                    || parents[i].iter().any(|&j|dead[j]);
+                                if dead[i] && !sketch[i] {
+                                    if s.layers.contains_key(key){ affected.push(i); refs+=1; }
+                                    if born[i]>s.director_beat as i32 {cross.push(i);}
                                 }
                             }
                         }
-                        if !affected.is_empty() {
-                            let keys: Vec<J> = affected
-                                .into_iter()
-                                .map(|i| J::String(format!("n{i}")))
-                                .collect();
-                            let msg = if is_cross {
-                                "该锚点被其他分镜步骤的正式对象引用，确认后将跨镜级联删除"
-                            } else {
-                                "该草图对象被正式对象引用，确认后将级联删除"
-                            };
-                            return json_vec(J::Object(BTreeMap::from([
-                                ("ok".into(), J::Bool(false)),
-                                ("guarded".into(), J::Bool(true)),
-                                ("crossBeat".into(), J::Bool(is_cross)),
-                                ("affected".into(), J::Array(keys)),
-                                ("error".into(), J::String(msg.into())),
-                            ])));
-                        }
+                    }
+                    affected.extend_from_slice(&cross);
+                    affected.sort_unstable(); affected.dedup();
+                    let guarded=!affected.is_empty();
+                    let is_cross=!cross.is_empty();
+                    let keys=|items:Vec<usize>|J::Array(items.into_iter().map(|i|J::String(format!("n{i}"))).collect());
+                    if guarded || action=="delete_guard" {
+                        let mut result=BTreeMap::from([
+                            ("guarded".into(),J::Bool(guarded)),
+                            ("crossBeat".into(),J::Bool(is_cross)),
+                            ("affected".into(),keys(affected)),
+                            ("crossBeatAffected".into(),keys(cross)),
+                            ("refCount".into(),J::Number(refs as f64)),
+                            ("revision".into(),J::Number(s.rev as f64)),
+                        ]);
+                        if action=="delete_guard" {return ok_vec(result);}
+                        result.insert("ok".into(),J::Bool(false));
+                        result.insert("error".into(),J::String("此操作会删除依赖对象，请确认".into()));
+                        return json_vec(J::Object(result));
                     }
                 }
                 let old_doc = s.board.document();
@@ -1911,6 +1958,7 @@ pub unsafe extern "C" fn sf_math_exec(
                     s.director_mode = "off".into();
                     s.only_this_beat = false;
                     s.geometry = None;
+                    s.ink.clear();
                     s.pinned_formulas.clear();
                     s.director_beat = 0;
                     s.director_beats.clear();
@@ -1924,10 +1972,9 @@ pub unsafe extern "C" fn sf_math_exec(
                     return err_vec("图层无效");
                 }
                 s.draw_layer = layer.into();
-                if layer == "construction" && s.construction_vis == "hidden" {
+                if layer == "construction" {
                     s.construction_vis = "visible".into();
                 } else if layer == "formal"
-                    && !s.layers.is_empty()
                     && s.construction_vis == "visible"
                 {
                     s.construction_vis = "ghost".into();
@@ -1963,6 +2010,9 @@ pub unsafe extern "C" fn sf_math_exec(
                     s.layers.insert(key.into(), "construction".into());
                 } else {
                     s.layers.remove(key);
+                    if s.director_mode=="author" && item_born_beat(s,key)<0 {
+                        if let Some(beat)=s.director_beats.get_mut(s.director_beat){beat.focus.push(key.into());}
+                    }
                 }
                 mutated = true;
                 Ok(BTreeMap::from([
@@ -2081,7 +2131,7 @@ pub unsafe extern "C" fn sf_math_exec(
                     _ => "off",
                 };
                 if mode != "off" && s.director_beats.is_empty() {
-                    let focus = if mode == "author" {
+                    let focus = if mode != "off" {
                         let mut f = Vec::new();
                         let d = s.board.document();
                         for i in 0..d.nodes.len() { f.push(format!("n{i}")); }
@@ -2122,11 +2172,22 @@ pub unsafe extern "C" fn sf_math_exec(
                 ]))
             }
             "director_capture_next" => {
+                if s.director_beats.is_empty() {
+                    let focus = (0..prev_nodes_len).map(|i|format!("n{i}"))
+                        .chain((0..prev_curves_len).map(|i|format!("f{i}")))
+                        .filter(|k| !s.layers.contains_key(k)).collect();
+                    s.director_beats.push(DirectorBeat{id:"beat-1".into(),title:"镜 1".into(),focus,..Default::default()});
+                    s.director_beat=0;
+                }
+                s.director_mode="author".into();
+                s.director_enabled=true;
                 let next_idx = s.director_beats.len() + 1;
                 save_author_snapshot(s);
                 advance_geometry(s);
-                let pinned_formula_ids = s.director_beats.get(s.director_beat)
-                    .and_then(|b| b.pinned_formula_ids.clone());
+                let mut ids = s.director_beats.get(s.director_beat)
+                    .and_then(|b| b.pinned_formula_ids.clone()).unwrap_or_else(||s.pinned_formulas.iter().map(|p|p.id.clone()).collect());
+                ids.retain(|id|s.pinned_formulas.iter().any(|p|&p.id==id && !p.temporary));
+                let pinned_formula_ids=Some(ids);
                 s.director_beats.push(DirectorBeat {
                     id: format!("beat-{next_idx}"),
                     title: format!("第 {next_idx} 步"),
@@ -2230,6 +2291,33 @@ pub unsafe extern "C" fn sf_math_exec(
                 }
                 Ok(BTreeMap::from([("dirty".into(), J::Bool(s.director_dirty))]))
             }
+            "formula_batch" => {
+                let rows = req.get("cards").and_then(J::as_array).unwrap_or(&[]);
+                let Some(cards) = rows.iter().map(|r|decode_pinned_formula(r.as_object()?)).collect::<Option<Vec<_>>>() else {
+                    return err_vec("算式数据无效");
+                };
+                let mut unique=std::collections::BTreeSet::new();
+                if cards.len()>100 || cards.iter().any(|c|c.expr.chars().count()>256 || !unique.insert(&c.id)) {
+                    return err_vec("算式数量、长度或标识无效");
+                }
+                let old = &s.pinned_formulas;
+                for (i,beat) in s.director_beats.iter_mut().enumerate() {
+                    let ids=beat.pinned_formula_ids.get_or_insert_with(||old.iter().map(|c|c.id.clone()).collect());
+                    ids.retain(|id| unique.contains(id));
+                    beat.formula_params.retain(|id,_|unique.contains(id));
+                    for card in &cards {
+                        let prior=old.iter().find(|p|p.id==card.id);
+                        if prior.is_none_or(|p|p.temporary!=card.temporary) {
+                            ids.retain(|id|*id!=card.id);
+                            if i==s.director_beat || (!card.temporary && i>s.director_beat) {ids.push(card.id.clone());}
+                        }
+                    }
+                }
+                s.pinned_formulas=cards;
+                save_author_snapshot(s);
+                mutated=true;
+                Ok(BTreeMap::new())
+            }
             "pin_formula" => {
                 let expr = req.get("expr").and_then(J::as_str).unwrap_or("").trim().to_owned();
                 if expr.is_empty() {
@@ -2248,7 +2336,7 @@ pub unsafe extern "C" fn sf_math_exec(
                     let old: Vec<_> = s.pinned_formulas.iter().map(|p| p.id.clone()).collect();
                     for (i, beat) in s.director_beats.iter_mut().enumerate() {
                         let ids = beat.pinned_formula_ids.get_or_insert_with(|| old.clone());
-                        if i >= s.director_beat && !ids.contains(&id) { ids.push(id.clone()); }
+                        if (i == s.director_beat || (i > s.director_beat && !s.only_this_beat)) && !ids.contains(&id) { ids.push(id.clone()); }
                     }
                 }
                 let x = req.get("x").and_then(J::as_f64).unwrap_or(24.0);
@@ -2265,6 +2353,7 @@ pub unsafe extern "C" fn sf_math_exec(
                 }
                 s.pinned_formulas.retain(|p| p.id != id);
                 s.pinned_formulas.push(PinnedFormula {
+                    sketch: s.draw_layer=="construction", temporary:s.only_this_beat,
                     id: id.clone(),
                     expr,
                     x,
@@ -2368,6 +2457,7 @@ pub unsafe extern "C" fn sf_math_exec(
                 )]))
             }
             "director_clear" => {
+                s.ink.clear();
                 s.director_beats.clear();
                 s.director_beat = 0;
                 s.director_enabled = false;
@@ -2489,14 +2579,14 @@ pub unsafe extern "C" fn sf_math_exec(
                     .and_then(J::as_array)
                     .map(|a| a.iter().filter_map(J::as_f64).collect())
                     .unwrap_or_default();
-                let v = s
-                    .board
-                    .world()
-                    .eval_dyn_expr(expr, names, &tvals, pnames, &pvals);
-                Ok(BTreeMap::from([(
-                    "value".into(),
-                    if v.is_finite() { J::Number(v) } else { J::Null },
-                )]))
+                let keys=names.split(',').map(str::to_owned).collect::<Vec<_>>();
+                let params=pnames.split(',').map(str::to_owned).collect::<Vec<_>>();
+                let v=smapimath_core::dynexpr::parse_ast(expr,&keys).map(|(ast,_,_)|
+                    crate::classroom::value(&ast,&keys,&tvals,&params,&pvals)).unwrap_or(f64::NAN);
+                Ok(BTreeMap::from([
+                    ("value".into(),if v.is_finite(){J::Number(v)}else{J::Null}),
+                    ("exact".into(),J::String(if v.is_finite(){s.board.world().format_exact(v)}else{String::new()})),
+                ]))
             }
             "sweep_dyn_exprs" => {
                 let driver = req.get("driverIdx").and_then(J::as_i64).unwrap_or(0).max(0) as usize;
@@ -2515,9 +2605,9 @@ pub unsafe extern "C" fn sf_math_exec(
                     .map(|a| a.iter().filter_map(J::as_f64).collect())
                     .unwrap_or_default();
                 let x_expr = req.get("xExpr").and_then(J::as_str).unwrap_or("");
-                let json = s.board.world().sweep_dyn_exprs(
-                    driver, steps, exprs, names, &nids, pnames, &pvals, x_expr,
-                );
+                let json = crate::classroom::sweep(exprs,names,|all|s.board.world().sweep_dyn_exprs(
+                    driver, steps, all, names, &nids, pnames, &pvals, x_expr,
+                ));
                 Ok(BTreeMap::from([("result".into(), J::String(json))]))
             }
             "fit_all" => {
@@ -2587,6 +2677,12 @@ pub unsafe extern "C" fn sf_math_exec(
         match res {
             Ok(mut map) => {
                 if mutated {
+                    if action=="drive" {
+                        if s.history.pending.is_none() { s.history.pending=checkpoint; }
+                        if req.get("end").and_then(J::as_bool)==Some(true) {
+                            if let Some(old)=s.history.pending.take(){ s.history.push(old); }
+                        }
+                    } else if let Some(old) = checkpoint { s.history.push(old); }
                     if !action.starts_with("director_") && !matches!(action, "delete" | "clear" | "load_ssot_demo") {
                         record_new_objects(s, prev_nodes_len, prev_curves_len);
                         if matches!(action,"set_construction_vis"|"set_draw_layer") { save_geometry_snapshot(s); }
@@ -2727,7 +2823,7 @@ fn build_node_graph(s: &Session) -> (Vec<Vec<usize>>, Vec<bool>, Vec<bool>) {
     let mut is_pt = Vec::with_capacity(n);
     for (i, nd) in doc.nodes.iter().enumerate() {
         let pcount = parent_count(&nd.kind);
-        let ps: Vec<usize> = nd
+        let mut ps: Vec<usize> = nd
             .nums
             .iter()
             .take(pcount)
@@ -2739,6 +2835,16 @@ fn build_node_graph(s: &Session) -> (Vec<Vec<usize>>, Vec<bool>, Vec<bool>) {
                 }
             })
             .collect();
+        if smapimath_core::board::is_dynamic_expr_kind(&nd.kind) {
+            ps = s.board.world().node_expr_node_deps(i).into_iter().map(|j| j as usize).collect();
+        }
+        for &slot in smapimath_core::board::function_slots(&nd.kind) {
+            if let Some(&ci)=nd.nums.get(slot) {
+                ps.extend(s.board.world().curve_node_deps(ci as usize).into_iter().map(|j|j as usize));
+            }
+        }
+        ps.sort_unstable();
+        ps.dedup();
         parents.push(ps);
         is_constr.push(is_construction_key(&s.layers, "n", i));
         is_pt.push(is_point_kind(&nd.kind));
@@ -2855,6 +2961,7 @@ fn decode_func_viewport(v: Option<&J>) -> Option<FuncViewportSpec> {
 fn encode_pinned_formula(pf: &PinnedFormula) -> J {
     let mut m = BTreeMap::from([
         ("id".into(), J::String(pf.id.clone())),
+        ("sketch".into(),J::Bool(pf.sketch)),("temporary".into(),J::Bool(pf.temporary)),
         ("expr".into(), J::String(pf.expr.clone())),
         ("x".into(), J::Number(pf.x)),
         ("y".into(), J::Number(pf.y)),
@@ -2874,6 +2981,8 @@ fn decode_pinned_formula(obj: &BTreeMap<String, J>) -> Option<PinnedFormula> {
         return None;
     }
     Some(PinnedFormula {
+        sketch:obj.get("sketch").and_then(J::as_bool).unwrap_or(false),
+        temporary:obj.get("temporary").and_then(J::as_bool).unwrap_or(false),
         id,
         expr,
         x: obj.get("x").and_then(J::as_f64).unwrap_or(24.0),
@@ -2988,6 +3097,7 @@ fn record_new_objects(s: &mut Session, nodes: usize, curves: usize) {
     for key in keys {
         if s.draw_layer == "construction" {
             s.layers.insert(key.clone(), "construction".into());
+            continue;
         }
         if s.director_mode == "author" {
             if let Some(beat) = s.director_beats.get_mut(s.director_beat) {
@@ -3260,6 +3370,22 @@ fn node_born_beats(s: &Session) -> Vec<i32> {
     born
 }
 
+fn sketch_nodes(s: &Session) -> Vec<bool> {
+    let (parents, mut sketch, points) = build_node_graph(s);
+    let counts = compute_formal_ref_counts(&parents, &sketch);
+    for (i, flag) in sketch.iter_mut().enumerate() {
+        *flag &= !points[i] || counts[i] == 0;
+    }
+    sketch
+}
+
+fn interactive(s:&Session, prefix:&str, i:usize, snap:bool) -> bool {
+    if director_states_map(s).get(&format!("{prefix}{i}"))==Some(&0) {return false;}
+    let sketch = if prefix=="n" {sketch_nodes(s).get(i).copied().unwrap_or(false)}
+        else { is_construction_key(&s.layers,prefix,i) };
+    !sketch || s.construction_vis=="visible" || (snap && s.construction_vis=="ghost")
+}
+
 fn director_states_map(s: &Session) -> BTreeMap<String, u8> {
     let mut out = BTreeMap::new();
     if !s.director_enabled || s.director_beats.is_empty() {
@@ -3309,8 +3435,13 @@ fn director_states_map(s: &Session) -> BTreeMap<String, u8> {
         s.director_auto_dimming,
         s.director_beat,
     );
+    let sketch=sketch_nodes(s);
     for (k, st) in keys.into_iter().zip(resolved) {
-        out.insert(k, st);
+        let unpromoted = match parse_target_key(&k) {
+            Some(Target::Node(i)) => sketch[i],
+            _ => s.layers.contains_key(&k),
+        };
+        out.insert(k, if unpromoted {1} else {st});
     }
     out
 }
@@ -3338,6 +3469,8 @@ fn apply_session_meta(s: &mut Session, text: &str) {
     s.director_auto_dimming = true;
     s.exact_labels = false;
     let Ok(j) = parse(text) else { return };
+    s.ink = j.get("beatInk").and_then(J::as_object).into_iter().flatten()
+        .filter_map(|(k,v)| Some((k.clone(), v.as_str()?.into()))).collect();
     s.geometry = j.get("freeGeometry").filter(|g| g.as_object().is_some()).cloned();
     if let Some(obj) = j.get("layers").and_then(J::as_object) {
         for (k, v) in obj {
@@ -3621,8 +3754,8 @@ pub extern "C" fn sf_math_state(
             .collect();
         json_vec(J::Object(BTreeMap::from([
             ("revision".into(), J::Number(s.rev as f64)),
-            ("canUndo".into(), J::Bool(s.board.can_undo())),
-            ("canRedo".into(), J::Bool(s.board.can_redo())),
+            ("canUndo".into(), J::Bool(!s.history.undo.is_empty())),
+            ("canRedo".into(), J::Bool(!s.history.redo.is_empty())),
             ("mode".into(), J::String(doc.mode.clone())),
             ("grid".into(), J::Bool(doc.grid != Some(false))),
             ("snapGrid".into(), J::Bool(doc.snap_grid == Some(true))),
@@ -3971,6 +4104,9 @@ pub unsafe extern "C" fn sf_math_frame(
         );
         let bounds = [l, t, right, bot];
         let mut count = 0usize;
+        let revealing = s.director_mode=="present" && s.reveal<1.;
+        let focused = std::cell::Cell::new(false);
+        let mut focus_indices=Vec::new();
         let mut emit = |x: f64, y: f64, u: f64, v: f64, radius: f32, color: [f32; 3]| {
             let (sx, sy, su, sv) = (
                 (x - cx) * z + w * 0.5,
@@ -4009,6 +4145,7 @@ pub unsafe extern "C" fn sf_math_frame(
                 return;
             }
             if count < cap as usize {
+                if revealing && focused.get() { focus_indices.push(count); }
                 p.add(count).write(Stroke {
                     endpoints: end.map(|x| x as f32),
                     style: [color[0], color[1], color[2], radius],
@@ -4045,7 +4182,8 @@ pub unsafe extern "C" fn sf_math_frame(
         let halo = [0.58, 0.77, 0.99];
         let sel_key = s.selected.as_deref();
         let dir_states = director_states_map(s);
-        let constr_vis = s.construction_vis.as_str();
+        let sketch = sketch_nodes(s);
+        let constr_vis = if s.peeking && s.construction_vis=="hidden" { "ghost" } else { s.construction_vis.as_str() };
 
         // Curves (all 5 kinds: explicit, parametric, polar, implicit, inequality boundaries)
         for i in 0..doc.curves.len() {
@@ -4058,6 +4196,7 @@ pub unsafe extern "C" fn sf_math_frame(
                 continue;
             }
             let dstate = dir_states.get(&key).copied().unwrap_or(1);
+            focused.set(dstate==1 && !is_constr);
             if s.director_enabled && dstate == 0 {
                 continue;
             }
@@ -4084,16 +4223,16 @@ pub unsafe extern "C" fn sf_math_frame(
             };
             if is_constr {
                 if constr_vis == "ghost" {
-                    color = blend_with_white(color, 0.28);
+                    color = blend_with_white([0.392,0.455,0.545], 0.20);
                     radius = (radius * 0.85).max(0.75);
                 } else {
-                    color = blend_with_white(color, 0.72);
+                    color = [0.392,0.455,0.545];
                 }
                 if dash == 0 {
                     dash = 1;
                 }
             } else if s.director_enabled && dstate == 2 {
-                color = blend_with_white(color, 0.30);
+                color = [0.580,0.639,0.722];
             }
             let samples = b.world().plot(i, &bounds, z * 2., false);
             if sel_key == Some(key.as_str()) {
@@ -4106,6 +4245,7 @@ pub unsafe extern "C" fn sf_math_frame(
             });
         }
 
+        focused.set(false);
         // Orbit trail
         for (p, q) in s.trail.iter().zip(s.trail.iter().skip(1)) {
             emit(p[0], p[1], q[0], q[1], 1.65, [0.97, 0.42, 0.12]);
@@ -4141,11 +4281,12 @@ pub unsafe extern "C" fn sf_math_frame(
                     continue;
                 }
                 let key = format!("n{i}");
-                let is_constr = is_construction_key(&s.layers, "n", i);
+                let is_constr = sketch[i];
                 if is_constr && constr_vis == "hidden" {
                     continue;
                 }
                 let dstate = dir_states.get(&key).copied().unwrap_or(1);
+            focused.set(dstate==1 && !is_constr);
                 if s.director_enabled && dstate == 0 {
                     continue;
                 }
@@ -4169,16 +4310,16 @@ pub unsafe extern "C" fn sf_math_frame(
                 }) {
                     orange
                 } else {
-                    node_color(doc, i, nd)
+                    s.highlight.get(&key).copied().unwrap_or_else(||node_color(doc, i, nd))
                 };
                 if is_constr {
                     color = if constr_vis == "ghost" {
-                        blend_with_white(color, 0.28)
+                        blend_with_white([0.392,0.455,0.545], 0.20)
                     } else {
-                        blend_with_white(color, 0.72)
+                        [0.392,0.455,0.545]
                     };
                 } else if s.director_enabled && dstate == 2 {
-                    color = blend_with_white(color, 0.30);
+                    color = [0.580,0.639,0.722];
                 }
                 if is_pt {
                     let pr = st.map_or(
@@ -4193,7 +4334,7 @@ pub unsafe extern "C" fn sf_math_frame(
                         emit(x, y, x, y, pr + 3.5, halo);
                     }
                     emit(x, y, x, y, pr, color);
-                    if matches!(k, "glider" | "curvePoint") {
+                    if is_constr || matches!(k, "glider" | "curvePoint") {
                         emit(x, y, x, y, (pr - 2.2).max(1.5), [1.; 3]);
                     }
                     continue;
@@ -4362,6 +4503,7 @@ pub unsafe extern "C" fn sf_math_frame(
             }
         }
 
+        focused.set(false);
         // Value-table overlay markers
         if let Some((pts, color)) = &s.table_overlay {
             for &[x, y] in pts {
@@ -4381,6 +4523,23 @@ pub unsafe extern "C" fn sf_math_frame(
         }
         if count > cap as usize {
             return -(count as i32);
+        }
+        if !focus_indices.is_empty() {
+            let strokes=std::slice::from_raw_parts_mut(p,count);
+            let length=|line:&Stroke| {
+                let [x,y,u,v]=line.endpoints;
+                (u-x).hypot(v-y).max(1.) as f64
+            };
+            let mut remaining=s.reveal*focus_indices.iter().map(|&i|length(&strokes[i])).sum::<f64>();
+            for i in focus_indices {
+                let line=&mut strokes[i];
+                let n=length(line);
+                let f=(remaining/n).clamp(0.,1.) as f32;
+                if f==0. {line.style[3]=0.;}
+                let [x,y,u,v]=line.endpoints;
+                line.endpoints=[x,y,x+(u-x)*f,y+(v-y)*f];
+                remaining-=n;
+            }
         }
         if !s.fixed_view {
             s.view = [l, t, right, bot];
@@ -4736,9 +4895,11 @@ pub unsafe extern "C" fn sf_math_fills(
             z,
         };
 
+        let states = director_states_map(s);
         // 1. Inequality fills
         for i in 0..doc.curves.len() {
-            if doc.is_hidden_curve(i)
+            if doc.is_hidden_curve(i) || states.get(&format!("f{i}"))==Some(&0)
+                || is_construction_key(&s.layers,"f",i) && s.construction_vis!="visible"
                 || b.world().metadata(i).first().copied().unwrap_or(0.) as i32 != 4
             {
                 continue;
@@ -4774,9 +4935,10 @@ pub unsafe extern "C" fn sf_math_fills(
             }
         }
 
+        let sketch = sketch_nodes(s);
         // 2. Node fills (areas, polygons, sectors, angles, filled circles)
         for (i, nd) in doc.nodes.iter().enumerate() {
-            if doc.is_hidden_node(i) {
+            if doc.is_hidden_node(i) || sketch[i] || states.get(&format!("n{i}"))==Some(&0) {
                 continue;
             }
             let [status, x, y, u, _] = b.value(i);
@@ -4955,6 +5117,7 @@ pub extern "C" fn sf_math_labels(
                 ])));
             };
 
+        let sketch = sketch_nodes(s);
         let node_dir_states = director_states_map(s);
         for (i, nd) in doc.nodes.iter().enumerate() {
             if doc.is_hidden_node(i)
@@ -4962,7 +5125,7 @@ pub extern "C" fn sf_math_labels(
             {
                 continue;
             }
-            if is_construction_key(&s.layers, "n", i) && s.construction_vis == "hidden" {
+            if sketch[i] && s.construction_vis != "visible" {
                 continue;
             }
             let dstate = node_dir_states.get(&format!("n{i}")).copied().unwrap_or(1);
@@ -5270,6 +5433,7 @@ mod tests {
                 continuity_tracking: true,
                 pinned_formulas: Vec::new(),
                 director_dirty: false,
+                history: Default::default(), reveal:1., peeking:false, ink: Default::default(), highlight: Default::default(),
             };
             assert_eq!(
                 parse(std::str::from_utf8(&encode(&s).unwrap()).unwrap()),
@@ -5324,6 +5488,7 @@ mod tests {
             continuity_tracking: true,
             pinned_formulas: Vec::new(),
             director_dirty: false,
+                history: Default::default(), reveal:1., peeking:false, ink: Default::default(), highlight: Default::default(),
         })
         .unwrap();
         assert_eq!(
@@ -6058,6 +6223,61 @@ mod tests {
         commit(0.25);
         run(r#"{"action":"director_restore_beat"}"#);
         access(h,|s|assert_eq!(s.board.document().nodes[7].nums[2],0.75));
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn classroom_history_and_ink_roundtrip() {
+        let h=sf_math_create();
+        let apply=|op| unsafe {sf_math_apply(h,sf_math_revision(h),op,-1,0.,0.,0.,0.,0.1,std::ptr::null(),0)};
+        let run=|q|assert_eq!(exec_json(h,q).get("ok"),Some(&J::Bool(true)));
+        run(r#"{"action":"director_capture_next"}"#);
+        access(h,|s|assert_eq!(s.director_beats.len(),2));
+        assert_eq!(apply(8),1);
+        access(h,|s|assert!(s.director_beats.is_empty()));
+        assert_eq!(apply(9),1);
+        run(r#"{"action":"ink_commit","key":"beat-2","data":"AQI="}"#);
+        run(r#"{"action":"formula_batch","cards":[{"id":"a","expr":"2","temporary":true},{"id":"b","expr":"3"}]}"#);
+        run(r#"{"action":"formula_batch","cards":[{"id":"b","expr":"(3)/(2)"}]}"#);
+        assert_eq!(apply(8),1);
+        run(r#"{"action":"director_capture_next"}"#);
+        access(h,|s| {
+            assert_eq!(s.pinned_formulas.len(),2);
+            assert_eq!(s.director_beats[2].pinned_formula_ids,Some(vec!["b".into()]));
+            let bytes=encode(s).unwrap();
+            apply_session_meta(s,std::str::from_utf8(&bytes).unwrap());
+            assert_eq!(s.ink["beat-2"],"AQI=");
+        });
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn classroom_scan_guard_and_atomic_drive() {
+        let h=sf_math_create();
+        access(h,|s|load_ssot_demo_scene(s).unwrap());
+        let row=exec_json(h,r#"{"action":"eval_dyn_expr","expr":"2/(3*0.000001)"}"#);
+        assert_eq!(row.get("value"),Some(&J::Null));
+        let scan=exec_json(h,r#"{"action":"sweep_dyn_exprs","driverIdx":7,"steps":63,"exprsSep":"MP/0.000001\nMP","tokenNamesCsv":"MP","tokenNodeIds":[8]}"#);
+        let result=parse(scan.get("result").unwrap().as_str().unwrap()).unwrap();
+        let series=result.get("series").unwrap().as_array().unwrap();
+        assert_eq!(series.len(),2);
+        let ys=series[0].get("ys").unwrap().as_array().unwrap();
+        assert_eq!(ys.len(),64);
+        assert!(ys.iter().all(|v|*v==J::Null));
+        access(h,|s|{
+            assert!(!sketch_nodes(s)[6]);
+            assert!(!interactive(s,"n",6,false));
+            s.director_beat=1;
+            s.construction_vis="hidden".into();
+            assert!(interactive(s,"n",6,false));
+        });
+        for req in [r#"{"action":"drive","index":7,"t":0.2}"#,r#"{"action":"drive","index":7,"t":0.9,"end":true}"#] {
+            assert_eq!(exec_json(h,req).get("ok"),Some(&J::Bool(true)));
+        }
+        access(h,|s|{
+            assert!(s.restore_history(false));
+            assert_eq!(s.board.document().nodes[7].nums[2],0.36);
+        });
         sf_math_destroy(h);
     }
 

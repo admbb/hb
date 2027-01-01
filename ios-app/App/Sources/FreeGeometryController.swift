@@ -1,6 +1,7 @@
 import UIKit
 
 struct GeometryCard: Codable, Equatable {
+  var id: String?
   var expr: String
   var x: Double = 20
   var y: Double = 70
@@ -22,7 +23,7 @@ struct GeometryDocument: Codable, Equatable {
   var main = ""
   var compare = ""
   var trace = false
-  var split = 0.4
+  var split = 0.38
   var sketch: [String] = []
   var link = ""
   var syncParams = false
@@ -80,6 +81,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
   private let surface = GeometrySurface()
   private let formulas = GeometryFormulas()
   private let bar = UIStackView()
+  private let trailing = UIStackView()
   private let graph = UIStackView()
   private let context = UIStackView()
   private let director = UIStackView()
@@ -114,6 +116,13 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     view.addSubview(formulas)
     formulas.host = self
     formulas.onHighlight = { [weak self] ids in self?.surface.highlights = ids }
+    formulas.onFraction = { [weak self] text in
+      guard let self else { return }
+      let parts = (text ?? "").split(separator:"/")
+      self.surface.denominator = parts.count == 2 ? self.tokens.filter { parts[1].contains($0) } : []
+      if let first = parts.first { self.surface.highlights = self.tokens.filter { first.contains($0) } }
+      else { self.surface.highlights = [] }
+    }
     formulas.evaluateConstant = { [weak self] text in self?.evaluate(text)?.value }
     formulas.onEdit = { [weak self] i in
       guard let self, self.doc.cards.indices.contains(i) else { return }
@@ -136,10 +145,19 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
       self.hint.text =
         self.data.metrics[name].map { name + String(format: " = %.3f", $0) } ?? self.help
     }
-    for row in [bar, graph, context, director, editor] {
+    for row in [bar, trailing, graph, context, director, editor] {
       row.spacing = 4
       row.alignment = .center
-      row.backgroundColor = .secondarySystemBackground
+      let fx = UIVisualEffectView(effect:SFDesignTokens.makeGlassEffect())
+      fx.frame = row.bounds
+      fx.autoresizingMask = [.flexibleWidth,.flexibleHeight]
+      fx.layer.cornerRadius = 20
+      fx.clipsToBounds = true
+      fx.isUserInteractionEnabled = false
+      row.insertSubview(fx,at:0)
+      row.layer.shadowColor = UIColor.black.cgColor
+      row.layer.shadowRadius = 12
+      row.layer.shadowOpacity = 0.08
       row.layer.cornerRadius = 16
       row.isLayoutMarginsRelativeArrangement = true
       row.layoutMargins = UIEdgeInsets(top: 4, left: 7, bottom: 4, right: 7)
@@ -230,7 +248,6 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
   override func viewDidDisappear(_ animated: Bool) {
     super.viewDidDisappear(animated)
     stopAnimation()
-    if presentingViewController == nil || isBeingDismissed { didClose() }
   }
 
   private func reload() {
@@ -258,6 +275,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     hint.text = help
     refresh(end: false)
     saved = doc
+    rebuild()
   }
 
   @discardableResult private func commit(history: Bool = true) -> Bool {
@@ -316,7 +334,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     }
     let moving = driver == "P" || driver == "graph" || driver == "split"
     let result = request(
-      expressions, samples: expressions.isEmpty || moving ? 0 : (end ? 321 : 101), driver: driver,
+      expressions, samples: expressions.isEmpty ? 0 : (end ? 201 : 64), driver: driver,
       drag: drag)
     guard let rows = result["results"] as? [Fields],
       let points = result["points"] as? [String: [Double]]
@@ -333,7 +351,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     var results: [String: GeometryResult] = [:]
     for (key, row) in zip(expressions, rows) {
       var r = GeometryResult(row)
-      if moving, let old = data.results[key] {
+      if moving && r.ys.isEmpty, let old = data.results[key] {
         r.ys = old.ys
         r.lo = old.lo
         r.hi = old.hi
@@ -362,7 +380,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     surface.selection = chosen
     surface.setNeedsDisplay()
     formulas.render(doc, data, visibility: visibility)
-    if end || driver.isEmpty { rebuild() }
+    if end || bar.arrangedSubviews.isEmpty { rebuild() }
     if !editor.isHidden { validateExpression() }
     view.setNeedsLayout()
   }
@@ -372,7 +390,12 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     let b = view.safeAreaLayoutGuide.layoutFrame
     let w = b.width
     let top = b.minY + 6
-    bar.frame = CGRect(x: b.minX + 10, y: top, width: w - 20, height: 44)
+    let leftWidth = min(254,w*0.46)
+    bar.frame = CGRect(x:b.minX+12,y:top,width:leftWidth,height:44)
+    trailing.frame = CGRect(x:b.maxX-leftWidth-12,y:top,width:leftWidth,height:44)
+    bar.isHidden = mode == "present"
+    trailing.isHidden = mode == "present"
+    formulas.isUserInteractionEnabled = mode != "present"
     surface.frame = CGRect(x: b.minX, y: top + 50, width: w, height: max(1, b.height - 121))
     let right = graphOpen ? w * doc.split : 0
     let left = max(1, w - right)
@@ -435,7 +458,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     bar.addArrangedSubview(
       button("‹ 返回") { me in
         me.stopAnimation()
-        if me.commit() { me.dismiss(animated: true) }
+        if me.commit() { me.didClose() }
       })
     bar.addArrangedSubview(
       menu(
@@ -444,15 +467,15 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
           item("圆内接动点 · 托勒密与鸡爪模型", selected: !doc.triangle) { $0.reset(false) },
           item("动点三角形 · 胡不归与费马最值", selected: doc.triangle) { $0.reset(true) },
         ]))
-    bar.addArrangedSubview(UIView())
+    clear(trailing)
     let undo = button("↶") { $0.history(false) }
     let redo = button("↷") { $0.history(true) }
     undo.accessibilityLabel = "撤销"
     redo.accessibilityLabel = "重做"
     undo.isEnabled = !undoStack.isEmpty
     redo.isEnabled = !redoStack.isEmpty
-    bar.addArrangedSubview(undo)
-    bar.addArrangedSubview(redo)
+    trailing.addArrangedSubview(undo)
+    trailing.addArrangedSubview(redo)
     let layers = [
       item("正式层", selected: !sketch) { $0.command("set_draw_layer", ["layer": "formal"]) },
       item("草图层", selected: sketch) { $0.command("set_draw_layer", ["layer": "construction"]) },
@@ -473,7 +496,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
           UIMenu(options: .displayInline, children: vis),
           UIMenu(title: "设为草图图元", children: elements),
         ]))
-    bar.addArrangedSubview(button("＝ 新算式") { $0.edit("") })
+    trailing.addArrangedSubview(button("＝ 新算式") { $0.edit("") })
     let drivers = state["drivers"] as? [Fields] ?? []
     var links = [
       item("独立动点", selected: doc.link.isEmpty) { me in
@@ -505,7 +528,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     ]
     if doc.triangle { more.append(item("平滑变为等边三角形") { $0.animateTriangle() }) }
     more.append(item("重置当前场景") { $0.reset($0.doc.triangle) })
-    bar.addArrangedSubview(menu("•••", more))
+    trailing.addArrangedSubview(menu("•••", more))
     clear(graph)
     graph.isHidden = !graphOpen
     if graphOpen {
@@ -596,7 +619,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     }
     closeEditor()
     clearSelection()
-    if commit(history: false) { refresh(end: false) }
+    if commit(history: false) { refresh(end: false); rebuild() }
   }
   private func reset(_ triangle: Bool) {
     stopAnimation()
@@ -636,6 +659,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     surface.setNeedsDisplay()
   }
   private func pick(_ key: String) {
+    guard mode != "present" else { return }
     guard !key.isEmpty else {
       clearSelection()
       return
@@ -690,7 +714,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
       } else {
         choices.append("(" + a + "+" + b + ")/" + chosen[2])
       }
-      for e in choices { context.addArrangedSubview(button(e) { $0.add(e) }) }
+      for e in choices where evaluate(e)?.dim != "mixed" { context.addArrangedSubview(button(e) { $0.add(e) }) }
     }
     context.addArrangedSubview(button("自由编") { $0.edit(text) })
     context.addArrangedSubview(button("✕") { $0.clearSelection() })
