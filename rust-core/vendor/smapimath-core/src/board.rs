@@ -1,6 +1,7 @@
 //! Topologically ordered sfgraph document model, full 51-tool engine, and transactional history.
 //! IDs survive history changes, reorders, and cascade deletions independently of slot indices.
 use super::*;
+use std::sync::Arc;
 use std::collections::{BTreeMap, HashSet};
 
 pub const OPS: [&str; 22] = [
@@ -911,10 +912,11 @@ impl Document {
 
 #[derive(Default)]
 pub struct Board {
-    doc: Document,
+    doc: Arc<Document>,
+    external_history: bool,
     world: World,
-    undo: Vec<Document>,
-    redo: Vec<Document>,
+    undo: Vec<Arc<Document>>,
+    redo: Vec<Arc<Document>>,
     next: u64,
     grid_scale: (f64, f64),
     scale_vertices: Vec<usize>,
@@ -977,7 +979,8 @@ impl Board {
         d.nodes.len() - 1
     }
 
-    fn push_undo(&mut self, prev: Document) {
+    fn push_undo(&mut self, prev: Arc<Document>) {
+        if self.external_history { return; }
         if self.undo.len() >= 64 {
             self.undo.remove(0);
         }
@@ -985,7 +988,19 @@ impl Board {
         self.redo.clear();
     }
 
+    pub fn with_external_history() -> Self {
+        Self { external_history: true, ..Self::default() }
+    }
+
+    pub fn snapshot(&self) -> Arc<Document> {
+        self.doc.clone()
+    }
+
     pub fn replace(&mut self, d: Document) -> Result<()> {
+        self.replace_snapshot(Arc::new(d))
+    }
+
+    pub fn replace_snapshot(&mut self, d: Arc<Document>) -> Result<()> {
         if self.is_busy() {
             return Err("drag");
         }
@@ -1026,7 +1041,7 @@ impl Board {
     }
 
     pub fn curve(&mut self, slot: Option<usize>, s: &str) -> Result<()> {
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         if let Some(i) = slot {
             *d.curves.get_mut(i).ok_or("index")? = s.into();
         } else {
@@ -1052,7 +1067,7 @@ impl Board {
         if seeds.is_empty() || seeds.len() > 256 {
             return Err("solutions");
         }
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         for seed in seeds {
             let node = Node::basic(op, slot as f64, seed, if op == 19 { b } else { 0. });
             if !d.nodes.contains(&node) {
@@ -1363,7 +1378,7 @@ impl Board {
     }
 
     pub fn toggle_display(&mut self, option: usize) -> Result<()> {
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         match option {
             0 => d.grid = Some(!d.grid.unwrap_or(true)),
             1 => d.snap_grid = Some(!d.snap_grid.unwrap_or(false)),
@@ -1374,7 +1389,7 @@ impl Board {
     }
 
     pub fn toggle_angle_unit(&mut self) -> Result<()> {
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         d.angle_deg = Some(d.angle_deg != Some(true));
         self.replace(d)
     }
@@ -1383,7 +1398,7 @@ impl Board {
         if !matches!(tool, 1..=8 | 14 | 15) {
             return Err("tool");
         }
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         let mut refs = [0.; 2];
         for (i, p) in xy
             .chunks_exact(2)
@@ -1511,7 +1526,7 @@ impl Board {
         r: f64,
         view: [f64; 4],
     ) -> Result<()> {
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         if let [pick] = picks {
             if (tool == "point" && !matches!(pick, Pick::World(..)))
                 || (tool == "intersection" && matches!(pick, Pick::Crossing(..))) {
@@ -1881,7 +1896,7 @@ impl Board {
     }
 
     pub fn add_locus(&mut self, target: usize, driver: usize) -> Result<()> {
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         let node = Node::new("locus", vec![target as f64, driver as f64]);
         if d.nodes.contains(&node) {
             return Err("duplicate");
@@ -1984,7 +1999,7 @@ impl Board {
     pub fn set_fold(&mut self, index:usize, angle:f64)->bool {
         if self.is_busy() || !(0.0..=180.).contains(&angle) || self.fold_angle(index).is_none(){return false}
         for v in self.doc.nodes[index].nums.clone() {
-            let n=&mut self.doc.nodes[v as usize];
+            let n=&mut Arc::make_mut(&mut self.doc).nodes[v as usize];
             n.nums[2]=angle;
             self.world.define(v as usize,"foldPoint",&n.nums,2);
         }
@@ -2030,14 +2045,14 @@ impl Board {
 
     pub fn configure_slider(&mut self, index: usize, range: [f64; 3], value: f64) -> Result<()> {
         let name = self.sliders().into_iter().nth(index).ok_or("index")?;
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         d.params.insert(name.clone(), value);
         d.ranges.insert(name, range);
         self.replace(d)
     }
 
     pub fn set_curve_style(&mut self, index: usize, color: &str, width: u8) -> Result<()> {
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         let key = format!("f{index}");
         let mut style = d
             .styles
@@ -2064,7 +2079,7 @@ impl Board {
         if !validate_object_key(key, self.doc.nodes.len(), self.doc.curves.len()) {
             return Err("key");
         }
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         let mut style = d
             .styles
             .get(key)
@@ -2101,7 +2116,7 @@ impl Board {
         if !validate_object_key(key, self.doc.nodes.len(), self.doc.curves.len()) || mode > 3 {
             return Err("label_mode");
         }
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         d.label_modes.insert(key.into(), mode);
         if let Some(st) = d.styles.get_mut(key) {
             st.hide_label = mode == 0;
@@ -2113,7 +2128,7 @@ impl Board {
         if node_idx >= self.doc.nodes.len() {
             return Err("index");
         }
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         let key = format!("n{node_idx}");
         let cur = d.eq_forms.get(&key).copied().unwrap_or(0);
         d.eq_forms.insert(key, 1 - cur);
@@ -2125,7 +2140,7 @@ impl Board {
         if !naming::is_valid_label(name) {
             return Err("name");
         }
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         d.ensure_names();
         let (nodes, curves) = d.names.as_ref().unwrap();
         let old_name = match target {
@@ -2228,7 +2243,7 @@ impl Board {
             remove_node,
             remove_curve,
         )?;
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         if let Some(ci) = remove_curve {
             d.curves.remove(ci);
             d.functions.remove(ci);
@@ -2264,7 +2279,7 @@ impl Board {
     }
 
     pub fn update_point_coords(&mut self, node_idx: usize, x: f64, y: f64) -> Result<()> {
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         let nd = d.nodes.get_mut(node_idx).ok_or("index")?;
         if nd.kind != "point" || !valid_num(x) || !valid_num(y) {
             return Err("fixed");
@@ -2274,7 +2289,7 @@ impl Board {
     }
 
     pub fn update_analysis_params(&mut self, node_idx: usize, a: f64, b: f64) -> Result<()> {
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         let nd = d.nodes.get_mut(node_idx).ok_or("index")?;
         if !valid_num(a) {
             return Err("range");
@@ -2356,7 +2371,7 @@ impl Board {
             return Err("fixed");
         }
         let (target_node, _) = self.snap_path(x, y, r).ok_or("no_path")?;
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         d.nodes[node_idx] = target_node;
         let parents: Vec<Vec<usize>> = d
             .nodes
@@ -2462,7 +2477,7 @@ impl Board {
         curve: Option<(String, Option<String>)>,
         param: Option<(String, f64)>,
     ) -> Result<()> {
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         if !nodes.is_empty() || curve.as_ref().is_some_and(|(_, n)| n.is_some()) {
             d.ensure_names();
         }
@@ -2563,7 +2578,7 @@ impl Board {
             self.world.batch(&rows);
         } else if new != old {
             self.push_undo(self.doc.clone());
-            self.doc.params.insert(name, new);
+            Arc::make_mut(&mut self.doc).params.insert(name, new);
         }
         Ok(())
     }
@@ -2662,7 +2677,7 @@ impl Board {
             } else if group.iter().any(|&j| rows[4+4*j..6+4*j] != self.doc.nodes[j].nums[..2]) {
                 self.push_undo(self.doc.clone());
                 for j in group {
-                    self.doc.nodes[j].nums[..2].copy_from_slice(&rows[4+4*j..6+4*j]);
+                    Arc::make_mut(&mut self.doc).nodes[j].nums[..2].copy_from_slice(&rows[4+4*j..6+4*j]);
                 }
             }
             return Ok(());
@@ -2674,8 +2689,8 @@ impl Board {
                 self.world.batch(&rows);
             } else if pos != old {
                 self.push_undo(self.doc.clone());
-                self.doc.nodes[i].nums[0] = pos[0];
-                self.doc.nodes[i].nums[1] = pos[1];
+                Arc::make_mut(&mut self.doc).nodes[i].nums[0] = pos[0];
+                Arc::make_mut(&mut self.doc).nodes[i].nums[1] = pos[1];
             }
             return Ok(());
         }
@@ -2689,14 +2704,14 @@ impl Board {
             self.push_undo(self.doc.clone());
             match self.doc.nodes[i].kind.as_str() {
                 "point" => {
-                    self.doc.nodes[i].nums[0] = row[1];
-                    self.doc.nodes[i].nums[1] = row[2];
+                    Arc::make_mut(&mut self.doc).nodes[i].nums[0] = row[1];
+                    Arc::make_mut(&mut self.doc).nodes[i].nums[1] = row[2];
                 }
                 "curvePoint" => {
-                    self.doc.nodes[i].nums[1] = row[2];
+                    Arc::make_mut(&mut self.doc).nodes[i].nums[1] = row[2];
                 }
                 "glider" => {
-                    self.doc.nodes[i].nums[2] = row[3];
+                    Arc::make_mut(&mut self.doc).nodes[i].nums[2] = row[3];
                 }
                 _ => {}
             }
@@ -2705,7 +2720,7 @@ impl Board {
     }
 
     pub fn move_point(&mut self, i: usize, x: f64, y: f64, r: f64, detach: bool) -> Result<()> {
-        let mut d = self.doc.clone();
+        let mut d = self.document().clone();
         let nd = d.nodes.get_mut(i).ok_or("index")?;
         match nd.kind.as_str() {
             "glider" | "curvePoint" if detach => {

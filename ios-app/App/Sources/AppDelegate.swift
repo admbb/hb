@@ -117,9 +117,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
   }
 
   private func openDocument(at url: URL) {
-    let accessed = url.startAccessingSecurityScopedResource()
-    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-    guard let data = try? Data(contentsOf: url), data.count <= 2_097_152 else { return }
-    _ = board?.openCardModel(data.base64EncodedString())
+    guard let board else { return }
+    let current = board.beginExternalImport()
+    DispatchQueue.global(qos: .userInitiated).async { [weak board] in
+      guard let data = GraphInput.read(url) else { return }
+      DispatchQueue.main.async { [weak board] in
+        guard current() else { return }
+        board?.replaceDocumentFromExternal(data)
+      }
+    }
   }
 }

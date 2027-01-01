@@ -37,37 +37,29 @@ pub fn topological_reorder(parents: &[Vec<usize>]) -> Result<Vec<usize>, &'stati
     let mut old_to_new = vec![0usize; n];
     let mut next_id = 0usize;
 
-    fn visit(
-        i: usize,
-        parents: &[Vec<usize>],
-        state: &mut [u8],
-        old_to_new: &mut [usize],
-        next_id: &mut usize,
-    ) -> Result<(), &'static str> {
-        if i >= parents.len() {
-            return Err("INVALID_INDEX");
-        }
-        match state[i] {
-            2 => return Ok(()),
-            1 => return Err("CYCLE"),
-            _ => {}
-        }
-        state[i] = 1;
-        for &p in &parents[i] {
-            if p >= parents.len() {
-                return Err("INVALID_INDEX");
+    let mut stack = Vec::with_capacity(n);
+    for root in 0..n {
+        if state[root] != 0 { continue; }
+        state[root] = 1;
+        stack.push((root, 0usize));
+        while let Some(&mut (i, ref mut pos)) = stack.last_mut() {
+            if let Some(&p) = parents[i].get(*pos) {
+                *pos += 1;
+                match state.get(p) {
+                    None => return Err("INVALID_INDEX"),
+                    Some(1) => return Err("CYCLE"),
+                    Some(0) => {
+                        state[p] = 1;
+                        stack.push((p, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                stack.pop();
+                state[i] = 2;
+                old_to_new[i] = next_id;
+                next_id += 1;
             }
-            visit(p, parents, state, old_to_new, next_id)?;
-        }
-        state[i] = 2;
-        old_to_new[i] = *next_id;
-        *next_id += 1;
-        Ok(())
-    }
-
-    for i in 0..n {
-        if state[i] == 0 {
-            visit(i, parents, &mut state, &mut old_to_new, &mut next_id)?;
         }
     }
     Ok(old_to_new)
@@ -123,15 +115,14 @@ pub fn compute_formal_ref_counts(
         return vec![0; n];
     }
     let mut counts = vec![0u32; n];
+    let mut last_child = vec![n; n];
     for i in 0..n {
         if is_construction[i] {
             continue;
         }
-        let mut unique_parents = node_parents[i].clone();
-        unique_parents.sort_unstable();
-        unique_parents.dedup();
-        for p in unique_parents {
-            if p < n {
+        for &p in &node_parents[i] {
+            if p < n && last_child[p] != i {
+                last_child[p] = i;
                 counts[p] = counts[p].saturating_add(1);
             }
         }
@@ -286,26 +277,16 @@ pub fn resolve_anchor_effective_beats(
     if is_construction.len() != n || is_point.len() != n {
         return eff;
     }
-    let ref_counts = compute_formal_ref_counts(node_parents, is_construction);
-    for p in 0..n {
-        if !(is_construction[p] && is_point[p] && ref_counts[p] > 0) {
-            continue;
-        }
-        let mut min_b: Option<i32> = None;
-        for c in 0..n {
-            if is_construction[c] {
-                continue;
+    // A formal child overrides the anchor's own birth, even when it is later.
+    let mut inherited = vec![false; n];
+    for (c, parents) in node_parents.iter().enumerate() {
+        let beat = born_beats.get(c).copied().unwrap_or(-1);
+        if is_construction[c] || beat < 0 { continue; }
+        for &p in parents {
+            if p < n && is_construction[p] && is_point[p] && (!inherited[p] || beat < eff[p]) {
+                eff[p] = beat;
+                inherited[p] = true;
             }
-            let cb = born_beats.get(c).copied().unwrap_or(-1);
-            if cb >= 0 && node_parents[c].contains(&p) {
-                min_b = Some(match min_b {
-                    Some(prev) => prev.min(cb),
-                    None => cb,
-                });
-            }
-        }
-        if let Some(mb) = min_b {
-            eff[p] = mb;
         }
     }
     eff
@@ -324,21 +305,7 @@ pub fn resolve_unified_director_states(
     auto_dimming: bool,
     target_beat: usize,
 ) -> Vec<u8> {
-    let mut states = resolve_director_states(
-        item_count,
-        beat_focus,
-        beat_muted,
-        beat_dismiss,
-        auto_dimming,
-        target_beat,
-    );
-    if beat_focus.is_empty() {
-        return states;
-    }
     let n = node_parents.len();
-    if is_construction.len() != n || is_point.len() != n {
-        return states;
-    }
     let mut born_beats = vec![-1i32; n];
     for (b, focus) in beat_focus.iter().enumerate() {
         for &idx in focus {
@@ -352,6 +319,40 @@ pub fn resolve_unified_director_states(
     }
     let ref_counts = compute_formal_ref_counts(node_parents, is_construction);
     let eff = resolve_anchor_effective_beats(node_parents, is_construction, is_point, &born_beats);
+    resolve_director_with_anchors(item_count, curve_count, is_construction, is_point,
+        &ref_counts, &eff, beat_focus, beat_muted, beat_dismiss, auto_dimming, target_beat)
+}
+
+/// Resolve from an existing graph snapshot without repeating dependency analysis.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_director_with_anchors(
+    item_count: usize,
+    curve_count: usize,
+    is_construction: &[bool],
+    is_point: &[bool],
+    ref_counts: &[u32],
+    eff: &[i32],
+    beat_focus: &[Vec<usize>],
+    beat_muted: &[Vec<usize>],
+    beat_dismiss: &[Vec<usize>],
+    auto_dimming: bool,
+    target_beat: usize,
+) -> Vec<u8> {
+    let mut states = resolve_director_states(
+        item_count,
+        beat_focus,
+        beat_muted,
+        beat_dismiss,
+        auto_dimming,
+        target_beat,
+    );
+    if beat_focus.is_empty() {
+        return states;
+    }
+    let n = eff.len();
+    if is_construction.len() != n || is_point.len() != n || ref_counts.len() != n {
+        return states;
+    }
     let end = target_beat.min(beat_focus.len() - 1);
     for p in 0..n {
         if !(is_construction[p] && is_point[p] && ref_counts[p] > 0) || eff[p] < 0 {
@@ -437,4 +438,22 @@ pub fn cross_beat_delete_guard(
     } else {
         Vec::new()
     }
+}
+
+#[test]
+fn deep_topology_and_anchor_cost() {
+    let n = 4096;
+    let mut edges: Vec<_> = (1..=n).map(|i| if i < n { vec![i] } else { vec![] }).collect();
+    assert_eq!(topological_reorder(&edges), Ok((0..n).rev().collect()));
+    edges[n-1].push(0);
+    assert_eq!(topological_reorder(&edges), Err("CYCLE"));
+    let sketch: Vec<_> = (0..n).map(|i| i % 2 == 1).collect();
+    let points = vec![true; n];
+    let born: Vec<_> = (0..n as i32).collect();
+    let start = std::time::Instant::now();
+    let effective = resolve_anchor_effective_beats(&edges, &sketch, &points, &born);
+    let elapsed = start.elapsed();
+    assert_eq!(effective[4095], 4094);
+    eprintln!("4096 anchor resolution: {elapsed:?}");
+    if !cfg!(debug_assertions) { assert!(elapsed.as_micros() < 5000); }
 }

@@ -317,6 +317,59 @@
     private var queue: MTLCommandQueue?
     private var strokePipeline: MTLRenderPipelineState?
     private var fillPipeline: MTLRenderPipelineState?
+    nonisolated private static let baseBytes = 524_288
+    // About twice the offscreen export limits, 144 MiB total across three slots.
+    private static let fillLimit: Int32 = 1_048_576
+    private static let strokeLimit: Int32 = 524_288
+    private struct Demand {
+      var samples = Array(repeating: 0, count: 120)
+      var next = 0
+      var full = false
+
+      mutating func record(_ count: Int32) {
+        samples[next] = Int(count) * 32
+        next = (next + 1) % samples.count
+        if next == 0 { full = true }
+      }
+
+      func target(_ capacity: Int, warning: Bool) -> Int {
+        guard capacity > PlotSurface.baseBytes else { return capacity }
+        if warning { return PlotSurface.baseBytes }
+        guard full, let peak = samples.max(), peak < capacity / 4 else { return capacity }
+        return max(PlotSurface.baseBytes, (peak + 16383) / 16384 * 16384)
+      }
+    }
+    private var fillDemand = Demand()
+    private var strokeDemand = Demand()
+    private var trimSlots = Set<Int>()
+    private var needsRetry = false
+
+    private func freeSlot(_ i: Int) -> Bool {
+      guard let cmd = pending[i] else { return true }
+      return cmd.status == .completed || cmd.status == .error
+    }
+
+    private func trim(_ i: Int) {
+      guard freeSlot(i), let device else { return }
+      pending[i] = nil
+      let warning = trimSlots.remove(i) != nil
+      let fill = fillDemand.target(fillBuffers[i].length, warning: warning)
+      let stroke = strokeDemand.target(strokeBuffers[i].length, warning: warning)
+      if fill < fillBuffers[i].length,
+        let smaller = device.makeBuffer(length: fill, options: .storageModeShared) {
+        fillBuffers[i] = smaller
+      }
+      if stroke < strokeBuffers[i].length,
+        let smaller = device.makeBuffer(length: stroke, options: .storageModeShared) {
+        strokeBuffers[i] = smaller
+      }
+    }
+
+    @objc private func memoryWarning(_ notification: Notification) {
+      trimSlots = Set(fillBuffers.indices)
+      for i in fillBuffers.indices { trim(i) }
+    }
+
     private var strokeBuffers: [MTLBuffer] = []
     private var fillBuffers: [MTLBuffer] = []
     private var pending: [MTLCommandBuffer?] = [nil, nil, nil]
@@ -433,12 +486,14 @@
       fillPipeline = try device.makeRenderPipelineState(descriptor: fd)
 
       for _ in 0..<3 {
-        guard let sb = device.makeBuffer(length: 524_288, options: .storageModeShared),
-          let fb = device.makeBuffer(length: 524_288, options: .storageModeShared)
+        guard let sb = device.makeBuffer(length: Self.baseBytes, options: .storageModeShared),
+          let fb = device.makeBuffer(length: Self.baseBytes, options: .storageModeShared)
         else { throw NSError(domain: "Metal", code: 2) }
         strokeBuffers.append(sb)
         fillBuffers.append(fb)
       }
+      NotificationCenter.default.addObserver(self, selector: #selector(memoryWarning(_:)),
+        name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
     }
 
     enum Motion { case track, fold, reveal }
@@ -554,42 +609,49 @@
         let strokePipeline, let fillPipeline, let queue,
         strokeBuffers.count == 3, fillBuffers.count == 3
       else { return }
-      guard
-        let i = pending.firstIndex(where: {
-          $0 == nil || $0?.status == .completed || $0?.status == .error
-        })
-      else {
-        pending[0]?.addCompletedHandler { [weak self] _ in
-          DispatchQueue.main.async { self?.refresh() }
-        }
+      guard let i = pending.indices.first(where: freeSlot) else {
+        needsRetry = true
         return
       }
+      trim(i)
       if dragging, let target = dragTarget {
         _ = session.apply(target.mode.rawValue, target.point, radius: radius / zoom)
         dragTarget = nil
       }
       let p = preview ?? .zero
-      let fillCount = sf_math_fills(
-        session.id, bounds.width, bounds.height, centerWorld.x, centerWorld.y, zoom,
-        fillBuffers[i].contents(), UInt32(fillBuffers[i].length / 32))
-      if fillCount < -1, fillCount >= -4_000_000,
+      func sampleFills() -> Int32 {
+        sf_math_fills(
+          session.id, bounds.width, bounds.height, centerWorld.x, centerWorld.y, zoom,
+          fillBuffers[i].contents(), UInt32(fillBuffers[i].length / 32))
+      }
+      var fillCount = sampleFills()
+      if fillCount < -1, fillCount >= -Self.fillLimit,
         let bigger = gpu.device?.makeBuffer(
           length: ((Int(-fillCount) * 32 + 16383) / 16384) * 16384, options: .storageModeShared)
       {
         fillBuffers[i] = bigger
-        refresh()
-        return
+        fillCount = sampleFills()
       }
-      let count = sf_math_frame(
-        session.id, bounds.width, bounds.height, centerWorld.x, centerWorld.y, zoom,
-        p.x, p.y, preview == nil ? 0 : radius / zoom,
-        strokeBuffers[i].contents(), UInt32(strokeBuffers[i].length / 32))
-      if count < -1, count >= -2_000_000,
+      func sampleStrokes() -> Int32 {
+        sf_math_frame(
+          session.id, bounds.width, bounds.height, centerWorld.x, centerWorld.y, zoom,
+          p.x, p.y, preview == nil ? 0 : radius / zoom,
+          strokeBuffers[i].contents(), UInt32(strokeBuffers[i].length / 32))
+      }
+      var count = sampleStrokes()
+      if count < -1, count >= -Self.strokeLimit,
         let bigger = gpu.device?.makeBuffer(
           length: ((Int(-count) * 32 + 16383) / 16384) * 16384, options: .storageModeShared)
       {
         strokeBuffers[i] = bigger
-        refresh()
+        count = sampleStrokes()
+      }
+      if fillCount < -1 {
+        fillCount = 0
+        failure?("填充过于复杂，已仅显示线条")
+      }
+      if count < -1 {
+        failure?("线条过于复杂，已保留上一帧")
         return
       }
       guard count >= 0, fillCount >= 0, let frame = currentDrawable, let cmd = queue.makeCommandBuffer() else {
@@ -600,7 +662,21 @@
       guard pipelines.encode(cmd, frame.texture, bounds, paperTheme, fillBuffers[i], fillCount,
                              strokeBuffers[i], count) else { return }
       assist.magnify(cmd, pipelines, paperTheme, fillBuffers[i], fillCount, strokeBuffers[i], count)
+      fillDemand.record(fillCount)
+      strokeDemand.record(count)
       pending[i] = cmd
+      // Idle slots may never be selected again after a complex scene disappears.
+      for slot in pending.indices where slot != i { trim(slot) }
+      cmd.addCompletedHandler { [weak self] _ in
+        DispatchQueue.main.async {
+          guard let self else { return }
+          self.trim(i)
+          if self.needsRetry {
+            self.needsRetry = false
+            self.refresh()
+          }
+        }
+      }
       cmd.present(frame)
       cmd.commit()
       updateTicks()

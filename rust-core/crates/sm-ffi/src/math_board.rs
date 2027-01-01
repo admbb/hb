@@ -1,4 +1,5 @@
 use super::SFBytesResult;
+use std::sync::{Arc, Mutex};
 mod hover;
 use crate::json::{parse, JsonValue as J};
 use smapimath_core::{
@@ -10,7 +11,7 @@ use smapimath_core::{
     command::{command_catalog_json, parse_command},
     scene::{
         auto_split_beats, compute_formal_ref_counts, cross_beat_delete_guard,
-        delete_guard_affected, resolve_unified_director_states,
+        delete_guard_affected, resolve_director_with_anchors,
     },
 };
 use std::{
@@ -82,12 +83,33 @@ struct DirectorBeat {
 mod history;
 #[path = "measurements.rs"]
 mod measurements;
+#[derive(Default)]
+struct SceneMemo {
+    cache: RefCell<Option<DerivedSceneCache>>,
+    #[cfg(test)]
+    builds: std::cell::Cell<usize>,
+}
+
+struct DerivedSceneCache {
+    key: (u64, bool, bool, usize),
+    parents: Vec<Vec<usize>>,
+    is_constr: Vec<bool>,
+    points: Vec<bool>,
+    formal_refs: Vec<u32>,
+    sketch: Vec<bool>,
+    states: BTreeMap<String, u8>,
+    effective: Vec<i32>,
+    names: Vec<String>,
+    only_current: std::collections::BTreeSet<String>,
+}
+
 struct Session {
+    derived: SceneMemo,
     measurements: measurements::Measurements,
     history: history::History,
     reveal: f64,
     peeking: bool,
-    ink: BTreeMap<String,String>,
+    ink: BTreeMap<String,Arc<str>>,
     highlight: BTreeMap<String,[f32;3]>,
     geometry: Option<J>,
     board: Board,
@@ -108,7 +130,7 @@ struct Session {
     only_this_beat: bool,
     director_auto_dimming: bool,
     director_beat: usize,
-    director_beats: Vec<DirectorBeat>,
+    director_beats: Arc<Vec<DirectorBeat>>,
     // m11: analytic & symbolic options
     exact_labels: bool,
     dual_view: bool,
@@ -127,12 +149,21 @@ fn frame_count(count: usize, capacity: usize) -> i32 {
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static LIVE: Mutex<BTreeMap<u64, Arc<Mutex<Session>>>> = Mutex::new(BTreeMap::new());
 thread_local! {
-    static LIVE: RefCell<BTreeMap<u64, Session>> = const { RefCell::new(BTreeMap::new()) };
+    // A synchronous visitor may call back into the ABI. Fail at the panic boundary
+    // instead of attempting to lock a session recursively.
+    static IN_SESSION: RefCell<()> = const { RefCell::new(()) };
 }
 
 fn access<T: Default>(h: u64, f: impl FnOnce(&mut Session) -> T) -> T {
-    LIVE.with(|map| map.borrow_mut().get_mut(&h).map(f).unwrap_or_default())
+    let session = LIVE.lock().unwrap_or_else(|e| e.into_inner()).get(&h).cloned();
+    let Some(session) = session else { return T::default() };
+    IN_SESSION.with(|active| {
+        let _guard = active.borrow_mut();
+        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut s)
+    })
 }
 
 fn owned_bytes(bytes: Vec<u8>) -> SFBytesResult {
@@ -183,11 +214,10 @@ fn create_impl() -> u64 {
     let Ok(h) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) else {
         return 0;
     };
-    LIVE.with(|map| {
-        map.borrow_mut().insert(
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(
             h,
-            Session {
-                board: Board::default(),
+            Arc::new(Mutex::new(Session {
+                board: Board::with_external_history(),
                 rev: 1,
                 fixed_view: false,
                 orbit: false,
@@ -205,7 +235,8 @@ fn create_impl() -> u64 {
                 director_auto_dimming: true,
                 director_beat: 0,
                 geometry: None,
-                director_beats: Vec::new(),
+                director_beats: Default::default(),
+                derived: Default::default(),
                 exact_labels: false,
                 dual_view: false,
                 dual_view_curve: 0,
@@ -214,16 +245,15 @@ fn create_impl() -> u64 {
                 pinned_formulas: Vec::new(),
                 director_dirty: false,
                 measurements: Default::default(), history: Default::default(), reveal:1., peeking:false, ink: Default::default(), highlight: Default::default(),
-            },
-        )
-    });
+            })),
+        );
     h
 }
 
 #[no_mangle]
 pub extern "C" fn sf_math_destroy(h: u64) {
     crate::boundary(Default::default(), || {
-        LIVE.with(|map| map.borrow_mut().remove(&h));
+        let _removed = LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
     })
 }
 
@@ -715,7 +745,7 @@ fn encode(s: &Session) -> Option<Vec<u8>> {
         );
     }
     if !s.ink.is_empty() {
-        map.insert("beatInk".into(), J::Object(s.ink.iter().map(|(k,v)| (k.clone(),J::String(v.clone()))).collect()));
+        map.insert("beatInk".into(), J::Object(s.ink.iter().map(|(k,v)| (k.clone(),J::String(v.to_string()))).collect()));
     }
     if !s.layers.is_empty() {
         map.insert(
@@ -1136,7 +1166,7 @@ unsafe fn apply_impl(
                 let Some((d, view)) = decode(text) else {
                     return -4;
                 };
-                let mut fresh = Board::default();
+                let mut fresh = Board::with_external_history();
                 if fresh.replace(d).is_err() {
                     return -4;
                 }
@@ -1376,32 +1406,23 @@ fn curve_color(doc: &Document, i: usize) -> [f32; 3] {
     DEFAULT_CURVE_COLORS[i % DEFAULT_CURVE_COLORS.len()]
 }
 
-fn node_display_name(doc: &Document, i: usize) -> String {
-    if let Some((names, _)) = &doc.names {
-        if let Some(nm) = names.get(i).filter(|s| !s.is_empty()) {
-            return nm.clone();
+fn node_display_names(doc: &Document) -> Vec<String> {
+    let mut points = 0usize;
+    let mut lines = 0usize;
+    doc.nodes.iter().enumerate().map(|(i, node)| {
+        let point = is_point_kind(&node.kind);
+        let count = if point { points } else { lines };
+        // Named objects still participate in the ordinal of subsequent objects.
+        points += usize::from(point);
+        lines += usize::from(is_line_kind(&node.kind));
+        if let Some(name) = doc.names.as_ref().and_then(|(names, _)| names.get(i))
+            .filter(|name| !name.is_empty()) {
+            return name.clone();
         }
-    }
-    let nd = &doc.nodes[i];
-    if is_point_kind(&nd.kind) {
-        let count = doc.nodes[..i]
-            .iter()
-            .filter(|n| is_point_kind(&n.kind))
-            .count();
-        let ch = (b'A' + (count % 26) as u8) as char;
-        if count < 26 {
-            ch.to_string()
-        } else {
-            format!("{ch}{}", count / 26)
-        }
-    } else {
-        let count = doc.nodes[..i]
-            .iter()
-            .filter(|n| is_line_kind(&n.kind))
-            .count();
-        let ch = (b'a' + (count % 26) as u8) as char;
-        ch.to_string()
-    }
+        let base = if point { b'A' } else { b'a' };
+        let ch = (base + (count % 26) as u8) as char;
+        if point && count >= 26 { format!("{ch}{}", count / 26) } else { ch.to_string() }
+    }).collect()
 }
 
 fn curve_display_name(doc: &Document, world: &smapimath_core::World, i: usize) -> String {
@@ -1490,6 +1511,8 @@ unsafe fn exec_impl(
             .and_then(J::as_f64)
             .unwrap_or(0.2)
             .max(1e-6);
+        // Some commands can exit early after changing author metadata.
+        if !read_only { s.derived.cache.get_mut().take(); }
         let checkpoint = (!read_only && !matches!(action,"director_step" | "director_restore_beat")).then(|| s.checkpoint());
         let prev_nodes_len = s.board.document().nodes.len();
         let prev_curves_len = s.board.document().curves.len();
@@ -1536,7 +1559,7 @@ unsafe fn exec_impl(
                 }
                 Ok(BTreeMap::new())
             }
-            "ink_state" => Ok(BTreeMap::from([("drawings".into(), J::Object(s.ink.iter().map(|(k,v)| (k.clone(),J::String(v.clone()))).collect()))])),
+            "ink_state" => Ok(BTreeMap::from([("drawings".into(), J::Object(s.ink.iter().map(|(k,v)| (k.clone(),J::String(v.to_string()))).collect()))])),
             "ink_commit" => {
                 let key = req.get("key").and_then(J::as_str).unwrap_or("");
                 let data = req.get("data").and_then(J::as_str).unwrap_or("");
@@ -1920,14 +1943,15 @@ unsafe fn exec_impl(
                 let Some(target)=parse_target_key(key) else {return err_vec("对象无效")};
                 let force=req.get("force").and_then(J::as_bool)==Some(true);
                 if !force || action=="delete_guard" {
-                    let (parents,sketch,points)=build_node_graph(s);
+                    let cache = derived(s);
+                    let DerivedSceneCache { parents, is_constr: sketch, points, .. } = &*cache;
                     let born=node_born_beats(s);
                     let mut refs=0;
                     let mut affected=vec![];
                     let mut cross=vec![];
                     match target {
                         Target::Node(i)=>{
-                            refs=compute_formal_ref_counts(&parents,&sketch).get(i).copied().unwrap_or(0);
+                            refs=cache.formal_refs.get(i).copied().unwrap_or(0);
                             affected=delete_guard_affected(&parents,&sketch,&points,i);
                             if !s.director_beats.is_empty() {
                                 cross=cross_beat_delete_guard(&parents,&sketch,&points,&born,s.director_beat as i32,i);
@@ -2116,7 +2140,7 @@ unsafe fn exec_impl(
                     s.ink.clear();
                     s.pinned_formulas.clear();
                     s.director_beat = 0;
-                    s.director_beats.clear();
+                    s.director_beats = Arc::default();
                     s.dual_view_curve = 0;
                     BTreeMap::new()
                 })
@@ -2166,7 +2190,7 @@ unsafe fn exec_impl(
                 } else {
                     s.layers.remove(key);
                     if s.director_mode=="author" && item_born_beat(s,key)<0 {
-                        if let Some(beat)=s.director_beats.get_mut(s.director_beat){beat.focus.push(key.into());}
+                        if let Some(beat)=Arc::make_mut(&mut s.director_beats).get_mut(s.director_beat){beat.focus.push(key.into());}
                     }
                 }
                 mutated = true;
@@ -2176,9 +2200,9 @@ unsafe fn exec_impl(
                 ]))
             }
             "director_auto_split" => {
-                let (parents, is_constr, _) = build_node_graph(s);
+                let cache = derived(s);
                 let doc = s.board.document();
-                let assigned = auto_split_beats(&parents, &is_constr);
+                let assigned = auto_split_beats(&cache.parents, &cache.is_constr);
                 let mut max_beat = -1i32;
                 for &b in &assigned {
                     max_beat = max_beat.max(b);
@@ -2191,7 +2215,7 @@ unsafe fn exec_impl(
                         for (i, &bi) in assigned.iter().enumerate() {
                             if bi == b {
                                 focus.push(format!("n{i}"));
-                                names.push(node_display_name(doc, i));
+                                names.push(cache.names[i].clone());
                             }
                         }
                         if b == 0 {
@@ -2235,7 +2259,8 @@ unsafe fn exec_impl(
                     }
                 }
                 for b in &mut beats { b.geometry = s.geometry.clone(); b.sketch_visibility = Some(s.construction_vis.clone()); }
-                s.director_beats = beats;
+                drop(cache);
+                s.director_beats = Arc::new(beats);
                 s.director_beat = 0;
                 s.director_enabled = !s.director_beats.is_empty();
                 s.director_mode = if s.director_enabled { "present".into() } else { "off".into() };
@@ -2295,13 +2320,14 @@ unsafe fn exec_impl(
                     } else {
                         Vec::new()
                     };
-                    s.director_beats.push(DirectorBeat {
+                    let glider_ts = capture_glider_ts(s);
+                    Arc::make_mut(&mut s.director_beats).push(DirectorBeat {
                         id: "beat-1".into(),
                         title: "第 1 步".into(),
                         callout: "新绘制图元自动归入本镜".into(),
                         focus,
                         params: s.board.document().params.clone(),
-                        glider_ts: capture_glider_ts(s),
+                        glider_ts,
                         ..Default::default()
                     });
                     s.director_beat = 0;
@@ -2313,7 +2339,7 @@ unsafe fn exec_impl(
                     apply_beat_snapshot(s, s.director_beat);
                 }
                 if mode == "present" && entering && s.director_beats[0].geometry.is_none() {
-                    s.director_beats[0].geometry = s.geometry.clone();
+                    Arc::make_mut(&mut s.director_beats)[0].geometry = s.geometry.clone();
                 }
                 s.director_enabled = mode != "off" && !s.director_beats.is_empty();
                 if mode == "present" && !s.director_beats.is_empty() {
@@ -2331,7 +2357,7 @@ unsafe fn exec_impl(
                     let focus = (0..prev_nodes_len).map(|i|format!("n{i}"))
                         .chain((0..prev_curves_len).map(|i|format!("f{i}")))
                         .filter(|k| !s.layers.contains_key(k)).collect();
-                    s.director_beats.push(DirectorBeat{id:"beat-1".into(),title:"镜 1".into(),focus,..Default::default()});
+                    Arc::make_mut(&mut s.director_beats).push(DirectorBeat{id:"beat-1".into(),title:"镜 1".into(),focus,..Default::default()});
                     s.director_beat=0;
                 }
                 s.director_mode="author".into();
@@ -2343,7 +2369,8 @@ unsafe fn exec_impl(
                     .and_then(|b| b.pinned_formula_ids.clone()).unwrap_or_else(||s.pinned_formulas.iter().map(|p|p.id.clone()).collect());
                 ids.retain(|id|s.pinned_formulas.iter().any(|p|&p.id==id && !p.temporary));
                 let pinned_formula_ids=Some(ids);
-                s.director_beats.push(DirectorBeat {
+                let glider_ts = capture_glider_ts(s);
+                Arc::make_mut(&mut s.director_beats).push(DirectorBeat {
                     id: format!("beat-{next_idx}"),
                     title: format!("第 {next_idx} 步"),
                     callout: "新绘制图元自动归入本镜".into(),
@@ -2351,7 +2378,7 @@ unsafe fn exec_impl(
                     muted: Vec::new(),
                     dismiss: Vec::new(),
                     params: s.board.document().params.clone(),
-                    glider_ts: capture_glider_ts(s),
+                    glider_ts,
                     formula_params: BTreeMap::new(),
                     pinned_formula_ids,
                     geometry: None,
@@ -2378,12 +2405,12 @@ unsafe fn exec_impl(
                 let target = req.get("targetBeat").and_then(J::as_i64).unwrap_or(0).max(0) as usize;
                 if parse_target_key(key).is_some() && !s.director_beats.is_empty() {
                     let tb = target.min(s.director_beats.len() - 1);
-                    for beat in &mut s.director_beats {
+                    for beat in Arc::make_mut(&mut s.director_beats) {
                         beat.focus.retain(|k| k != key);
                         beat.auto_dismiss_next.retain(|k| k != key);
                     }
                     if !s.director_beats[tb].focus.iter().any(|k| k == key) {
-                        s.director_beats[tb].focus.push(key.to_owned());
+                        Arc::make_mut(&mut s.director_beats)[tb].focus.push(key.to_owned());
                     }
                     mutated = true;
                 }
@@ -2393,7 +2420,7 @@ unsafe fn exec_impl(
                 let key = req.get("key").and_then(J::as_str).unwrap_or("");
                 if parse_target_key(key).is_some() && !s.director_beats.is_empty() {
                     let bi = s.director_beat.min(s.director_beats.len() - 1);
-                    let beat = &mut s.director_beats[bi];
+                    let beat = &mut Arc::make_mut(&mut s.director_beats)[bi];
                     if beat.auto_dismiss_next.iter().any(|k| k == key) {
                         beat.auto_dismiss_next.retain(|k| k != key);
                     } else {
@@ -2425,7 +2452,7 @@ unsafe fn exec_impl(
                 let key = req.get("key").and_then(J::as_str).unwrap_or("");
                 if parse_target_key(key).is_some() && !s.director_beats.is_empty() {
                     let bi = s.director_beat.min(s.director_beats.len() - 1);
-                    let beat = &mut s.director_beats[bi];
+                    let beat = &mut Arc::make_mut(&mut s.director_beats)[bi];
                     if !beat.dismiss.iter().any(|k| k == key) {
                         beat.dismiss.push(key.to_owned());
                     }
@@ -2456,7 +2483,7 @@ unsafe fn exec_impl(
                     return err_vec("算式数量、长度或标识无效");
                 }
                 let old = &s.pinned_formulas;
-                for (i,beat) in s.director_beats.iter_mut().enumerate() {
+                for (i,beat) in Arc::make_mut(&mut s.director_beats).iter_mut().enumerate() {
                     let ids=beat.pinned_formula_ids.get_or_insert_with(||old.iter().map(|c|c.id.clone()).collect());
                     ids.retain(|id| unique.contains(id));
                     beat.formula_params.retain(|id,_|unique.contains(id));
@@ -2489,7 +2516,7 @@ unsafe fn exec_impl(
                     });
                 if s.director_mode == "author" {
                     let old: Vec<_> = s.pinned_formulas.iter().map(|p| p.id.clone()).collect();
-                    for (i, beat) in s.director_beats.iter_mut().enumerate() {
+                    for (i, beat) in Arc::make_mut(&mut s.director_beats).iter_mut().enumerate() {
                         let ids = beat.pinned_formula_ids.get_or_insert_with(|| old.clone());
                         if (i == s.director_beat || (i > s.director_beat && !s.only_this_beat)) && !ids.contains(&id) { ids.push(id.clone()); }
                     }
@@ -2545,7 +2572,7 @@ unsafe fn exec_impl(
             "remove_pinned_formula" => {
                 let id = req.get("id").and_then(J::as_str).unwrap_or("");
                 s.pinned_formulas.retain(|p| p.id != id);
-                for beat in &mut s.director_beats {
+                for beat in Arc::make_mut(&mut s.director_beats) {
                     if let Some(ids) = &mut beat.pinned_formula_ids { ids.retain(|k| k != id); }
                     beat.formula_params.remove(id);
                 }
@@ -2588,7 +2615,8 @@ unsafe fn exec_impl(
                     .unwrap_or_default();
                 let next_idx = s.director_beats.len() + 1;
                 advance_geometry(s);
-                s.director_beats.push(DirectorBeat {
+                let glider_ts = capture_glider_ts(s);
+                Arc::make_mut(&mut s.director_beats).push(DirectorBeat {
                     id: format!("beat-{next_idx}"),
                     title: if title.is_empty() {
                         format!("第 {next_idx} 步")
@@ -2600,7 +2628,7 @@ unsafe fn exec_impl(
                     sketch_visibility: Some(s.construction_vis.clone()),
                     focus,
                     params: s.board.document().params.clone(),
-                    glider_ts: capture_glider_ts(s),
+                    glider_ts,
                     ..Default::default()
                 });
                 s.director_beat = s.director_beats.len() - 1;
@@ -2613,7 +2641,7 @@ unsafe fn exec_impl(
             }
             "director_clear" => {
                 s.ink.clear();
-                s.director_beats.clear();
+                s.director_beats = Arc::default();
                 s.director_beat = 0;
                 s.director_enabled = false;
                 s.director_mode = "off".into();
@@ -2662,7 +2690,7 @@ unsafe fn exec_impl(
                     if n.kind != "glider" || n.nums.len() < 3 { return None; }
                     Some(J::Object(BTreeMap::from([
                         ("id".into(), J::String(d.ids.get(i)?.clone())),
-                        ("name".into(), J::String(node_display_name(d,i))),
+                        ("name".into(), J::String(derived(s).names[i].clone())),
                         ("t".into(), J::Number(n.nums[2])),
                     ])))
                 }).collect();
@@ -2690,7 +2718,7 @@ unsafe fn exec_impl(
                 if encode(s).is_none() || write_geometry_links(s,g).is_err() {
                     s.geometry = old;
                     s.director_dirty = dirty;
-                    if let Some(b) = previous {s.director_beats[s.director_beat] = b;}
+                    if let Some(b) = previous {Arc::make_mut(&mut s.director_beats)[s.director_beat] = b;}
                     return err_vec("无法保存，请检查工程大小或联动参数");
                 }
                 save_author_snapshot(s);
@@ -2814,15 +2842,13 @@ unsafe fn exec_impl(
             }
             "export_tikz" => {
                 let doc = s.board.document();
-                let names: Vec<String> = (0..doc.nodes.len())
-                    .map(|i| node_display_name(doc, i))
-                    .collect();
+                let cache = derived(s);
                 let kinds: Vec<String> = doc.nodes.iter().enumerate().map(|(i,n)| {
                     if doc.is_hidden_node(i) || n.kind=="compass" { "omit".into() } else { n.kind.clone() }
                 }).collect();
                 let tikz = s.board.world().export_tikz(
                     &view,
-                    &names,
+                    &cache.names,
                     &kinds,
                     !doc.hide_axes,
                     doc.grid != Some(false),
@@ -2869,12 +2895,12 @@ unsafe fn exec_impl(
     }))
 }
 
-fn describe_node(s: &Session, i: usize, nd: &Node) -> (String, String, bool, bool) {
+fn describe_node(s: &Session, i: usize, nd: &Node, names: &[String]) -> (String, String, bool, bool) {
     let doc = s.board.document();
     let w = s.board.world();
     let row = s.board.value(i);
     let k = nd.kind.as_str();
-    let name = node_display_name(doc, i);
+    let name = &names[i];
     let label = node_type_label(k);
     let metric = w.metric(i);
     let mut eq = String::new();
@@ -2910,8 +2936,8 @@ fn describe_node(s: &Session, i: usize, nd: &Node) -> (String, String, bool, boo
                 let b = nd.nums.get(1).copied().unwrap_or(0.) as usize;
                 format!(
                     "{name} · 轨迹({}, {})",
-                    node_display_name(doc, a),
-                    node_display_name(doc, b)
+                    names[a],
+                    names[b]
                 )
             }
             "area" => format!(
@@ -3051,7 +3077,7 @@ fn remap_session_metadata(s: &mut Session, old_n_ids: &[String], old_f_ids: &[St
             s.layers.insert(nk.clone(), v);
         }
     }
-    for beat in &mut s.director_beats {
+    for beat in Arc::make_mut(&mut s.director_beats) {
         beat.focus = beat
             .focus
             .iter()
@@ -3268,7 +3294,7 @@ fn record_new_objects(s: &mut Session, nodes: usize, curves: usize) {
             continue;
         }
         if s.director_mode == "author" {
-            if let Some(beat) = s.director_beats.get_mut(s.director_beat) {
+            if let Some(beat) = Arc::make_mut(&mut s.director_beats).get_mut(s.director_beat) {
                 if !beat.focus.contains(&key) {
                     beat.focus.push(key.clone());
                 }
@@ -3352,7 +3378,7 @@ fn advance_geometry(s: &mut Session) {
 
 fn save_geometry_snapshot(s:&mut Session) {
     if s.director_mode != "author" { return; }
-    if let Some(b) = s.director_beats.get_mut(s.director_beat) {
+    if let Some(b) = Arc::make_mut(&mut s.director_beats).get_mut(s.director_beat) {
         b.geometry = s.geometry.clone();
         b.sketch_visibility = Some(s.construction_vis.clone());
     }
@@ -3362,7 +3388,7 @@ fn save_author_snapshot(s: &mut Session) {
     save_geometry_snapshot(s);
     if s.director_mode != "author" { return; }
     let gliders = capture_glider_ts(s);
-    let Some(beat) = s.director_beats.get_mut(s.director_beat) else { return };
+    let Some(beat) = Arc::make_mut(&mut s.director_beats).get_mut(s.director_beat) else { return };
     let doc = s.board.document();
     beat.params = doc.params.clone();
     beat.glider_ts = gliders;
@@ -3496,7 +3522,7 @@ fn load_ssot_demo_scene(s: &mut Session) -> Result<(), String> {
     s.selected = None;
     s.draft = None;
     s.layers.clear();
-    s.director_beats.clear();
+    s.director_beats = Arc::default();
     s.pinned_formulas.clear();
     apply_session_meta(s, raw);
     s.director_beat = 0;
@@ -3516,13 +3542,6 @@ fn item_born_beat(s: &Session, key: &str) -> i32 {
     -1
 }
 
-fn is_item_only_current(s: &Session, key: &str) -> bool {
-    if let Some(beat) = s.director_beats.get(s.director_beat) {
-        return beat.auto_dismiss_next.iter().any(|k| k == key);
-    }
-    false
-}
-
 fn node_born_beats(s: &Session) -> Vec<i32> {
     let n = s.board.document().nodes.len();
     let mut born = vec![-1i32; n];
@@ -3538,23 +3557,47 @@ fn node_born_beats(s: &Session) -> Vec<i32> {
     born
 }
 
-fn sketch_nodes(s: &Session) -> Vec<bool> {
-    let (parents, mut sketch, points) = build_node_graph(s);
-    let counts = compute_formal_ref_counts(&parents, &sketch);
-    for (i, flag) in sketch.iter_mut().enumerate() {
-        *flag &= !points[i] || counts[i] == 0;
+fn derived(s: &Session) -> std::cell::Ref<'_, DerivedSceneCache> {
+    let key = (s.rev, s.director_enabled, s.director_auto_dimming, s.director_beat);
+    let cache = &s.derived.cache;
+    if cache.borrow().as_ref().is_none_or(|c| c.key != key) {
+        #[cfg(test)]
+        s.derived.builds.set(s.derived.builds.get() + 1);
+        let (parents, is_constr, points) = build_node_graph(s);
+        let formal_refs = compute_formal_ref_counts(&parents, &is_constr);
+        let sketch: Vec<_> = (0..parents.len()).map(|i|
+            is_constr[i] && (!points[i] || formal_refs[i] == 0)).collect();
+        let effective = smapimath_core::scene::resolve_anchor_effective_beats(
+            &parents, &is_constr, &points, &node_born_beats(s));
+        let states = build_director_states(s, &is_constr, &points, &formal_refs, &effective, &sketch);
+        cache.replace(Some(DerivedSceneCache {
+            key, parents, is_constr, points, formal_refs, sketch, states, effective,
+            names: node_display_names(s.board.document()),
+            only_current: s.director_beats.get(s.director_beat).into_iter()
+                .flat_map(|beat| beat.auto_dismiss_next.iter().cloned()).collect(),
+        }));
     }
-    sketch
+    std::cell::Ref::map(cache.borrow(), |c| c.as_ref().unwrap())
+}
+
+fn sketch_nodes(s: &Session) -> std::cell::Ref<'_, Vec<bool>> {
+    std::cell::Ref::map(derived(s), |c| &c.sketch)
+}
+
+fn director_states_map(s: &Session) -> std::cell::Ref<'_, BTreeMap<String, u8>> {
+    std::cell::Ref::map(derived(s), |c| &c.states)
 }
 
 fn interactive(s:&Session, prefix:&str, i:usize, snap:bool) -> bool {
-    if director_states_map(s).get(&format!("{prefix}{i}"))==Some(&0) {return false;}
-    let sketch = if prefix=="n" {sketch_nodes(s).get(i).copied().unwrap_or(false)}
+    let cache = derived(s);
+    if cache.states.get(&format!("{prefix}{i}"))==Some(&0) {return false;}
+    let sketch = if prefix=="n" {cache.sketch.get(i).copied().unwrap_or(false)}
         else { is_construction_key(&s.layers,prefix,i) };
     !sketch || s.construction_vis=="visible" || (snap && s.construction_vis=="ghost")
 }
 
-fn director_states_map(s: &Session) -> BTreeMap<String, u8> {
+fn build_director_states(s: &Session, is_constr: &[bool], is_pt: &[bool],
+    formal_refs: &[u32], effective: &[i32], sketch: &[bool]) -> BTreeMap<String, u8> {
     let mut out = BTreeMap::new();
     if !s.director_enabled || s.director_beats.is_empty() {
         return out;
@@ -3590,20 +3633,19 @@ fn director_states_map(s: &Session) -> BTreeMap<String, u8> {
             ids
         })
         .collect();
-    let (parents, is_constr, is_pt) = build_node_graph(s);
-    let resolved = resolve_unified_director_states(
+    let resolved = resolve_director_with_anchors(
         keys.len(),
         curve_count,
-        &parents,
-        &is_constr,
-        &is_pt,
+        is_constr,
+        is_pt,
+        formal_refs,
+        effective,
         &focus,
         &muted,
         &dismiss,
         s.director_auto_dimming,
         s.director_beat,
     );
-    let sketch=sketch_nodes(s);
     for (k, st) in keys.into_iter().zip(resolved) {
         let unpromoted = match parse_target_key(&k) {
             Some(Target::Node(i)) => sketch[i],
@@ -3627,7 +3669,7 @@ fn apply_session_meta(s: &mut Session, text: &str) {
     s.geometry = None;
     s.layers.clear();
     s.construction_vis = "visible".into();
-    s.director_beats.clear();
+    s.director_beats = Arc::default();
     s.director_beat = 0;
     s.director_enabled = false;
     s.director_mode = "off".into();
@@ -3671,7 +3713,7 @@ fn apply_session_meta(s: &mut Session, text: &str) {
                         })
                         .unwrap_or_default()
                 };
-                s.director_beats.push(decode_director_beat(bo, &read_keys));
+                Arc::make_mut(&mut s.director_beats).push(decode_director_beat(bo, &read_keys));
             }
         }
     }
@@ -3711,11 +3753,9 @@ fn state_impl(
     owned_bytes(access(h, |s| {
         let doc = s.board.document();
         let w = s.board.world();
-        let (parents, is_constr, points) = build_node_graph(s);
-        let effective = smapimath_core::scene::resolve_anchor_effective_beats(
-            &parents, &is_constr, &points, &node_born_beats(s));
-        let formal_refs = compute_formal_ref_counts(&parents, &is_constr);
-        let dir_states = director_states_map(s);
+        let cache = derived(s);
+        let DerivedSceneCache { effective, formal_refs,
+            states: dir_states, .. } = &*cache;
         let curves: Vec<J> = doc
             .curves
             .iter()
@@ -3767,7 +3807,7 @@ fn state_impl(
                     ("layer".into(), J::String(layer.into())),
                     ("directorState".into(), J::Number(dstate as f64)),
                     ("bornBeat".into(), J::Number(item_born_beat(s, &key) as f64)),
-                    ("onlyCurrentBeat".into(), J::Bool(is_item_only_current(s, &key))),
+                    ("onlyCurrentBeat".into(), J::Bool(cache.only_current.contains(&key))),
                     ("symbolicDerivative".into(), J::String(sym_deriv)),
                     ("symbolicDerivative2".into(), J::String(sym_deriv2)),
                     ("discontinuities".into(), J::Array(disc)),
@@ -3781,7 +3821,7 @@ fn state_impl(
             .map(|(i, nd)| {
                 let key = format!("n{i}");
                 let st = doc.styles.get(&key);
-                let (display, eq, editable, can_toggle_eq) = describe_node(s, i, nd);
+                let (display, eq, editable, can_toggle_eq) = describe_node(s, i, nd, &cache.names);
                 let color = rgb_to_hex(node_color(doc, i, nd));
                 let row = s.board.value(i);
                 let default_lm = if is_point_kind(&nd.kind) {
@@ -3838,7 +3878,7 @@ fn state_impl(
                     ("id".into(), J::String(key.clone())),
                     ("index".into(), J::Number(i as f64)),
                     ("type".into(), J::String(nd.kind.clone())),
-                    ("name".into(), J::String(node_display_name(doc, i))),
+                    ("name".into(), J::String(cache.names[i].clone())),
                     ("display".into(), J::String(display)),
                     ("equation".into(), J::String(eq)),
                     ("color".into(), J::String(color)),
@@ -3890,7 +3930,7 @@ fn state_impl(
                     ("formalRefCount".into(), J::Number(frefs as f64)),
                     ("directorState".into(), J::Number(dstate as f64)),
                     ("bornBeat".into(), J::Number(effective[i] as f64)),
-                    ("onlyCurrentBeat".into(), J::Bool(is_item_only_current(s, &key))),
+                    ("onlyCurrentBeat".into(), J::Bool(cache.only_current.contains(&key))),
                     ("exactX".into(), J::String(exact_x)),
                     ("exactY".into(), J::String(exact_y)),
                     ("exactPoint".into(), J::String(exact_pt)),
@@ -4752,6 +4792,7 @@ unsafe fn frame_impl(
                 remaining-=n;
             }
         }
+        drop((dir_states, sketch));
         if !s.fixed_view {
             s.view = [l, t, right, bot];
         }
@@ -5367,8 +5408,9 @@ fn visit_labels(h:u64,w:f64,height:f64,cx:f64,cy:f64,z:f64,mut sink:impl FnMut(S
                 sink(key,text,sx,sy,color,size);
             };
 
-        let sketch = sketch_nodes(s);
-        let node_dir_states = director_states_map(s);
+        let cache = derived(s);
+        let sketch = &cache.sketch;
+        let node_dir_states = &cache.states;
         // Precompute neighbor unit vectors in screen space for external angle bisector label placement.
         let mut pt_neighbors: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
         let mut record_edge = |a: usize, b_idx: usize| {
@@ -5469,8 +5511,10 @@ fn visit_labels(h:u64,w:f64,height:f64,cx:f64,cy:f64,z:f64,mut sink:impl FnMut(S
             if lm == 0 {
                 continue;
             }
-            let name = node_display_name(doc, i);
-            let val = if is_point_kind(k) {
+            let name = cache.names[i].clone();
+            let val = if lm == 1 {
+                String::new()
+            } else if is_point_kind(k) {
                 if s.exact_labels {
                     let ep = world.format_exact_point(x, y);
                     if !ep.is_empty() {
@@ -5629,10 +5673,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cross_thread_session_lifetime() {
+        let h = std::thread::spawn(|| sf_math_create()).join().unwrap();
+        assert_eq!(sf_math_revision(h), 1);
+        let weak = Arc::downgrade(&LIVE.lock().unwrap()[&h]);
+        std::thread::spawn(move || sf_math_destroy(h)).join().unwrap();
+        assert_eq!(sf_math_revision(h), 0);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn shared_history_storage() {
+        let h = sf_math_create();
+        access(h, |s| {
+            s.ink.insert("*".into(), "a".repeat(LIMIT - 1024).into());
+            for i in 0..64 {
+                s.history.push(s.checkpoint());
+                s.exact_labels = i % 2 == 0;
+            }
+            assert_eq!(s.history.undo.len(), 64);
+            assert_eq!(Arc::strong_count(&s.ink["*"]), 65);
+            assert_eq!(Arc::strong_count(&s.board.snapshot()), 66);
+            assert_eq!(Arc::strong_count(&s.director_beats), 65);
+            for _ in 0..64 { assert!(s.restore_history(false)); }
+            for _ in 0..64 { assert!(s.restore_history(true)); }
+            for _ in 0..10 {
+                s.ink.insert("*".into(), "b".repeat(LIMIT - 1024).into());
+                s.history.push(s.checkpoint());
+            }
+            assert_eq!(s.history.undo.len(), 8);
+            s.board.curve(None, "x").unwrap();
+            assert!(!s.board.can_undo());
+        });
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn large_director_scene_reuses_graph() {
+        extern "C" fn label(_: *mut std::ffi::c_void, _: *const u8, _: usize,
+            _: f64, _: f64, _: f64, _: u32) {}
+        let h = sf_math_create();
+        access(h, |s| {
+            let mut doc = Document::default();
+            for i in 0..4096 {
+                doc.nodes.push(Node::basic(1, (i%64) as f64, (i/64) as f64, 0.));
+                doc.ids.push(format!("p{i}"));
+            }
+            s.board.replace(doc).unwrap();
+            s.director_enabled = true;
+            s.director_beats = Arc::new(vec![DirectorBeat {
+                focus: (0..4096).map(|i| format!("n{i}")).collect(), ..Default::default()
+            }]);
+        });
+        let mut strokes = vec![Stroke::default(); 200_000];
+        let mut fills = vec![FillVertex::default(); 1024];
+        for _ in 0..60 {
+            unsafe {
+                assert!(sf_math_frame(h, 800.,600.,32.,32.,8.,0.,0.,0.,
+                    strokes.as_mut_ptr(), strokes.len() as u32) > 0);
+                assert!(sf_math_fills(h, 800.,600.,32.,32.,8.,
+                    fills.as_mut_ptr(), fills.len() as u32) >= 0);
+            }
+            sf_math_visit_labels(h,800.,600.,32.,32.,8.,std::ptr::null_mut(),label);
+        }
+        access(h, |s| {
+            assert_eq!(s.derived.builds.get(), 1);
+            s.director_beat += 1;
+            drop(derived(s));
+            s.director_auto_dimming = false;
+            drop(derived(s));
+            s.director_enabled = false;
+            drop(derived(s));
+            s.rev += 1;
+            drop(derived(s));
+            assert_eq!(s.derived.builds.get(), 5);
+        });
+        sf_math_destroy(h);
+    }
+
+    #[test]
     fn exported_calls_contain_reentrant_borrow_panics() {
         let h = sf_math_create();
-        LIVE.with(|map| {
-            let _busy = map.borrow_mut();
+        access(h, |_| {
             assert!(sf_math_eval(h, 0, 1.).is_nan());
             let bytes = sf_math_save(h);
             assert!(bytes.ptr.is_null() && bytes.len == 0);
@@ -5897,7 +6019,8 @@ mod tests {
                 director_auto_dimming: true,
                 director_beat: 0,
                 geometry: None,
-                director_beats: Vec::new(),
+                director_beats: Default::default(),
+                derived: Default::default(),
                 exact_labels: false,
                 dual_view: false,
                 dual_view_curve: 0,
@@ -5952,7 +6075,8 @@ mod tests {
             director_auto_dimming: true,
             director_beat: 0,
             geometry: None,
-            director_beats: Vec::new(),
+            director_beats: Default::default(),
+                derived: Default::default(),
             exact_labels: false,
             dual_view: false,
             dual_view_curve: 0,
@@ -6743,7 +6867,7 @@ mod tests {
             assert_eq!(s.director_beats[2].pinned_formula_ids,Some(vec!["b".into()]));
             let bytes=encode(s).unwrap();
             apply_session_meta(s,std::str::from_utf8(&bytes).unwrap());
-            assert_eq!(s.ink["beat-2"],"AQI=");
+            assert_eq!(s.ink["beat-2"].as_ref(),"AQI=");
         });
         sf_math_destroy(h);
     }
@@ -6783,7 +6907,7 @@ mod tests {
         let h = sf_math_create();
         let res = access(h, |s| {
             load_ssot_demo_scene(s).unwrap();
-            let d0 = director_states_map(s);
+            let d0 = director_states_map(s).clone();
             assert_eq!(s.director_beats.len(), 3);
             assert_eq!(s.pinned_formulas.len(), 2);
             assert_eq!(s.dual_view, false);
@@ -6791,14 +6915,14 @@ mod tests {
             assert_eq!(d0.get("n7").copied().unwrap_or(9), 0, "P hidden in beat 1");
             s.director_beat = 1;
             apply_beat_snapshot(s, 1);
-            let d1 = director_states_map(s);
+            let d1 = director_states_map(s).clone();
             assert_eq!(s.dual_view, false);
             assert_eq!(d1.get("n6").copied().unwrap_or(9), 1, "M inherits beat 2");
             assert_eq!(d1.get("n7").copied().unwrap_or(9), 1, "P inherits beat 2");
             assert!((s.board.document().nodes[7].nums[2] - 0.48).abs() < 1e-9);
             s.director_beat = 2;
             apply_beat_snapshot(s, 2);
-            let d2 = director_states_map(s);
+            let d2 = director_states_map(s).clone();
             assert_eq!(s.dual_view, true, "Beat 3 auto-opens dual viewport");
             assert_eq!(d2.get("n6").copied().unwrap_or(9), 2, "M auto-dims in beat 3");
             assert!((s.board.document().nodes[7].nums[2] - 0.62).abs() < 1e-9);

@@ -48,6 +48,7 @@ int32_t sf_math_fills(uint64_t handle, double width, double height, double cx, d
 SFBytesResult sf_math_labels(uint64_t handle, double width, double height, double cx, double cy, double zoom);
 
 const char *sf_core_version(void);
+// Return the original res.ptr and res.len together, unchanged, exactly once.
 void sf_bytes_free(SFBytesResult res);
 
 #ifdef __cplusplus

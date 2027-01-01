@@ -2,6 +2,42 @@ import UIKit
 import CSampiMathCore
 import UniformTypeIdentifiers
 
+enum GraphInput {
+  static let limit = 2_097_152
+
+  static func valid(_ bytes: Data) -> Bool {
+    !bytes.isEmpty && bytes.count <= limit && !bytes.starts(with: [0x50, 0x4b])
+  }
+
+  static func read(_ url: URL) -> Data? {
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    guard url.isFileURL, let file = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { try? file.close() }
+    // Check the open file itself. URL resource values can be stale after a replacement.
+    var info = stat()
+    if fstat(file.fileDescriptor, &info) == 0 && info.st_size > limit { return nil }
+    return try? file.read(upToCount: limit + 1)
+  }
+
+  static func decodeCard(_ model: String) -> Data? {
+    let bytes = model.utf8
+    let count = bytes.count
+    guard count > 0, count <= 2_796_204, count % 4 == 0 else { return nil }
+    // Foundation checks the alphabet. Check padding placement and unused bits separately.
+    let padding = model.hasSuffix("==") ? 2 : (model.hasSuffix("=") ? 1 : 0)
+    let body = bytes.dropLast(padding)
+    guard count / 4 * 3 - padding <= limit, !body.contains(61) else { return nil }
+    if padding > 0 {
+      let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8
+      guard let last = body.last, let index = alphabet.firstIndex(of: last),
+        alphabet.distance(from: alphabet.startIndex, to: index) % (padding == 2 ? 16 : 4) == 0
+      else { return nil }
+    }
+    return Data(base64Encoded: model)
+  }
+}
+
   private final class PlotPress: UILongPressGestureRecognizer {
     var pencil = false
     var shift = false
@@ -3646,10 +3682,7 @@ import UniformTypeIdentifiers
 
     @discardableResult
     func openCardModel(_ model: String) -> Bool {
-      guard !model.isEmpty, model.utf8.count <= 2_796_204, model.utf8.count % 4 == 0,
-        let data = Data(base64Encoded: model), data.count <= 2_097_152,
-        data.base64EncodedString() == model, !data.starts(with: [0x50, 0x4b]),
-        replaceDocument(data)
+      guard let data = GraphInput.decodeCard(model), replaceDocument(data)
       else {
         if isViewLoaded { setHint("无法读取卡片，当前内容已保留") }
         return false
@@ -3658,7 +3691,8 @@ import UniformTypeIdentifiers
     }
 
     private func replaceDocument(_ bytes: Data) -> Bool {
-      guard clock == nil, !sliding, !plot.dragging, session.apply(11, data: bytes) else { return false }
+      guard GraphInput.valid(bytes), clock == nil, !sliding, !plot.dragging,
+        session.apply(11, data: bytes) else { return false }
       invalidateExport()
       scan.close()
       hud.resetTracking()
@@ -3689,11 +3723,7 @@ import UniformTypeIdentifiers
         let request = UUID()
         importID = request
         storage.async { [weak self] in
-          let bytes: Data? = {
-            guard let file = try? FileHandle(forReadingFrom: path) else { return nil }
-            defer { try? file.close() }
-            return try? file.read(upToCount: 2_097_153)
-          }()
+          let bytes = GraphInput.read(path)
           DispatchQueue.main.async { [weak self] in
             guard let self, self.importID == request, self.session.revision == rev,
               self.viewIfLoaded?.window != nil
@@ -3731,19 +3761,12 @@ import UniformTypeIdentifiers
         importID = request
         let fileName = url.lastPathComponent
         storage.async { [weak self] in
-          let scoped = url.startAccessingSecurityScopedResource()
-          defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-          let bytes: Data? = {
-            guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
-            defer { try? file.close() }
-            return try? file.read(upToCount: 2_097_153)
-          }()
+          let bytes = GraphInput.read(url)
           DispatchQueue.main.async { [weak self] in
             guard let self, self.importID == request, self.session.revision == rev,
               self.viewIfLoaded?.window != nil
             else { return }
-            guard let bytes, bytes.count <= 2_097_152, !bytes.starts(with: [0x50, 0x4b]),
-              self.replaceDocument(bytes)
+            guard let bytes, self.replaceDocument(bytes)
             else {
               self.setHint("无法读取工程，当前内容已保留")
               return
@@ -3762,9 +3785,19 @@ import UniformTypeIdentifiers
       activePickerMode = nil
     }
 
+    func beginExternalImport() -> () -> Bool {
+      let request = UUID()
+      importID = request
+      let rev = session.revision
+      return { [weak self] in self?.importID == request && self?.session.revision == rev }
+    }
+
     @discardableResult
     func replaceDocumentFromExternal(_ bytes: Data) -> Bool {
-      guard replaceDocument(bytes) else { return false }
+      guard replaceDocument(bytes) else {
+        if isViewLoaded { setHint("无法读取卡片，当前内容已保留") }
+        return false
+      }
       onFileReplacement?()
       return true
     }

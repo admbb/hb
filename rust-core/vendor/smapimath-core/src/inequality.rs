@@ -2,15 +2,15 @@ use super::{
     expr::{Expr, GeoEnv, Tree},
     P,
 };
-use std::rc::Rc;
+use std::sync::Arc;
 
 const NAN: f64 = f64::NAN;
 
 #[derive(Clone, Debug)]
 pub(super) enum AtomKind {
-    ExplicitY { rhs: Rc<Tree>, above: bool },
-    ExplicitX { rhs: Rc<Tree>, right: bool },
-    Implicit2D { diff: Rc<Tree>, sign: f64 },
+    ExplicitY { rhs: Arc<Tree>, above: bool },
+    ExplicitX { rhs: Arc<Tree>, right: bool },
+    Implicit2D { diff: Arc<Tree>, sign: f64 },
 }
 
 #[derive(Clone, Debug)]

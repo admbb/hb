@@ -134,11 +134,25 @@ enum LessonExport {
         origin: CGPoint(x: x, y: y), size: (text as NSString).size(withAttributes: [.font: font]))
       box.origin.x = max(4, min(w - box.width - 4, x))
       box.origin.y = max(4, min(h - box.height - 4, y))
-      for _ in 0...occupied.count where occupied.contains(where: { $0.intersects(box) }) {
-        box.origin.y = box.maxY + 5 > h - box.height ? 4 : box.maxY + 5
+      // Sorted lower edges let each pass advance monotonically past collisions.
+      let originalY = box.minY
+      for pass in 0..<2 {
+        if pass == 1 { box.origin.y = 4 }
+        for other in occupied {
+          if other.minY >= box.maxY { break }
+          if other.intersects(box) { box.origin.y = other.maxY + 3 }
+        }
+        if box.maxY <= h - 4 { break }
+        box.origin.y = originalY
       }
-      occupied.append(box.insetBy(dx: -2, dy: -2))
-      let color = label["color"] as? String ?? "#1F2937"
+      let padded = box.insetBy(dx: -2, dy: -2)
+      let insertion = occupied.firstIndex { $0.minY > padded.minY } ?? occupied.endIndex
+      occupied.insert(padded, at: insertion)
+      let candidate = label["color"] as? String ?? ""
+      let valid = candidate.utf8.count == 7 && candidate.hasPrefix("#")
+        && candidate.utf8.dropFirst().allSatisfy { (48...57).contains($0)
+          || (65...70).contains($0) || (97...102).contains($0) }
+      let color = valid ? candidate : "#1F2937"
       let ink = MathSVGIcon.colorFromHex(color)
       (text as NSString).draw(
         at: box.origin,
@@ -149,6 +163,8 @@ enum LessonExport {
       let escaped = text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(
         of: "<", with: "&lt;"
       ).replacingOccurrences(of: ">", with: "&gt;")
+        .replacingOccurrences(of: "'", with: "&apos;")
+        .replacingOccurrences(of: "\"", with: "&quot;")
       svg +=
         "<text x='\(box.minX)' y='\(box.minY+font.ascender)' font-size='\(size)' fill='\(color)' stroke='white' stroke-width='3' paint-order='stroke'>\(escaped)</text>"
     }

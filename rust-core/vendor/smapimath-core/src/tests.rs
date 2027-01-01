@@ -1944,11 +1944,11 @@ fn coincident_vertices_recover_and_tangent_circles_have_one_hit() {
 #[test]
 fn nested_reference_budget_stops_repeated_substitution() {
     use expr::Tree;
-    use std::rc::Rc;
+    use std::sync::Arc;
     let mut product = Tree::VarX;
     for _ in 0..6 {
         product = Tree::Op(b'*', Box::new(product.clone()), Box::new(product));
     }
-    let composed = Tree::Ref(Rc::new(product.clone()), Box::new(product), 0);
+    let composed = Tree::Ref(Arc::new(product.clone()), Box::new(product), 0);
     assert!(symbolic::differentiate(&composed, false).is_none());
 }

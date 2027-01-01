@@ -8,7 +8,7 @@ use super::{
 };
 use std::{
     f64::consts::{E, PI, TAU},
-    rc::Rc,
+    sync::Arc,
 };
 pub(super) struct GeoEnv<'a> {
     pub values: &'a [Shape],
@@ -165,7 +165,7 @@ pub(super) enum Tree {
     Op(u8, Box<Tree>, Box<Tree>),
     Call(String, Vec<Tree>),
     Compare(Vec<&'static str>, Vec<Tree>),
-    Ref(Rc<Tree>, Box<Tree>, usize),
+    Ref(Arc<Tree>, Box<Tree>, usize),
 }
 // Recover a small reduced rational only within floating-point roundoff.
 // Continued-fraction convergents are coprime, so parity is unambiguous.
@@ -1347,11 +1347,11 @@ fn rewrite_abs_bars(s: &str) -> Result<String, &'static str> {
 
 #[derive(Clone, Debug)]
 pub struct Expr {
-    first: Rc<Tree>,
+    first: Arc<Tree>,
     second: Option<Tree>,
     pub(super) ineq: Option<IneqExpr>,
-    pub(super) symbolic_d1: Option<Rc<Tree>>,
-    pub(super) symbolic_d2: Option<Rc<Tree>>,
+    pub(super) symbolic_d1: Option<Arc<Tree>>,
+    pub(super) symbolic_d2: Option<Arc<Tree>>,
     pub args: u16,
     pub deps: u16,
     pub param_indices: Vec<usize>,
@@ -1412,7 +1412,7 @@ impl Expr {
             try_parse_inequality(&s, scope, param_names, node_names, scalar_nodes)?
         {
             return Ok(Self {
-                first: Rc::new(Tree::Num(0.)),
+                first: Arc::new(Tree::Num(0.)),
                 second: None,
                 ineq: Some(parsed.ineq),
                 symbolic_d1: None,
@@ -1547,7 +1547,7 @@ impl Expr {
             cost = r.cost;
             Ok(tree)
         };
-        let first = Rc::new(parse(parts[0])?);
+        let first = Arc::new(parse(parts[0])?);
         let second = if kind == 1 {
             Some(parse(parts[1])?)
         } else {
@@ -1565,13 +1565,13 @@ impl Expr {
             return Err("COST");
         }
         let symbolic_d1 = if kind == 0 {
-            symbolic::differentiate(&first, false).map(|d| Rc::new(symbolic::simplify(d)))
+            symbolic::differentiate(&first, false).map(|d| Arc::new(symbolic::simplify(d)))
         } else {
             None
         };
         let symbolic_d2 = symbolic_d1
             .as_ref()
-            .and_then(|d1| symbolic::differentiate(d1, false).map(|d| Rc::new(symbolic::simplify(d))));
+            .and_then(|d1| symbolic::differentiate(d1, false).map(|d| Arc::new(symbolic::simplify(d))));
         param_indices.sort_unstable();
         curve_deps.sort_unstable();
         node_deps.sort_unstable();
@@ -1593,7 +1593,7 @@ impl Expr {
             cost,
         })
     }
-    pub(super) fn first_rc(&self) -> Rc<Tree> {
+    pub(super) fn first_rc(&self) -> Arc<Tree> {
         self.first.clone()
     }
     pub(super) fn tree(&self) -> &Tree {
