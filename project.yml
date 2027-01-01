@@ -30,8 +30,6 @@ targets:
         buildPhase: resources
       - path: ios-app/App/Resources/LaunchScreen.storyboard
         buildPhase: resources
-      - path: ios-app/App/Resources/FreeGeometry.html
-        buildPhase: resources
       - path: ios-app/App/Resources/Fixtures
         buildPhase: resources
     settings:

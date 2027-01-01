@@ -272,7 +272,7 @@ import UniformTypeIdentifiers
     private var workspaceMode = "2d" // "2d" | "3d" | "dyn"
     private let modeSwitcher = UIStackView()
     private var modeButtons: [(String, UIButton)] = []
-    private lazy var geometryLab = FreeGeometryController()
+    private lazy var geometryLab = FreeGeometryController(session: session) { [weak self] in self?.updateMenu(); self?.plot.refresh() }
     private var embeddedLabVC: UIViewController?
 
     // UI v2: Live Author-While-Drawing (边画边导) quick strip

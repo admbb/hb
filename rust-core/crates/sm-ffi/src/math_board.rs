@@ -59,6 +59,8 @@ struct PinnedFormula {
 
 #[derive(Clone, Debug, Default)]
 struct DirectorBeat {
+    geometry: Option<J>,
+    sketch_visibility: Option<String>,
     id: String,
     title: String,
     callout: String,
@@ -74,6 +76,7 @@ struct DirectorBeat {
 }
 
 struct Session {
+    geometry: Option<J>,
     board: Board,
     rev: u64,
     view: [f64; 4],
@@ -176,6 +179,7 @@ pub extern "C" fn sf_math_create() -> u64 {
                 only_this_beat: false,
                 director_auto_dimming: true,
                 director_beat: 0,
+                geometry: None,
                 director_beats: Vec::new(),
                 exact_labels: false,
                 dual_view: false,
@@ -381,6 +385,7 @@ fn decode(text: &str) -> Option<(Document, [f64; 4])> {
                 | "layers"
                 | "constructionVis"
                 | "director"
+                | "freeGeometry"
                 | "pinnedFormulas"
                 | "exactLabels"
                 | "params"
@@ -689,6 +694,9 @@ fn encode(s: &Session) -> Option<Vec<u8>> {
                 ("beats".into(), J::Array(beats_json)),
             ])),
         );
+    }
+    if let Some(geometry) = linked_geometry(s) {
+        map.insert("freeGeometry".into(), geometry);
     }
     if !s.pinned_formulas.is_empty() {
         map.insert(
@@ -1313,6 +1321,8 @@ pub unsafe extern "C" fn sf_math_exec(
                 | "parse_dyn_expr"
                 | "eval_dyn_expr"
                 | "sweep_dyn_exprs"
+                | "geometry_frame"
+                | "geometry_state"
                 | "command_catalog"
         );
         if !read_only && s.rev != rev {
@@ -1900,6 +1910,7 @@ pub unsafe extern "C" fn sf_math_exec(
                     s.director_enabled = false;
                     s.director_mode = "off".into();
                     s.only_this_beat = false;
+                    s.geometry = None;
                     s.pinned_formulas.clear();
                     s.director_beat = 0;
                     s.director_beats.clear();
@@ -2018,6 +2029,7 @@ pub unsafe extern "C" fn sf_math_exec(
                         });
                     }
                 }
+                for b in &mut beats { b.geometry = s.geometry.clone(); b.sketch_visibility = Some(s.construction_vis.clone()); }
                 s.director_beats = beats;
                 s.director_beat = 0;
                 s.director_enabled = !s.director_beats.is_empty();
@@ -2092,6 +2104,12 @@ pub unsafe extern "C" fn sf_math_exec(
                 let entering = s.director_beats.len() == 1 && s.director_beats[0].func_viewport.is_none();
                 s.director_mode = mode.into();
                 if entering { save_author_snapshot(s); }
+                if mode == "author" && !entering && !s.director_beats.is_empty() {
+                    apply_beat_snapshot(s, s.director_beat);
+                }
+                if mode == "present" && entering && s.director_beats[0].geometry.is_none() {
+                    s.director_beats[0].geometry = s.geometry.clone();
+                }
                 s.director_enabled = mode != "off" && !s.director_beats.is_empty();
                 if mode == "present" && !s.director_beats.is_empty() {
                     apply_beat_snapshot(s, s.director_beat);
@@ -2106,6 +2124,7 @@ pub unsafe extern "C" fn sf_math_exec(
             "director_capture_next" => {
                 let next_idx = s.director_beats.len() + 1;
                 save_author_snapshot(s);
+                advance_geometry(s);
                 let pinned_formula_ids = s.director_beats.get(s.director_beat)
                     .and_then(|b| b.pinned_formula_ids.clone());
                 s.director_beats.push(DirectorBeat {
@@ -2119,6 +2138,8 @@ pub unsafe extern "C" fn sf_math_exec(
                     glider_ts: capture_glider_ts(s),
                     formula_params: BTreeMap::new(),
                     pinned_formula_ids,
+                    geometry: None,
+                    sketch_visibility: None,
                     func_viewport: None,
                     auto_dismiss_next: Vec::new(),
                 });
@@ -2322,6 +2343,7 @@ pub unsafe extern "C" fn sf_math_exec(
                     })
                     .unwrap_or_default();
                 let next_idx = s.director_beats.len() + 1;
+                advance_geometry(s);
                 s.director_beats.push(DirectorBeat {
                     id: format!("beat-{next_idx}"),
                     title: if title.is_empty() {
@@ -2330,6 +2352,8 @@ pub unsafe extern "C" fn sf_math_exec(
                         title
                     },
                     callout,
+                    geometry: s.geometry.clone(),
+                    sketch_visibility: Some(s.construction_vis.clone()),
                     focus,
                     params: s.board.document().params.clone(),
                     glider_ts: capture_glider_ts(s),
@@ -2385,6 +2409,48 @@ pub unsafe extern "C" fn sf_math_exec(
                         J::Bool(s.continuity_tracking),
                     ),
                 ]))
+            }
+            "geometry_frame" => crate::free_geometry::frame(&req),
+            "geometry_state" => {
+                let d = s.board.document();
+                let drivers = d.nodes.iter().enumerate().filter_map(|(i,n)| {
+                    if n.kind != "glider" || n.nums.len() < 3 { return None; }
+                    Some(J::Object(BTreeMap::from([
+                        ("id".into(), J::String(d.ids.get(i)?.clone())),
+                        ("name".into(), J::String(node_display_name(d,i))),
+                        ("t".into(), J::Number(n.nums[2])),
+                    ])))
+                }).collect();
+                Ok(BTreeMap::from([
+                    ("document".into(), linked_geometry(s).unwrap_or(J::Null)),
+                    ("drivers".into(), J::Array(drivers)),
+                    ("params".into(), encode_f64_map(&d.params)),
+                    ("mode".into(), J::String(s.director_mode.clone())),
+                    ("dirty".into(), J::Bool(s.director_dirty)),
+                    ("beat".into(), J::Number(s.director_beat as f64)),
+                    ("count".into(), J::Number(s.director_beats.len() as f64)),
+                    ("layer".into(), J::String(s.draw_layer.clone())),
+                    ("vis".into(), J::String(s.construction_vis.clone())),
+                    ("only".into(), J::Bool(s.only_this_beat)),
+                ]))
+            }
+            "geometry_commit" => {
+                let Some(g @ J::Object(_)) = req.get("document") else {return err_vec("缺少动态几何文档")};
+                if g.to_json_string().len() > 131072 {return err_vec("动态几何文档过大")}
+                let old = s.geometry.replace(g.clone());
+                let previous = s.director_beats.get(s.director_beat).cloned();
+                let dirty = s.director_dirty;
+                if s.director_mode == "present" { s.director_dirty = true; }
+                save_geometry_snapshot(s);
+                if encode(s).is_none() || write_geometry_links(s,g).is_err() {
+                    s.geometry = old;
+                    s.director_dirty = dirty;
+                    if let Some(b) = previous {s.director_beats[s.director_beat] = b;}
+                    return err_vec("无法保存，请检查工程大小或联动参数");
+                }
+                save_author_snapshot(s);
+                mutated = true;
+                Ok(BTreeMap::new())
             }
             "command_catalog" => {
                 Ok(BTreeMap::from([(
@@ -2523,6 +2589,7 @@ pub unsafe extern "C" fn sf_math_exec(
                 if mutated {
                     if !action.starts_with("director_") && !matches!(action, "delete" | "clear" | "load_ssot_demo") {
                         record_new_objects(s, prev_nodes_len, prev_curves_len);
+                        if matches!(action,"set_construction_vis"|"set_draw_layer") { save_geometry_snapshot(s); }
                         if matches!(action, "set_m11_options" | "update_pinned_formula" | "pin_formula" | "command") {
                             save_author_snapshot(s);
                         }
@@ -2826,6 +2893,8 @@ fn encode_director_beat(b: &DirectorBeat) -> J {
         ("muted".into(), str_list(&b.muted)),
         ("dismiss".into(), str_list(&b.dismiss)),
     ]);
+    if let Some(g) = &b.geometry { m.insert("freeGeometry".into(),g.clone()); }
+    if let Some(v) = &b.sketch_visibility { m.insert("constructionVis".into(),J::String(v.clone())); }
     if !b.params.is_empty() {
         m.insert("params".into(), encode_f64_map(&b.params));
     }
@@ -2882,6 +2951,9 @@ fn decode_director_beat(
         })
         .unwrap_or_default();
     DirectorBeat {
+        geometry: bo.get("freeGeometry").filter(|g| g.as_object().is_some()).cloned(),
+        sketch_visibility: bo.get("constructionVis").and_then(J::as_str)
+            .filter(|v| matches!(*v,"visible"|"ghost"|"hidden")).map(str::to_owned),
         id: bo.get("id").and_then(J::as_str).unwrap_or("").to_owned(),
         title: bo.get("title").and_then(J::as_str).unwrap_or("").to_owned(),
         callout: bo.get("callout").and_then(J::as_str).unwrap_or("").to_owned(),
@@ -2933,7 +3005,83 @@ fn record_new_objects(s: &mut Session, nodes: usize, curves: usize) {
     }
 }
 
+// A link uses the persistent construction UUID, never an array index.
+fn linked_geometry(s: &Session) -> Option<J> {
+    let mut g = s.geometry.clone()?;
+    let d = s.board.document();
+    if let J::Object(ref mut fields) = g {
+        if let Some(i) = fields.get("link").and_then(J::as_str)
+            .filter(|v| !v.is_empty()).and_then(|id| d.ids.iter().position(|k| k == id)) {
+            if let Some(n) = d.nodes.get(i).filter(|n| n.kind == "glider") {
+                if let Some(t) = n.nums.get(2) { fields.insert("t".into(),J::Number(*t)); }
+            }
+        }
+        if fields.get("syncParams").and_then(J::as_bool) == Some(true) {
+            if let Some(J::Object(params)) = fields.get_mut("params") {
+                for (k,v) in params { if let Some(x) = d.params.get(k) { *v=J::Number(*x); } }
+            }
+        }
+    }
+    Some(g)
+}
+
+fn write_geometry_links(s:&mut Session,g:&J) -> Result<(),()> {
+    let mut d = s.board.document().clone();
+    if let Some(id) = g.get("link").and_then(J::as_str).filter(|k| !k.is_empty()) {
+        if let Some(i) = d.ids.iter().position(|k| k == id) {
+            if let Some(n) = d.nodes.get_mut(i).filter(|n| n.kind=="glider") {
+                if let Some(t) = n.nums.get_mut(2) {
+                    *t = g.get("t").and_then(J::as_f64).ok_or(())?.clamp(0.,1.);
+                }
+            }
+        }
+    }
+    if g.get("syncParams").and_then(J::as_bool) == Some(true) {
+        for (k,v) in decode_f64_map(g.get("params")) {
+            if matches!(k.as_str(),"a"|"b"|"c"|"k"|"m"|"n") && v.abs() <= 1e6 { d.params.insert(k,v); }
+        }
+    }
+    if &d != s.board.document() {
+        s.board.replace(d).map_err(|_| ())?;
+        s.board.set_continuity_tracking(s.continuity_tracking);
+    }
+    Ok(())
+}
+
+// The outgoing beat keeps its complete snapshot. Only inherited cards are
+// copied to the next beat, even when capture originates in the main board.
+fn advance_geometry(s: &mut Session) {
+    let Some(J::Object(ref mut g)) = s.geometry else {return};
+    let mut removed = Vec::new();
+    if let Some(J::Array(cards)) = g.get_mut("cards") {
+        cards.retain(|card| {
+            if card.get("temporary").and_then(J::as_bool) == Some(true) {
+                if let Some(expr) = card.get("expr") {removed.push(expr.clone());}
+                false
+            } else {true}
+        });
+        removed.retain(|expr| !cards.iter().any(|c| c.get("expr") == Some(expr)));
+    }
+    for key in ["main", "compare"] {
+        if g.get(key).is_some_and(|v| removed.contains(v)) {
+            g.insert(key.into(),J::String(String::new()));
+        }
+    }
+    if g.get("main").and_then(J::as_str)==Some("") {
+        g.insert("compare".into(),J::String(String::new()));
+    }
+}
+
+fn save_geometry_snapshot(s:&mut Session) {
+    if s.director_mode != "author" { return; }
+    if let Some(b) = s.director_beats.get_mut(s.director_beat) {
+        b.geometry = s.geometry.clone();
+        b.sketch_visibility = Some(s.construction_vis.clone());
+    }
+}
+
 fn save_author_snapshot(s: &mut Session) {
+    save_geometry_snapshot(s);
     if s.director_mode != "author" { return; }
     let gliders = capture_glider_ts(s);
     let Some(beat) = s.director_beats.get_mut(s.director_beat) else { return };
@@ -2956,6 +3104,8 @@ fn apply_beat_snapshot(s: &mut Session, beat_idx: usize) {
     let Some(beat) = s.director_beats.get(beat_idx).cloned() else {
         return;
     };
+    s.geometry = beat.geometry.clone();
+    if let Some(v) = &beat.sketch_visibility { s.construction_vis = v.clone(); }
     let mut doc = s.board.document().clone();
     let mut doc_changed = false;
     for (k, v) in &beat.params {
@@ -3175,6 +3325,7 @@ fn blend_with_white(color: [f32; 3], amount: f32) -> [f32; 3] {
 }
 
 fn apply_session_meta(s: &mut Session, text: &str) {
+    s.geometry = None;
     s.layers.clear();
     s.construction_vis = "visible".into();
     s.director_beats.clear();
@@ -3187,6 +3338,7 @@ fn apply_session_meta(s: &mut Session, text: &str) {
     s.director_auto_dimming = true;
     s.exact_labels = false;
     let Ok(j) = parse(text) else { return };
+    s.geometry = j.get("freeGeometry").filter(|g| g.as_object().is_some()).cloned();
     if let Some(obj) = j.get("layers").and_then(J::as_object) {
         for (k, v) in obj {
             if parse_target_key(k).is_some() && v.as_str() == Some("construction") {
@@ -5109,6 +5261,7 @@ mod tests {
                 only_this_beat: false,
                 director_auto_dimming: true,
                 director_beat: 0,
+                geometry: None,
                 director_beats: Vec::new(),
                 exact_labels: false,
                 dual_view: false,
@@ -5162,6 +5315,7 @@ mod tests {
             only_this_beat: false,
             director_auto_dimming: true,
             director_beat: 0,
+            geometry: None,
             director_beats: Vec::new(),
             exact_labels: false,
             dual_view: false,
@@ -5846,6 +6000,65 @@ mod tests {
             assert_eq!(sf_math_revision(other), 1);
             sf_math_destroy(other);
         }
+    }
+
+    #[test]
+    fn geometry_temporary_cards_do_not_cross_beats() {
+        let h = sf_math_create();
+        exec_json(h,r#"{"action":"director_set_mode","mode":"author"}"#);
+        exec_json(h,r#"{"action":"geometry_commit","document":{"main":"PA","compare":"PB","cards":[{"expr":"PA","temporary":true},{"expr":"PB"}]}}"#);
+        exec_json(h,r#"{"action":"director_capture_next"}"#);
+        access(h, |s| {
+            let g=s.geometry.as_ref().unwrap();
+            assert_eq!(g.get("cards").unwrap().as_array().unwrap().len(),1);
+            assert_eq!(g.get("main").and_then(J::as_str),Some(""));
+            assert_eq!(g.get("compare").and_then(J::as_str),Some(""));
+            apply_beat_snapshot(s,0);
+            assert_eq!(s.geometry.as_ref().unwrap().get("main").and_then(J::as_str),Some("PA"));
+        });
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn geometry_follows_beats_sketch_and_linked_glider_after_reopen() {
+        let h = sf_math_create();
+        let run = |p: &str| {
+            let out = exec_json(h,p);
+            assert_eq!(out.get("ok"),Some(&J::Bool(true)), "{out:?}");
+            out
+        };
+        run(r#"{"action":"load_ssot_demo"}"#);
+        run(r#"{"action":"director_set_mode","mode":"author"}"#);
+        run(r#"{"action":"director_set","beat":1}"#);
+        let state = run(r#"{"action":"geometry_state"}"#);
+        let id = state.get("drivers").unwrap().as_array().unwrap()[0].get("id").unwrap().to_json_string();
+        let commit = |t:f64| {
+            run(&format!(r#"{{"action":"geometry_commit","document":{{"link":{id},"t":{t},"syncParams":true,"params":{{"k":{t}}},"main":"PA","compare":"PB","cards":[{{"expr":"PA","sketch":true}}]}}}}"#));
+        };
+        commit(0.53);
+        run(r#"{"action":"set_construction_vis","vis":"ghost"}"#);
+        run(r#"{"action":"director_capture_next"}"#);
+        commit(0.75);
+        run(r#"{"action":"set_construction_vis","vis":"hidden"}"#);
+        let bytes = access(h,|s|encode(s).unwrap());
+        run(r#"{"action":"clear"}"#);
+        assert_eq!(unsafe { sf_math_apply(h,sf_math_revision(h),11,-1,0.,0.,0.,0.,0.1,bytes.as_ptr(),bytes.len() as u32) },1);
+        for (beat,t,vis) in [(1,0.53,"ghost"),(3,0.75,"hidden")] {
+            run(&format!(r#"{{"action":"director_set","enabled":true,"beat":{beat}}}"#));
+            let state = run(r#"{"action":"geometry_state"}"#);
+            assert_eq!(state.get("vis").and_then(J::as_str),Some(vis));
+            let g = state.get("document").unwrap();
+            assert_eq!(g.get("t").and_then(J::as_f64),Some(t));
+            assert_eq!(g.get("compare").and_then(J::as_str),Some("PB"));
+            access(h,|s| {
+                assert_eq!(s.board.document().nodes[7].nums[2],t);
+                assert_eq!(s.board.document().params["k"],t);
+            });
+        }
+        commit(0.25);
+        run(r#"{"action":"director_restore_beat"}"#);
+        access(h,|s|assert_eq!(s.board.document().nodes[7].nums[2],0.75));
+        sf_math_destroy(h);
     }
 
     #[test]

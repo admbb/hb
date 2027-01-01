@@ -4,6 +4,7 @@ use std::ffi::c_char;
 
 pub mod json;
 pub mod math_board;
+mod free_geometry;
 
 pub use math_board::*;
 
