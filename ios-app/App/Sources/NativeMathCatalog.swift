@@ -332,22 +332,6 @@
       }.withRenderingMode(.alwaysOriginal)
     }
 
-    static func brandLogo(accent: UIColor) -> UIImage {
-      UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24)).image { _ in
-        accent.setFill()
-        UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: 24, height: 24), cornerRadius: 6).fill()
-        UIColor.white.setStroke()
-        let path = UIBezierPath()
-        path.move(to: CGPoint(x: 12, y: 5.5))
-        path.addLine(to: CGPoint(x: 19, y: 17.5))
-        path.addLine(to: CGPoint(x: 5, y: 17.5))
-        path.close()
-        path.lineWidth = 1.8
-        path.lineJoinStyle = .round
-        path.stroke()
-      }.withRenderingMode(.alwaysOriginal)
-    }
-
     // Named utility icons (avoiding unregistered SF Symbols)
     static let grid = "M3 9h18M3 15h18M9 3v18M15 3v18M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2H5a2 2 0 0 1 -2 -2V5a2 2 0 0 1 2 -2Z"
     static let axes = "M12 19V5M9 8l3-3 3 3M5 12h14M16 9l3 3-3 3"

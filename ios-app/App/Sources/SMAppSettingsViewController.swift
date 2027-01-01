@@ -1,6 +1,7 @@
 import UIKit
 
 extension Notification.Name {
+  static let smAppIconDidChange = Notification.Name("sm.ui.appIconDidChange")
   static let smStatusBarPreferenceDidChange = Notification.Name("sm.ui.statusBarPreferenceDidChange")
 }
 
@@ -386,6 +387,7 @@ final class SMAppSettingsViewController: UIViewController {
     iconGrid.isUserInteractionEnabled = false
     app.setAlternateIconName(option.alternateIconName) { [weak self] error in
       DispatchQueue.main.async {
+        if error == nil { NotificationCenter.default.post(name: .smAppIconDidChange, object: nil) }
         guard let self else { return }
         self.iconGrid.isUserInteractionEnabled = true
         self.iconGrid.refresh()

@@ -641,7 +641,6 @@ import UniformTypeIdentifiers
         ink: ink, ink2: ink2, ink3: ink3,
         cardBg: cardBg, hoverBg: hoverBg,
         actionFill: actionFill, onActionFill: onActionFill)
-      brandLogoBtn.setImage(MathSVGIcon.brandLogo(accent: accent), for: .normal)
       brandLogoBtn.menu = buildBrandMenu()
 
       undoTopBtn.tintColor = ink2
@@ -679,6 +678,18 @@ import UniformTypeIdentifiers
     @objc private func statusBarPreferenceDidChange() {
       setNeedsStatusBarAppearanceUpdate()
       view.setNeedsLayout()
+    }
+
+    @objc private func refreshBrandLogo() {
+      let name = UIApplication.shared.alternateIconName
+      let icon = SMAppIconOption.allCases.first { $0.alternateIconName == name } ?? .obsidian
+      guard let image = icon.preview() ?? SMAppIconOption.obsidian.preview() else { return }
+      let bounds = CGRect(x: 0, y: 0, width: 28, height: 28)
+      let logo = UIGraphicsImageRenderer(size: bounds.size).image { _ in
+        UIBezierPath(roundedRect: bounds, cornerRadius: 7).addClip()
+        image.draw(in: bounds)
+      }
+      brandLogoBtn.setImage(logo.withRenderingMode(.alwaysOriginal), for: .normal)
     }
 
     func presentAppSettings() {
@@ -1091,8 +1102,10 @@ import UniformTypeIdentifiers
       makePill(topLeft, interactive: true)
       topLeft.spacing = 5
       topLeft.alignment = .center
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(refreshBrandLogo), name: .smAppIconDidChange, object: nil)
+      refreshBrandLogo()
       brandLogoBtn.titleLabel?.numberOfLines = 1
-      brandLogoBtn.setImage(MathSVGIcon.brandLogo(accent: accent), for: .normal)
       brandLogoBtn.setTitle(" ▾", for: .normal)
       brandLogoBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
       brandLogoBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
