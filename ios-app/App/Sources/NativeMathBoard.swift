@@ -245,8 +245,12 @@ import UniformTypeIdentifiers
     private var constructionVis = "visible"
     private var directorEnabled = false
     private var directorAutoDimming = true
+    private var directorDirty = false
     private var directorBeat = 0
     private var directorBeats: [[String: Any]] = []
+    private var pinnedFormulas: [[String: Any]] = []
+    private var pinnedFormulaViews: [String: UIView] = [:]
+    private let restoreBeatPill = SFDesignTokens.button()
     // m11: exact symbolic values & synchronized derivative dual viewport
     private var exactLabels = false
     private var dualView = false
@@ -925,6 +929,26 @@ import UniformTypeIdentifiers
         directorBar.addArrangedSubview(v)
       }
       view.addSubview(directorBar)
+
+      // m14: Floating Restore-Beat Pill (appears when live dragging/editing during presentation!)
+      restoreBeatPill.setTitle("↺ 复原本镜", for: .normal)
+      restoreBeatPill.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+      restoreBeatPill.setTitleColor(.white, for: .normal)
+      restoreBeatPill.backgroundColor = SFDesignTokens.primaryFill
+      restoreBeatPill.layer.cornerRadius = 17
+      restoreBeatPill.layer.cornerCurve = .continuous
+      restoreBeatPill.layer.shadowColor = UIColor.black.cgColor
+      restoreBeatPill.layer.shadowOpacity = 0.18
+      restoreBeatPill.layer.shadowRadius = 8
+      restoreBeatPill.layer.shadowOffset = CGSize(width: 0, height: 3)
+      restoreBeatPill.isHidden = true
+      restoreBeatPill.accessibilityIdentifier = "director.restoreBeat"
+      restoreBeatPill.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "director_restore_beat"]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+        self.setHint("已复原本镜参数与动点位置")
+      }, for: .touchUpInside)
+      view.addSubview(restoreBeatPill)
 
       // Bottom Centered Floating Quick Tool Dock (matching approved Freeform-style mockup!)
       makePill(quickDock)
@@ -2245,6 +2269,17 @@ import UniformTypeIdentifiers
         directorBar.frame = CGRect(x: canvas.midX - dw / 2, y: dy, width: dw, height: 44)
       }
 
+      // m14: Restore-Beat Pill positioned neatly above directorBar when beat is dirty
+      let showRestore = showDirector && directorDirty
+      restoreBeatPill.isHidden = !showRestore
+      if showRestore {
+        let rw: CGFloat = 104
+        restoreBeatPill.frame = CGRect(x: canvas.midX - rw / 2, y: directorBar.frame.minY - 40, width: rw, height: 34)
+      }
+
+      // m14: Sync frameless pinned formulas visibility & placement on canvas
+      syncPinnedFormulaViews(in: plotCanvas, hide: focusMode || (compact && !collapsed))
+
       // Dark toolStatusBar only during active construction / playback
       let showStatus = !hideHud && shouldShowStatusBar()
       statusBar.isHidden = !showStatus
@@ -2536,6 +2571,25 @@ import UniformTypeIdentifiers
       labDynBtn.contentHorizontalAlignment = .leading
       labDynBtn.accessibilityIdentifier = "layers.openDynLab"
       layersStack.addArrangedSubview(labDynBtn)
+
+      // m14: One-tap canonical SSOT full-chain demo (Beat 1 clean -> Beat 2 anchor birth -> Beat 3 auto dual viewport)
+      let ssotBtn = SFDesignTokens.button(configuration: .tinted(), primaryAction: UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "load_ssot_demo"]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+        self.setHint("已载入分镜×草图×双视口联动演示")
+      })
+      var cfgSSOT = UIButton.Configuration.tinted()
+      cfgSSOT.title = "载入 SSOT 全链路联动演示"
+      cfgSSOT.image = UIImage(systemName: "rectangle.stack.badge.play")
+      cfgSSOT.imagePadding = 8
+      cfgSSOT.baseForegroundColor = accent
+      cfgSSOT.baseBackgroundColor = accentSoft
+      cfgSSOT.cornerStyle = .medium
+      cfgSSOT.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 12, bottom: 9, trailing: 12)
+      ssotBtn.configuration = cfgSSOT
+      ssotBtn.contentHorizontalAlignment = .leading
+      ssotBtn.accessibilityIdentifier = "layers.loadSSOTDemo"
+      layersStack.addArrangedSubview(ssotBtn)
     }
 
     @objc private func resizeDock(_ g: UIPanGestureRecognizer) {
@@ -2993,6 +3047,143 @@ import UniformTypeIdentifiers
       syncDerivSurface()
     }
 
+    private func syncPinnedFormulaViews(in canvasRect: CGRect, hide: Bool) {
+      let visibleIds: Set<String>? = {
+        guard directorEnabled, directorBeats.indices.contains(directorBeat) else { return nil }
+        if let arr = directorBeats[directorBeat]["pinnedFormulaIds"] as? [String] {
+          return Set(arr)
+        }
+        return nil
+      }()
+
+      let liveIds = Set(pinnedFormulas.compactMap { $0["id"] as? String })
+      for (id, v) in pinnedFormulaViews where !liveIds.contains(id) {
+        v.removeFromSuperview()
+        pinnedFormulaViews.removeValue(forKey: id)
+      }
+
+      // Build token/param lookup for live Rust AST evaluation
+      var tNames: [String] = []
+      var tVals: [Double] = []
+      for n in nodesState {
+        let nm = (n["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !nm.isEmpty, let m = n["metric"] as? Double, m.isFinite {
+          tNames.append(nm)
+          tVals.append(m)
+        }
+      }
+      let basePNames = parameters.map(\.name)
+      let basePVals = parameters.map(\.value)
+
+      for pf in pinnedFormulas {
+        guard let id = pf["id"] as? String, let expr = pf["expr"] as? String else { continue }
+        let shouldShow = !hide && (visibleIds == nil || visibleIds!.contains(id))
+        let card: UIStackView
+        if let existing = pinnedFormulaViews[id] as? UIStackView {
+          card = existing
+        } else {
+          let c = UIStackView()
+          c.axis = .horizontal
+          c.alignment = .center
+          c.spacing = 6
+          c.isLayoutMarginsRelativeArrangement = true
+          c.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 8)
+          c.layer.cornerRadius = 10
+          c.layer.cornerCurve = .continuous
+          c.accessibilityIdentifier = "pinned.\(id)"
+          let lbl = UILabel()
+          lbl.tag = 101
+          lbl.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+          c.addArrangedSubview(lbl)
+          let scaleBtn = SFDesignTokens.button()
+          scaleBtn.tag = 102
+          scaleBtn.titleLabel?.font = .systemFont(ofSize: 10.5, weight: .bold)
+          scaleBtn.addAction(UIAction { [weak self] _ in
+            guard let self, let curPf = self.pinnedFormulas.first(where: { ($0["id"] as? String) == id }) else { return }
+            let cur = curPf["scale"] as? String ?? "M"
+            let next = cur == "M" ? "L" : (cur == "L" ? "XL" : "M")
+            _ = self.exec(["action": "update_pinned_formula", "id": id, "scale": next])
+            self.updateMenu()
+          }, for: .touchUpInside)
+          c.addArrangedSubview(scaleBtn)
+          let pan = UIPanGestureRecognizer(target: self, action: #selector(dragPinnedFormula(_:)))
+          c.addGestureRecognizer(pan)
+          view.addSubview(c)
+          pinnedFormulaViews[id] = c
+          card = c
+        }
+        card.isHidden = !shouldShow
+        guard shouldShow else { continue }
+
+        // Soft frameless feather backdrop so equations stay crisp over grid lines
+        card.backgroundColor = isDarkTheme
+          ? UIColor(red: 0.086, green: 0.094, blue: 0.110, alpha: 0.78)
+          : UIColor(white: 1.0, alpha: 0.84)
+        let scale = pf["scale"] as? String ?? "M"
+        let fontSize: CGFloat = scale == "XL" ? 21 : (scale == "L" ? 17.5 : 14.5)
+
+        var pMap = Dictionary(uniqueKeysWithValues: zip(basePNames, basePVals))
+        if let local = pf["paramVals"] as? [String: Double] {
+          for (k, v) in local { pMap[k] = v }
+        }
+        let evalRes = session.exec([
+          "action": "eval_dyn_expr",
+          "expr": expr,
+          "tokenNamesCsv": tNames.joined(separator: ","),
+          "tokenVals": tVals,
+          "paramNamesCsv": Array(pMap.keys).joined(separator: ","),
+          "paramVals": Array(pMap.values),
+        ])
+        let valText: String
+        if let v = evalRes?["value"] as? Double, v.isFinite {
+          valText = String(format: " = %.3f", v)
+        } else {
+          valText = ""
+        }
+        if let lbl = card.viewWithTag(101) as? UILabel {
+          let attr = NSMutableAttributedString(string: expr, attributes: [
+            .font: UIFont(descriptor: UIFont.systemFont(ofSize: fontSize, weight: .semibold).fontDescriptor.withDesign(.serif) ?? UIFont.systemFont(ofSize: fontSize, weight: .semibold).fontDescriptor, size: fontSize),
+            .foregroundColor: ink,
+          ])
+          if !valText.isEmpty {
+            attr.append(NSAttributedString(string: valText, attributes: [
+              .font: UIFont.monospacedDigitSystemFont(ofSize: fontSize * 0.86, weight: .semibold),
+              .foregroundColor: SFDesignTokens.brandText.resolvedColor(with: traitCollection),
+            ]))
+          }
+          lbl.attributedText = attr
+        }
+        if let sb = card.viewWithTag(102) as? UIButton {
+          sb.setTitle(scale, for: .normal)
+          sb.setTitleColor(ink3, for: .normal)
+        }
+        let x = CGFloat(pf["x"] as? Double ?? 24)
+        let y = CGFloat(pf["y"] as? Double ?? 96)
+        let fit = card.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        card.frame = CGRect(
+          x: max(canvasRect.minX + 8, min(canvasRect.maxX - fit.width - 8, canvasRect.minX + x)),
+          y: max(canvasRect.minY + 64, min(canvasRect.maxY - fit.height - 64, canvasRect.minY + y)),
+          width: fit.width,
+          height: fit.height)
+      }
+    }
+
+    @objc private func dragPinnedFormula(_ g: UIPanGestureRecognizer) {
+      guard let card = g.view, let id = card.accessibilityIdentifier?.replacingOccurrences(of: "pinned.", with: "") else { return }
+      let t = g.translation(in: view)
+      g.setTranslation(.zero, in: view)
+      card.frame.origin.x += t.x
+      card.frame.origin.y += t.y
+      if g.state == .ended || g.state == .cancelled {
+        _ = exec([
+          "action": "update_pinned_formula",
+          "id": id,
+          "x": Double(card.frame.origin.x - plot.frame.minX),
+          "y": Double(card.frame.origin.y - plot.frame.minY),
+        ])
+      }
+    }
+
     private func updateDirectorBar() {
       guard directorEnabled, !directorBeats.isEmpty else {
         directorBar.isHidden = true
@@ -3071,11 +3262,24 @@ import UniformTypeIdentifiers
       if res["guarded"] as? Bool == true {
         let affected = res["affected"] as? [String] ?? []
         let isCross = res["crossBeat"] as? Bool ?? false
-        let title = isCross ? "跨镜删除保护" : "删除保护"
+        let title = isCross ? "跨镜防误删保护" : "草图防误删保护"
         let msg = isCross
-          ? "该锚点被其他分镜步骤的 \(affected.count) 个正式对象引用（\(affected.prefix(4).joined(separator: ", "))）。确认删除将跨镜级联移除这些对象。"
-          : "该草图对象被 \(affected.count) 个正式对象引用（\(affected.prefix(4).joined(separator: ", "))）。确认删除将同时级联移除这些正式对象。"
+          ? "后续分镜正依赖以下 \(affected.count) 个对象（\(affected.prefix(4).joined(separator: ", "))），建议仅在本镜退场（Dismiss）："
+          : "该草图对象支撑 \(affected.count) 个正式对象（\(affected.prefix(4).joined(separator: ", "))），建议改为隐藏草图层："
         let alert = UIAlertController(title: title, message: msg, preferredStyle: .alert)
+        if isCross {
+          alert.addAction(UIAlertAction(title: "仅本镜退场（推荐）", style: .default) { [weak self] _ in
+            guard let self, self.exec(["action": "director_dismiss_item", "key": key]) != nil else { return }
+            self.updateMenu(); self.plot.refresh()
+            self.setHint("已仅在本镜隐藏，后续分镜保持完整")
+          })
+        } else {
+          alert.addAction(UIAlertAction(title: "改为隐藏草图层（推荐）", style: .default) { [weak self] _ in
+            guard let self, self.exec(["action": "set_construction_vis", "vis": "hidden"]) != nil else { return }
+            self.updateMenu(); self.plot.refresh()
+            self.setHint("已改为隐藏草图层，所有正式图形均已保留")
+          })
+        }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "确认级联删除", style: .destructive) { [weak self] _ in
           guard let self, self.exec(["action": "delete", "key": key, "force": true]) != nil else { return }
@@ -3109,9 +3313,11 @@ import UniformTypeIdentifiers
       if let dir = st["director"] as? [String: Any] {
         directorEnabled = dir["enabled"] as? Bool ?? false
         directorAutoDimming = dir["autoDimming"] as? Bool ?? true
+        directorDirty = dir["dirty"] as? Bool ?? false
         directorBeat = dir["beat"] as? Int ?? 0
         directorBeats = dir["beats"] as? [[String: Any]] ?? []
       }
+      pinnedFormulas = st["pinnedFormulas"] as? [[String: Any]] ?? []
       view.setNeedsLayout()
 
       if let sRows = st["sliders"] as? [[Any]], !sliding {
@@ -3805,6 +4011,14 @@ import UniformTypeIdentifiers
     }
     func startDebugDirector() {
       if exec(["action": "director_auto_split"]) != nil {
+        if isViewLoaded { updateMenu(); plot.refresh() }
+      }
+    }
+    func loadDebugSSOTDemo(beat: Int = 0) {
+      if exec(["action": "load_ssot_demo"]) != nil {
+        if beat > 0 {
+          _ = exec(["action": "director_set", "enabled": true, "beat": beat])
+        }
         if isViewLoaded { updateMenu(); plot.refresh() }
       }
     }

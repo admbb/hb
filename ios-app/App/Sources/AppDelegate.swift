@@ -82,6 +82,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         board.presentDynLab()
       }
     }
+    if env["MATH_SSOT_DEMO"] == "1" {
+      let beat = env["MATH_SSOT_BEAT"].flatMap(Int.init) ?? 0
+      board.loadDebugSSOTDemo(beat: beat)
+    }
     #else
     if SMLaunchAnimationPreferences.isEnabled() {
       _ = SMLaunchSplashView.present(in: window)

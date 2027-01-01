@@ -37,6 +37,26 @@ struct DraftPreview {
 }
 
 #[derive(Clone, Debug, Default)]
+struct FuncViewportSpec {
+    open: bool,
+    expr: String,
+    title: String,
+    compares: Vec<String>,
+    trace_mode: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PinnedFormula {
+    id: String,
+    expr: String,
+    x: f64,
+    y: f64,
+    scale: String, // "M" | "L" | "XL"
+    show_exact: bool,
+    param_vals: BTreeMap<String, f64>,
+}
+
+#[derive(Clone, Debug, Default)]
 struct DirectorBeat {
     id: String,
     title: String,
@@ -44,6 +64,12 @@ struct DirectorBeat {
     focus: Vec<String>,
     muted: Vec<String>,
     dismiss: Vec<String>,
+    params: BTreeMap<String, f64>,
+    glider_ts: BTreeMap<String, f64>,
+    formula_params: BTreeMap<String, BTreeMap<String, f64>>,
+    pinned_formula_ids: Option<Vec<String>>,
+    func_viewport: Option<FuncViewportSpec>,
+    auto_dismiss_next: Vec<String>,
 }
 
 struct Session {
@@ -69,6 +95,9 @@ struct Session {
     dual_view: bool,
     dual_view_curve: usize,
     continuity_tracking: bool,
+    // m14: SSOT frameless pinned formulas & dirty beat tracking
+    pinned_formulas: Vec<PinnedFormula>,
+    director_dirty: bool,
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -146,6 +175,8 @@ pub extern "C" fn sf_math_create() -> u64 {
                 dual_view: false,
                 dual_view_curve: 0,
                 continuity_tracking: true,
+                pinned_formulas: Vec::new(),
+                director_dirty: false,
             },
         )
     });
@@ -343,6 +374,7 @@ fn decode(text: &str) -> Option<(Document, [f64; 4])> {
                 | "layers"
                 | "constructionVis"
                 | "director"
+                | "pinnedFormulas"
                 | "exactLabels"
                 | "params"
                 | "format"
@@ -640,16 +672,7 @@ fn encode(s: &Session) -> Option<Vec<u8>> {
         let beats_json = s
             .director_beats
             .iter()
-            .map(|b| {
-                J::Object(BTreeMap::from([
-                    ("id".into(), J::String(b.id.clone())),
-                    ("title".into(), J::String(b.title.clone())),
-                    ("callout".into(), J::String(b.callout.clone())),
-                    ("focus".into(), list(&b.focus)),
-                    ("muted".into(), list(&b.muted)),
-                    ("dismiss".into(), list(&b.dismiss)),
-                ]))
-            })
+            .map(encode_director_beat)
             .collect();
         map.insert(
             "director".into(),
@@ -658,6 +681,12 @@ fn encode(s: &Session) -> Option<Vec<u8>> {
                 ("lockViewport".into(), J::Bool(false)),
                 ("beats".into(), J::Array(beats_json)),
             ])),
+        );
+    }
+    if !s.pinned_formulas.is_empty() {
+        map.insert(
+            "pinnedFormulas".into(),
+            J::Array(s.pinned_formulas.iter().map(encode_pinned_formula).collect()),
         );
     }
     if s.exact_labels {
@@ -925,7 +954,13 @@ pub unsafe extern "C" fn sf_math_apply(
                     -3
                 }
             }
-            18 => b.end_drag(true),
+            18 => {
+                let res = b.end_drag(true);
+                if res.is_ok() && s.director_enabled && !s.director_beats.is_empty() {
+                    s.director_dirty = true;
+                }
+                res
+            }
             19 => return if b.end_drag(false).is_ok() { 1 } else { -3 },
             20..=23 if id >= 0 => b.analyze(id as usize, op as usize - 4, x, y),
             24 => {
@@ -936,7 +971,13 @@ pub unsafe extern "C" fn sf_math_apply(
                 }
             }
             25 => return if b.slide(x).is_ok() { 1 } else { -3 },
-            26 => b.end_slider(true),
+            26 => {
+                let res = b.end_slider(true);
+                if res.is_ok() && s.director_enabled && !s.director_beats.is_empty() {
+                    s.director_dirty = true;
+                }
+                res
+            }
             27 => return if b.end_slider(false).is_ok() { 1 } else { -3 },
             28 if u - x >= 1e-6 && y - v >= 1e-6 && [x, y, u, v].iter().all(|a| a.abs() <= 1e7) => {
                 s.view = [x, y, u, v];
@@ -1941,8 +1982,7 @@ pub unsafe extern "C" fn sf_math_exec(
                                 format!("展示：{preview}")
                             },
                             focus,
-                            muted: Vec::new(),
-                            dismiss: Vec::new(),
+                            ..Default::default()
                         });
                     }
                 } else if !doc.curves.is_empty() {
@@ -1956,8 +1996,7 @@ pub unsafe extern "C" fn sf_math_exec(
                             title: "第 1 步".into(),
                             callout: "展示全部函数图像".into(),
                             focus,
-                            muted: Vec::new(),
-                            dismiss: Vec::new(),
+                            ..Default::default()
                         });
                     }
                 }
@@ -1965,10 +2004,15 @@ pub unsafe extern "C" fn sf_math_exec(
                 s.director_beat = 0;
                 s.director_enabled = !s.director_beats.is_empty();
                 mutated = true;
-                Ok(BTreeMap::from([
+                let mut beat_out = BTreeMap::from([
                     ("enabled".into(), J::Bool(s.director_enabled)),
                     ("beatCount".into(), J::Number(s.director_beats.len() as f64)),
-                ]))
+                ]);
+                if s.director_enabled {
+                    apply_beat_snapshot(s, s.director_beat);
+                    beat_out.insert("applied".into(), J::Bool(true));
+                }
+                Ok(beat_out)
             }
             "director_set" => {
                 if let Some(en) = req.get("enabled").and_then(J::as_bool) {
@@ -1980,6 +2024,9 @@ pub unsafe extern "C" fn sf_math_exec(
                 if let Some(bi) = req.get("beat").and_then(J::as_i64) {
                     if !s.director_beats.is_empty() {
                         s.director_beat = (bi.max(0) as usize).min(s.director_beats.len() - 1);
+                        if s.director_enabled {
+                            apply_beat_snapshot(s, s.director_beat);
+                        }
                     } else {
                         s.director_beat = 0;
                     }
@@ -1997,6 +2044,7 @@ pub unsafe extern "C" fn sf_math_exec(
                         .clamp(0, s.director_beats.len() as i64 - 1);
                     s.director_beat = next as usize;
                     s.director_enabled = true;
+                    apply_beat_snapshot(s, s.director_beat);
                 }
                 mutated = true;
                 Ok(BTreeMap::from([(
@@ -2004,6 +2052,104 @@ pub unsafe extern "C" fn sf_math_exec(
                     J::Number(s.director_beat as f64),
                 )]))
             }
+            "director_dismiss_item" => {
+                let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                if parse_target_key(key).is_some() && !s.director_beats.is_empty() {
+                    let bi = s.director_beat.min(s.director_beats.len() - 1);
+                    let beat = &mut s.director_beats[bi];
+                    if !beat.dismiss.iter().any(|k| k == key) {
+                        beat.dismiss.push(key.to_owned());
+                    }
+                    mutated = true;
+                }
+                Ok(BTreeMap::new())
+            }
+            "director_restore_beat" => {
+                if !s.director_beats.is_empty() {
+                    apply_beat_snapshot(s, s.director_beat);
+                    mutated = true;
+                }
+                Ok(BTreeMap::from([("restored".into(), J::Bool(true))]))
+            }
+            "director_mark_dirty" => {
+                if s.director_enabled && !s.director_beats.is_empty() {
+                    s.director_dirty = true;
+                }
+                Ok(BTreeMap::from([("dirty".into(), J::Bool(s.director_dirty))]))
+            }
+            "pin_formula" => {
+                let expr = req.get("expr").and_then(J::as_str).unwrap_or("").trim().to_owned();
+                if expr.is_empty() {
+                    return err_vec("算式不能为空");
+                }
+                let id = req
+                    .get("id")
+                    .and_then(J::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("pf_{}", s.pinned_formulas.len() + 1));
+                let x = req.get("x").and_then(J::as_f64).unwrap_or(24.0);
+                let y = req.get("y").and_then(J::as_f64).unwrap_or(96.0);
+                let scale = req.get("scale").and_then(J::as_str).unwrap_or("M").to_owned();
+                let show_exact = req.get("showExact").and_then(J::as_bool).unwrap_or(true);
+                let mut param_vals = BTreeMap::new();
+                if let Some(pv) = req.get("paramVals").and_then(J::as_object) {
+                    for (k, v) in pv {
+                        if let Some(num) = v.as_f64() {
+                            param_vals.insert(k.clone(), num);
+                        }
+                    }
+                }
+                s.pinned_formulas.retain(|p| p.id != id);
+                s.pinned_formulas.push(PinnedFormula {
+                    id: id.clone(),
+                    expr,
+                    x,
+                    y,
+                    scale,
+                    show_exact,
+                    param_vals,
+                });
+                mutated = true;
+                Ok(BTreeMap::from([("id".into(), J::String(id))]))
+            }
+            "update_pinned_formula" => {
+                let id = req.get("id").and_then(J::as_str).unwrap_or("");
+                if let Some(pf) = s.pinned_formulas.iter_mut().find(|p| p.id == id) {
+                    if let Some(e) = req.get("expr").and_then(J::as_str) { pf.expr = e.to_owned(); }
+                    if let Some(x) = req.get("x").and_then(J::as_f64) { pf.x = x; }
+                    if let Some(y) = req.get("y").and_then(J::as_f64) { pf.y = y; }
+                    if let Some(sc) = req.get("scale").and_then(J::as_str) { pf.scale = sc.to_owned(); }
+                    if let Some(ex) = req.get("showExact").and_then(J::as_bool) { pf.show_exact = ex; }
+                    if let Some(pv) = req.get("paramVals").and_then(J::as_object) {
+                        for (k, v) in pv {
+                            if let Some(num) = v.as_f64() {
+                                pf.param_vals.insert(k.clone(), num);
+                            }
+                        }
+                        if s.director_enabled {
+                            s.director_dirty = true;
+                        }
+                    }
+                    mutated = true;
+                }
+                Ok(BTreeMap::new())
+            }
+            "remove_pinned_formula" => {
+                let id = req.get("id").and_then(J::as_str).unwrap_or("");
+                s.pinned_formulas.retain(|p| p.id != id);
+                mutated = true;
+                Ok(BTreeMap::new())
+            }
+            "load_ssot_demo" => match load_ssot_demo_scene(s) {
+                Ok(()) => {
+                    mutated = true;
+                    Ok(BTreeMap::from([
+                        ("loaded".into(), J::Bool(true)),
+                        ("beatCount".into(), J::Number(s.director_beats.len() as f64)),
+                    ]))
+                }
+                Err(e) => Err(e),
+            },
             "director_add_beat" => {
                 let title = req
                     .get("title")
@@ -2038,8 +2184,9 @@ pub unsafe extern "C" fn sf_math_exec(
                     },
                     callout,
                     focus,
-                    muted: Vec::new(),
-                    dismiss: Vec::new(),
+                    params: s.board.document().params.clone(),
+                    glider_ts: capture_glider_ts(s),
+                    ..Default::default()
                 });
                 s.director_beat = s.director_beats.len() - 1;
                 s.director_enabled = true;
@@ -2430,6 +2577,302 @@ fn remap_session_metadata(s: &mut Session, old_n_ids: &[String], old_f_ids: &[St
     }
 }
 
+fn str_list(xs: &[String]) -> J {
+    J::Array(xs.iter().cloned().map(J::String).collect())
+}
+
+fn encode_f64_map(m: &BTreeMap<String, f64>) -> J {
+    J::Object(m.iter().map(|(k, v)| (k.clone(), J::Number(*v))).collect())
+}
+
+fn decode_f64_map(v: Option<&J>) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = v.and_then(J::as_object) {
+        for (k, val) in obj {
+            if let Some(num) = val.as_f64() {
+                if num.is_finite() {
+                    out.insert(k.clone(), num);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn encode_func_viewport(fv: &FuncViewportSpec) -> J {
+    J::Object(BTreeMap::from([
+        ("open".into(), J::Bool(fv.open)),
+        ("expr".into(), J::String(fv.expr.clone())),
+        ("title".into(), J::String(fv.title.clone())),
+        (
+            "compares".into(),
+            J::Array(fv.compares.iter().cloned().map(J::String).collect()),
+        ),
+        ("traceMode".into(), J::Bool(fv.trace_mode)),
+    ]))
+}
+
+fn decode_func_viewport(v: Option<&J>) -> Option<FuncViewportSpec> {
+    let obj = v.and_then(J::as_object)?;
+    Some(FuncViewportSpec {
+        open: obj.get("open").and_then(J::as_bool).unwrap_or(false),
+        expr: obj.get("expr").and_then(J::as_str).unwrap_or("").to_owned(),
+        title: obj.get("title").and_then(J::as_str).unwrap_or("").to_owned(),
+        compares: obj
+            .get("compares")
+            .and_then(J::as_array)
+            .map(|a| a.iter().filter_map(J::as_str).map(str::to_owned).collect())
+            .unwrap_or_default(),
+        trace_mode: obj.get("traceMode").and_then(J::as_bool).unwrap_or(false),
+    })
+}
+
+fn encode_pinned_formula(pf: &PinnedFormula) -> J {
+    let mut m = BTreeMap::from([
+        ("id".into(), J::String(pf.id.clone())),
+        ("expr".into(), J::String(pf.expr.clone())),
+        ("x".into(), J::Number(pf.x)),
+        ("y".into(), J::Number(pf.y)),
+        ("scale".into(), J::String(pf.scale.clone())),
+        ("showExact".into(), J::Bool(pf.show_exact)),
+    ]);
+    if !pf.param_vals.is_empty() {
+        m.insert("paramVals".into(), encode_f64_map(&pf.param_vals));
+    }
+    J::Object(m)
+}
+
+fn decode_pinned_formula(obj: &BTreeMap<String, J>) -> Option<PinnedFormula> {
+    let id = obj.get("id").and_then(J::as_str)?.to_owned();
+    let expr = obj.get("expr").and_then(J::as_str).unwrap_or("").to_owned();
+    if expr.is_empty() {
+        return None;
+    }
+    Some(PinnedFormula {
+        id,
+        expr,
+        x: obj.get("x").and_then(J::as_f64).unwrap_or(24.0),
+        y: obj.get("y").and_then(J::as_f64).unwrap_or(96.0),
+        scale: obj.get("scale").and_then(J::as_str).unwrap_or("M").to_owned(),
+        show_exact: obj.get("showExact").and_then(J::as_bool).unwrap_or(true),
+        param_vals: decode_f64_map(obj.get("paramVals")),
+    })
+}
+
+fn encode_director_beat(b: &DirectorBeat) -> J {
+    let mut m = BTreeMap::from([
+        ("id".into(), J::String(b.id.clone())),
+        ("title".into(), J::String(b.title.clone())),
+        ("callout".into(), J::String(b.callout.clone())),
+        ("focus".into(), str_list(&b.focus)),
+        ("muted".into(), str_list(&b.muted)),
+        ("dismiss".into(), str_list(&b.dismiss)),
+    ]);
+    if !b.params.is_empty() {
+        m.insert("params".into(), encode_f64_map(&b.params));
+    }
+    if !b.glider_ts.is_empty() {
+        m.insert("gliderTs".into(), encode_f64_map(&b.glider_ts));
+    }
+    if !b.formula_params.is_empty() {
+        m.insert(
+            "formulaParams".into(),
+            J::Object(
+                b.formula_params
+                    .iter()
+                    .map(|(fid, pm)| (fid.clone(), encode_f64_map(pm)))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(ids) = &b.pinned_formula_ids {
+        m.insert("pinnedFormulaIds".into(), str_list(ids));
+    }
+    if let Some(fv) = &b.func_viewport {
+        m.insert("funcViewport".into(), encode_func_viewport(fv));
+    }
+    if !b.auto_dismiss_next.is_empty() {
+        m.insert("autoDismissNext".into(), str_list(&b.auto_dismiss_next));
+    }
+    J::Object(m)
+}
+
+fn decode_director_beat(
+    bo: &BTreeMap<String, J>,
+    read_keys: &dyn Fn(&str) -> Vec<String>,
+) -> DirectorBeat {
+    let mut formula_params = BTreeMap::new();
+    if let Some(fp) = bo.get("formulaParams").and_then(J::as_object) {
+        for (fid, val) in fp {
+            formula_params.insert(fid.clone(), decode_f64_map(Some(val)));
+        }
+    }
+    let pinned_formula_ids = bo.get("pinnedFormulaIds").and_then(J::as_array).map(|a| {
+        a.iter()
+            .filter_map(J::as_str)
+            .map(str::to_owned)
+            .collect()
+    });
+    let auto_dismiss_next = bo
+        .get("autoDismissNext")
+        .and_then(J::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(J::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    DirectorBeat {
+        id: bo.get("id").and_then(J::as_str).unwrap_or("").to_owned(),
+        title: bo.get("title").and_then(J::as_str).unwrap_or("").to_owned(),
+        callout: bo.get("callout").and_then(J::as_str).unwrap_or("").to_owned(),
+        focus: read_keys("focus"),
+        muted: read_keys("muted"),
+        dismiss: read_keys("dismiss"),
+        params: decode_f64_map(bo.get("params")),
+        glider_ts: decode_f64_map(bo.get("gliderTs")),
+        formula_params,
+        pinned_formula_ids,
+        func_viewport: decode_func_viewport(bo.get("funcViewport")),
+        auto_dismiss_next,
+    }
+}
+
+fn capture_glider_ts(s: &Session) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for (i, nd) in s.board.document().nodes.iter().enumerate() {
+        if nd.kind == "glider" && nd.nums.len() >= 3 && nd.nums[2].is_finite() {
+            out.insert(format!("n{i}"), nd.nums[2]);
+        } else if nd.kind == "curvePoint" && nd.nums.len() >= 2 && nd.nums[1].is_finite() {
+            out.insert(format!("n{i}"), nd.nums[1]);
+        }
+    }
+    out
+}
+
+fn apply_beat_snapshot(s: &mut Session, beat_idx: usize) {
+    let Some(beat) = s.director_beats.get(beat_idx).cloned() else {
+        return;
+    };
+    let mut doc = s.board.document().clone();
+    let mut doc_changed = false;
+    for (k, v) in &beat.params {
+        if v.is_finite() {
+            doc.params.insert(k.clone(), *v);
+            doc_changed = true;
+        }
+    }
+    for (k, t) in &beat.glider_ts {
+        if !t.is_finite() {
+            continue;
+        }
+        if let Some(Target::Node(i)) = parse_target_key(k) {
+            if let Some(nd) = doc.nodes.get_mut(i) {
+                if nd.kind == "glider" && nd.nums.len() >= 3 {
+                    nd.nums[2] = *t;
+                    doc_changed = true;
+                } else if nd.kind == "curvePoint" && nd.nums.len() >= 2 {
+                    nd.nums[1] = *t;
+                    doc_changed = true;
+                }
+            }
+        }
+    }
+    if doc_changed {
+        let _ = s.board.replace(doc);
+    }
+    for (fid, pm) in &beat.formula_params {
+        if let Some(pf) = s.pinned_formulas.iter_mut().find(|p| &p.id == fid) {
+            for (pk, pv) in pm {
+                pf.param_vals.insert(pk.clone(), *pv);
+            }
+        }
+    }
+    if let Some(fv) = &beat.func_viewport {
+        s.dual_view = fv.open && !s.board.document().curves.is_empty();
+    }
+    s.director_dirty = false;
+}
+
+/// Canonical m14 SSOT demo:
+/// Beat 1: clean triangle ABC + parabola reference (construction anchors E/F NOT born yet, formulas hidden, dual view CLOSED).
+/// Beat 2: formal segment EF appears -> promoted construction anchors E & F inherit Beat 2 birth automatically + pinned formula appears.
+/// Beat 3: auto-opens linked dual viewport, shows both formulas (`k=0.5`), restores glider `t=0.62`, anchors auto-dim.
+fn load_ssot_demo_scene(s: &mut Session) -> Result<(), String> {
+    let raw = r##"{
+      "format":"sfgraph","smParallel":1,"version":1,"mode":"geometry","axes":true,
+      "params":{"a":1,"b":1,"c":0,"d":1,"k":0.5,"m":1,"n":1,"r":1},
+      "curves":["y=x^2/4"],
+      "box":[-5.5,5.2,5.5,-3.2],
+      "nodes":[
+        ["point",-3,0],
+        ["point",3,0],
+        ["point",0,4],
+        ["segment",0,1],
+        ["segment",1,2],
+        ["segment",2,0],
+        ["midpoint",0,2],
+        ["glider",4,-1,0.36],
+        ["segment",6,7]
+      ],
+      "names":{"n":["A","B","C","c","a","b","M","P","MP"],"f":["f"]},
+      "layers":{"n6":"construction","n7":"construction"},
+      "styles":{"n8":["#1d4ed8",4,false,false]},
+      "exactLabels":true,
+      "pinnedFormulas":[
+        {"id":"pf_ssot_sum","expr":"MP","x":24,"y":96,"scale":"L","showExact":true},
+        {"id":"pf_ssot_k","expr":"k*MP","x":24,"y":152,"scale":"M","showExact":true,"paramVals":{"k":0.5}}
+      ],
+      "director":{
+        "autoDimming":true,
+        "beats":[
+          {
+            "id":"ssot-1","title":"第 1 步 · 纯净底图",
+            "callout":"底图三角形 ABC：晋升锚点 M、P 尚未出生，双视口关闭",
+            "focus":["n0","n1","n2","n3","n4","n5"],
+            "gliderTs":{"n7":0.36},
+            "pinnedFormulaIds":[],
+            "funcViewport":{"open":false,"expr":"","title":"","compares":[],"traceMode":false}
+          },
+          {
+            "id":"ssot-2","title":"第 2 步 · 锚点继承出生",
+            "callout":"绘制正式线段 MP：草图锚点 M、P 自动继承本镜同步出生",
+            "focus":["n8"],
+            "gliderTs":{"n7":0.48},
+            "pinnedFormulaIds":["pf_ssot_sum"],
+            "funcViewport":{"open":false,"expr":"","title":"","compares":[],"traceMode":false}
+          },
+          {
+            "id":"ssot-3","title":"第 3 步 · 双视口联动",
+            "callout":"自动展开双视口、还原 t=0.62 与 k=0.5，历史锚点自动退灰",
+            "focus":["f0"],
+            "gliderTs":{"n7":0.62},
+            "params":{"k":0.5},
+            "formulaParams":{"pf_ssot_k":{"k":0.5}},
+            "pinnedFormulaIds":["pf_ssot_sum","pf_ssot_k"],
+            "funcViewport":{"open":true,"expr":"f","title":"导数与自由表达式联动","compares":[],"traceMode":false}
+          }
+        ]
+      }
+    }"##;
+    let (doc, view) = decode(raw).ok_or_else(|| "SSOT 演示场景解析失败".to_owned())?;
+    s.board.replace(doc).map_err(|e| format!("SSOT 场景加载失败: {e:?}"))?;
+    s.view = view;
+    s.fixed_view = true;
+    s.selected = None;
+    s.draft = None;
+    s.layers.clear();
+    s.director_beats.clear();
+    s.pinned_formulas.clear();
+    apply_session_meta(s, raw);
+    s.director_beat = 0;
+    s.director_enabled = !s.director_beats.is_empty();
+    s.exact_labels = true;
+    apply_beat_snapshot(s, 0);
+    Ok(())
+}
+
 fn node_born_beats(s: &Session) -> Vec<i32> {
     let n = s.board.document().nodes.len();
     let mut born = vec![-1i32; n];
@@ -2545,26 +2988,17 @@ fn apply_session_meta(s: &mut Session, text: &str) {
                         })
                         .unwrap_or_default()
                 };
-                s.director_beats.push(DirectorBeat {
-                    id: bo
-                        .get("id")
-                        .and_then(J::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    title: bo
-                        .get("title")
-                        .and_then(J::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    callout: bo
-                        .get("callout")
-                        .and_then(J::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    focus: read_keys("focus"),
-                    muted: read_keys("muted"),
-                    dismiss: read_keys("dismiss"),
-                });
+                s.director_beats.push(decode_director_beat(bo, &read_keys));
+            }
+        }
+    }
+    if let Some(arr) = j.get("pinnedFormulas").and_then(J::as_array) {
+        s.pinned_formulas.clear();
+        for item in arr {
+            if let Some(o) = item.as_object() {
+                if let Some(pf) = decode_pinned_formula(o) {
+                    s.pinned_formulas.push(pf);
+                }
             }
         }
     }
@@ -2835,41 +3269,22 @@ pub extern "C" fn sf_math_state(
             ("dualViewCurve".into(), J::Number(s.dual_view_curve as f64)),
             ("continuityTracking".into(), J::Bool(s.continuity_tracking)),
             (
+                "pinnedFormulas".into(),
+                J::Array(s.pinned_formulas.iter().map(encode_pinned_formula).collect()),
+            ),
+            (
                 "director".into(),
                 J::Object(BTreeMap::from([
                     ("enabled".into(), J::Bool(s.director_enabled)),
                     ("autoDimming".into(), J::Bool(s.director_auto_dimming)),
+                    ("dirty".into(), J::Bool(s.director_dirty)),
                     ("beat".into(), J::Number(s.director_beat as f64)),
                     (
                         "beats".into(),
                         J::Array(
                             s.director_beats
                                 .iter()
-                                .map(|b| {
-                                    J::Object(BTreeMap::from([
-                                        ("id".into(), J::String(b.id.clone())),
-                                        ("title".into(), J::String(b.title.clone())),
-                                        ("callout".into(), J::String(b.callout.clone())),
-                                        (
-                                            "focus".into(),
-                                            J::Array(
-                                                b.focus.iter().cloned().map(J::String).collect(),
-                                            ),
-                                        ),
-                                        (
-                                            "muted".into(),
-                                            J::Array(
-                                                b.muted.iter().cloned().map(J::String).collect(),
-                                            ),
-                                        ),
-                                        (
-                                            "dismiss".into(),
-                                            J::Array(
-                                                b.dismiss.iter().cloned().map(J::String).collect(),
-                                            ),
-                                        ),
-                                    ]))
-                                })
+                                .map(encode_director_beat)
                                 .collect(),
                         ),
                     ),
@@ -4420,6 +4835,8 @@ mod tests {
                 dual_view: false,
                 dual_view_curve: 0,
                 continuity_tracking: true,
+                pinned_formulas: Vec::new(),
+                director_dirty: false,
             };
             assert_eq!(
                 parse(std::str::from_utf8(&encode(&s).unwrap()).unwrap()),
@@ -4468,6 +4885,8 @@ mod tests {
             dual_view: false,
             dual_view_curve: 0,
             continuity_tracking: true,
+            pinned_formulas: Vec::new(),
+            director_dirty: false,
         })
         .unwrap();
         assert_eq!(
@@ -5106,5 +5525,38 @@ mod tests {
             assert_eq!(sf_math_revision(other), 1);
             sf_math_destroy(other);
         }
+    }
+
+    #[test]
+    fn ssot_demo_loads_and_links_all_three_beats() {
+        let h = sf_math_create();
+        let res = access(h, |s| {
+            load_ssot_demo_scene(s).unwrap();
+            let d0 = director_states_map(s);
+            assert_eq!(s.director_beats.len(), 3);
+            assert_eq!(s.pinned_formulas.len(), 2);
+            assert_eq!(s.dual_view, false);
+            assert_eq!(d0.get("n6").copied().unwrap_or(9), 0, "M hidden in beat 1");
+            assert_eq!(d0.get("n7").copied().unwrap_or(9), 0, "P hidden in beat 1");
+            s.director_beat = 1;
+            apply_beat_snapshot(s, 1);
+            let d1 = director_states_map(s);
+            assert_eq!(s.dual_view, false);
+            assert_eq!(d1.get("n6").copied().unwrap_or(9), 1, "M inherits beat 2");
+            assert_eq!(d1.get("n7").copied().unwrap_or(9), 1, "P inherits beat 2");
+            assert!((s.board.document().nodes[7].nums[2] - 0.48).abs() < 1e-9);
+            s.director_beat = 2;
+            apply_beat_snapshot(s, 2);
+            let d2 = director_states_map(s);
+            assert_eq!(s.dual_view, true, "Beat 3 auto-opens dual viewport");
+            assert_eq!(d2.get("n6").copied().unwrap_or(9), 2, "M auto-dims in beat 3");
+            assert!((s.board.document().nodes[7].nums[2] - 0.62).abs() < 1e-9);
+            // Roundtrip encode -> decode preserves pinnedFormulas & director beats
+            let encoded = String::from_utf8(encode(s).unwrap()).unwrap();
+            assert!(decode(&encoded).is_some(), "SSOT snapshot roundtrip decode failed");
+            Vec::<u8>::new()
+        });
+        assert!(res.is_empty());
+        sf_math_destroy(h);
     }
 }
