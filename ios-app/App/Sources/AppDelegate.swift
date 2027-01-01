@@ -89,6 +89,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
       let beat = env["MATH_SSOT_BEAT"].flatMap(Int.init) ?? 0
       board.loadDebugSSOTDemo(beat: beat)
     }
+    if let dMode = env["MATH_DIRECTOR_MODE"], !dMode.isEmpty {
+      board.setDebugDirectorMode(dMode)
+    }
+    if let wsMode = env["MATH_WORKSPACE_MODE"], wsMode == "3d" || wsMode == "dyn" || wsMode == "2d" {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        board.setWorkspaceMode(wsMode)
+      }
+    }
     #else
     if SMLaunchAnimationPreferences.isEnabled() {
       _ = SMLaunchSplashView.present(in: window)

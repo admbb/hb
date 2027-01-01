@@ -20,6 +20,7 @@ final class SMDynLabViewController: UIViewController, UITextViewDelegate, UIText
 
   private let execBlock: ([String: Any]) -> [String: Any]?
   var onPinned: (() -> Void)?
+  var embedded = false
   private let drivers: [DriverOption]
   private let tokens: [TokenOption]
   private let paramNames: [String]
@@ -99,6 +100,7 @@ final class SMDynLabViewController: UIViewController, UITextViewDelegate, UIText
     pinBtn.addAction(UIAction { [weak self] _ in self?.pinValidLinesToCanvas() }, for: .touchUpInside)
 
     let closeBtn = SFDesignTokens.button(type: .close)
+    closeBtn.isHidden = embedded
     closeBtn.accessibilityLabel = "关闭自由表达式实验室"
     closeBtn.translatesAutoresizingMaskIntoConstraints = false
     closeBtn.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
@@ -250,10 +252,10 @@ final class SMDynLabViewController: UIViewController, UITextViewDelegate, UIText
     view.addSubview(metaLabel)
 
     NSLayoutConstraint.activate([
-      header.topAnchor.constraint(equalTo: view.topAnchor),
+      header.topAnchor.constraint(equalTo: embedded ? view.safeAreaLayoutGuide.topAnchor : view.topAnchor, constant: embedded ? 4 : 0),
       header.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       header.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      header.heightAnchor.constraint(equalToConstant: 54),
+      header.heightAnchor.constraint(equalToConstant: embedded ? 44 : 54),
       title.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 20),
       title.centerYAnchor.constraint(equalTo: header.centerYAnchor),
       closeBtn.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),

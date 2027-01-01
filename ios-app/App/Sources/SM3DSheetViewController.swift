@@ -8,6 +8,7 @@ import UIKit
 @MainActor
 final class SM3DSheetViewController: UIViewController {
   private let execBlock: ([String: Any]) -> [String: Any]?
+  var embedded = false
 
   private struct SolidKind {
     let id: String
@@ -129,6 +130,7 @@ final class SM3DSheetViewController: UIViewController {
     ])
 
     let closeBtn = SFDesignTokens.button(type: .close)
+    closeBtn.isHidden = embedded
     closeBtn.accessibilityLabel = "关闭 3D 实验室"
     closeBtn.translatesAutoresizingMaskIntoConstraints = false
     closeBtn.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
@@ -356,10 +358,10 @@ final class SM3DSheetViewController: UIViewController {
     view.addSubview(ctrlScroll)
 
     NSLayoutConstraint.activate([
-      header.topAnchor.constraint(equalTo: view.topAnchor),
+      header.topAnchor.constraint(equalTo: embedded ? view.safeAreaLayoutGuide.topAnchor : view.topAnchor, constant: embedded ? 4 : 0),
       header.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       header.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      header.heightAnchor.constraint(equalToConstant: 54),
+      header.heightAnchor.constraint(equalToConstant: embedded ? 44 : 54),
       title.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 20),
       title.centerYAnchor.constraint(equalTo: header.centerYAnchor),
       closeBtn.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),

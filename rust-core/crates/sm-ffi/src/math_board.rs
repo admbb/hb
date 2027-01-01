@@ -87,6 +87,8 @@ struct Session {
     draw_layer: String,
     construction_vis: String,
     director_enabled: bool,
+    director_mode: String, // "off" | "author" | "present"
+    only_this_beat: bool,
     director_auto_dimming: bool,
     director_beat: usize,
     director_beats: Vec<DirectorBeat>,
@@ -169,6 +171,8 @@ pub extern "C" fn sf_math_create() -> u64 {
                 draw_layer: "formal".into(),
                 construction_vis: "visible".into(),
                 director_enabled: false,
+                director_mode: "off".into(),
+                only_this_beat: false,
                 director_auto_dimming: true,
                 director_beat: 0,
                 director_beats: Vec::new(),
@@ -2006,6 +2010,7 @@ pub unsafe extern "C" fn sf_math_exec(
                 s.director_beats = beats;
                 s.director_beat = 0;
                 s.director_enabled = !s.director_beats.is_empty();
+                s.director_mode = if s.director_enabled { "present".into() } else { "off".into() };
                 mutated = true;
                 let mut beat_out = BTreeMap::from([
                     ("enabled".into(), J::Bool(s.director_enabled)),
@@ -2020,6 +2025,11 @@ pub unsafe extern "C" fn sf_math_exec(
             "director_set" => {
                 if let Some(en) = req.get("enabled").and_then(J::as_bool) {
                     s.director_enabled = en && !s.director_beats.is_empty();
+                    s.director_mode = if s.director_enabled {
+                        if s.director_mode == "off" { "present".into() } else { s.director_mode.clone() }
+                    } else {
+                        "off".into()
+                    };
                 }
                 if let Some(ad) = req.get("autoDimming").and_then(J::as_bool) {
                     s.director_auto_dimming = ad;
@@ -2037,8 +2047,132 @@ pub unsafe extern "C" fn sf_math_exec(
                 mutated = true;
                 Ok(BTreeMap::from([
                     ("enabled".into(), J::Bool(s.director_enabled)),
+                    ("mode".into(), J::String(s.director_mode.clone())),
                     ("beat".into(), J::Number(s.director_beat as f64)),
                 ]))
+            }
+            "director_set_mode" => {
+                let requested = req.get("mode").and_then(J::as_str).unwrap_or("off");
+                let mode = match requested {
+                    "author" | "present" => requested,
+                    _ => "off",
+                };
+                if mode != "off" && s.director_beats.is_empty() {
+                    let focus = if mode == "author" {
+                        let mut f = Vec::new();
+                        let d = s.board.document();
+                        for i in 0..d.nodes.len() { f.push(format!("n{i}")); }
+                        for i in 0..d.curves.len() { f.push(format!("f{i}")); }
+                        f
+                    } else {
+                        Vec::new()
+                    };
+                    s.director_beats.push(DirectorBeat {
+                        id: "beat-1".into(),
+                        title: "第 1 步".into(),
+                        callout: "新绘制图元自动归入本镜".into(),
+                        focus,
+                        params: s.board.document().params.clone(),
+                        glider_ts: capture_glider_ts(s),
+                        ..Default::default()
+                    });
+                    s.director_beat = 0;
+                }
+                s.director_mode = mode.into();
+                s.director_enabled = mode != "off" && !s.director_beats.is_empty();
+                if mode == "present" && !s.director_beats.is_empty() {
+                    apply_beat_snapshot(s, s.director_beat);
+                }
+                mutated = true;
+                Ok(BTreeMap::from([
+                    ("mode".into(), J::String(s.director_mode.clone())),
+                    ("enabled".into(), J::Bool(s.director_enabled)),
+                    ("beat".into(), J::Number(s.director_beat as f64)),
+                ]))
+            }
+            "director_capture_next" => {
+                let next_idx = s.director_beats.len() + 1;
+                let mut auto_dismiss = Vec::new();
+                if let Some(prev) = s.director_beats.get(s.director_beat) {
+                    auto_dismiss = prev.auto_dismiss_next.clone();
+                }
+                let fv = if s.dual_view && !s.board.document().curves.is_empty() {
+                    Some(FuncViewportSpec {
+                        open: true,
+                        expr: s.board.document().curves.get(s.dual_view_curve).cloned().unwrap_or_default(),
+                        title: String::new(),
+                        compares: Vec::new(),
+                        trace_mode: false,
+                    })
+                } else {
+                    Some(FuncViewportSpec {
+                        open: false,
+                        expr: String::new(),
+                        title: String::new(),
+                        compares: Vec::new(),
+                        trace_mode: false,
+                    })
+                };
+                s.director_beats.push(DirectorBeat {
+                    id: format!("beat-{next_idx}"),
+                    title: format!("第 {next_idx} 步"),
+                    callout: "新绘制图元自动归入本镜".into(),
+                    focus: Vec::new(),
+                    muted: Vec::new(),
+                    dismiss: auto_dismiss,
+                    params: s.board.document().params.clone(),
+                    glider_ts: capture_glider_ts(s),
+                    formula_params: BTreeMap::new(),
+                    pinned_formula_ids: None,
+                    func_viewport: fv,
+                    auto_dismiss_next: Vec::new(),
+                });
+                s.director_beat = s.director_beats.len() - 1;
+                s.director_enabled = true;
+                s.director_mode = "author".into();
+                s.director_dirty = false;
+                mutated = true;
+                Ok(BTreeMap::from([
+                    ("beat".into(), J::Number(s.director_beat as f64)),
+                    ("beatCount".into(), J::Number(s.director_beats.len() as f64)),
+                ]))
+            }
+            "director_set_only_this_beat" => {
+                s.only_this_beat = req.get("enabled").and_then(J::as_bool).unwrap_or(false);
+                Ok(BTreeMap::from([("onlyThisBeat".into(), J::Bool(s.only_this_beat))]))
+            }
+            "director_shift_item_beat" => {
+                let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                let target = req.get("targetBeat").and_then(J::as_i64).unwrap_or(0).max(0) as usize;
+                if parse_target_key(key).is_some() && !s.director_beats.is_empty() {
+                    let tb = target.min(s.director_beats.len() - 1);
+                    for beat in &mut s.director_beats {
+                        beat.focus.retain(|k| k != key);
+                        beat.auto_dismiss_next.retain(|k| k != key);
+                    }
+                    if !s.director_beats[tb].focus.iter().any(|k| k == key) {
+                        s.director_beats[tb].focus.push(key.to_owned());
+                    }
+                    mutated = true;
+                }
+                Ok(BTreeMap::new())
+            }
+            "director_toggle_only_current" => {
+                let key = req.get("key").and_then(J::as_str).unwrap_or("");
+                if parse_target_key(key).is_some() && !s.director_beats.is_empty() {
+                    let bi = s.director_beat.min(s.director_beats.len() - 1);
+                    let beat = &mut s.director_beats[bi];
+                    if beat.auto_dismiss_next.iter().any(|k| k == key) {
+                        beat.auto_dismiss_next.retain(|k| k != key);
+                    } else {
+                        if !beat.focus.iter().any(|k| k == key) {
+                            beat.focus.push(key.to_owned());
+                        }
+                        beat.auto_dismiss_next.push(key.to_owned());
+                    }
+                    mutated = true;
+                }
+                Ok(BTreeMap::new())
             }
             "director_step" => {
                 let delta = req.get("delta").and_then(J::as_i64).unwrap_or(1);
@@ -2203,6 +2337,8 @@ pub unsafe extern "C" fn sf_math_exec(
                 s.director_beats.clear();
                 s.director_beat = 0;
                 s.director_enabled = false;
+                s.director_mode = "off".into();
+                s.only_this_beat = false;
                 mutated = true;
                 Ok(BTreeMap::new())
             }
@@ -2387,6 +2523,37 @@ pub unsafe extern "C" fn sf_math_exec(
                         }
                         for i in prev_curves_len..d.curves.len() {
                             s.layers.insert(format!("f{i}"), "construction".into());
+                        }
+                    }
+                    // Live Author-While-Drawing (边画边导): auto-tag newly constructed items into active beat
+                    if s.director_mode == "author"
+                        && !s.director_beats.is_empty()
+                        && !action.starts_with("director_")
+                        && !matches!(
+                            action,
+                            "delete" | "clear" | "load_ssot_demo" | "set_draw_layer" | "set_object_layer"
+                        )
+                    {
+                        let bi = s.director_beat.min(s.director_beats.len() - 1);
+                        let d = s.board.document();
+                        let beat = &mut s.director_beats[bi];
+                        for i in prev_nodes_len..d.nodes.len() {
+                            let k = format!("n{i}");
+                            if !beat.focus.iter().any(|x| x == &k) {
+                                beat.focus.push(k.clone());
+                            }
+                            if s.only_this_beat && !beat.auto_dismiss_next.iter().any(|x| x == &k) {
+                                beat.auto_dismiss_next.push(k);
+                            }
+                        }
+                        for i in prev_curves_len..d.curves.len() {
+                            let k = format!("f{i}");
+                            if !beat.focus.iter().any(|x| x == &k) {
+                                beat.focus.push(k.clone());
+                            }
+                            if s.only_this_beat && !beat.auto_dismiss_next.iter().any(|x| x == &k) {
+                                beat.auto_dismiss_next.push(k);
+                            }
                         }
                     }
                     s.trail.clear();
@@ -2882,9 +3049,26 @@ fn load_ssot_demo_scene(s: &mut Session) -> Result<(), String> {
     apply_session_meta(s, raw);
     s.director_beat = 0;
     s.director_enabled = !s.director_beats.is_empty();
+    s.director_mode = if s.director_enabled { "present".into() } else { "off".into() };
     s.exact_labels = true;
     apply_beat_snapshot(s, 0);
     Ok(())
+}
+
+fn item_born_beat(s: &Session, key: &str) -> i32 {
+    for (bi, beat) in s.director_beats.iter().enumerate() {
+        if beat.focus.iter().any(|k| k == key) {
+            return bi as i32;
+        }
+    }
+    -1
+}
+
+fn is_item_only_current(s: &Session, key: &str) -> bool {
+    if let Some(beat) = s.director_beats.get(s.director_beat) {
+        return beat.auto_dismiss_next.iter().any(|k| k == key);
+    }
+    false
 }
 
 fn node_born_beats(s: &Session) -> Vec<i32> {
@@ -3060,7 +3244,7 @@ pub extern "C" fn sf_math_state(
                     .map(J::Number)
                     .collect();
                 J::Object(BTreeMap::from([
-                    ("id".into(), J::String(key)),
+                    ("id".into(), J::String(key.clone())),
                     ("index".into(), J::Number(i as f64)),
                     ("name".into(), J::String(curve_display_name(doc, w, i))),
                     ("raw".into(), J::String(raw.clone())),
@@ -3085,6 +3269,8 @@ pub extern "C" fn sf_math_state(
                     ("strict".into(), J::Bool(ck == 4 && w.curve_strict(i))),
                     ("layer".into(), J::String(layer.into())),
                     ("directorState".into(), J::Number(dstate as f64)),
+                    ("bornBeat".into(), J::Number(item_born_beat(s, &key) as f64)),
+                    ("onlyCurrentBeat".into(), J::Bool(is_item_only_current(s, &key))),
                     ("symbolicDerivative".into(), J::String(sym_deriv)),
                     ("symbolicDerivative2".into(), J::String(sym_deriv2)),
                     ("discontinuities".into(), J::Array(disc)),
@@ -3152,7 +3338,7 @@ pub extern "C" fn sf_math_state(
                     String::new()
                 };
                 J::Object(BTreeMap::from([
-                    ("id".into(), J::String(key)),
+                    ("id".into(), J::String(key.clone())),
                     ("index".into(), J::Number(i as f64)),
                     ("type".into(), J::String(nd.kind.clone())),
                     ("name".into(), J::String(node_display_name(doc, i))),
@@ -3202,6 +3388,8 @@ pub extern "C" fn sf_math_state(
                     ("layer".into(), J::String(layer.into())),
                     ("formalRefCount".into(), J::Number(frefs as f64)),
                     ("directorState".into(), J::Number(dstate as f64)),
+                    ("bornBeat".into(), J::Number(item_born_beat(s, &key) as f64)),
+                    ("onlyCurrentBeat".into(), J::Bool(is_item_only_current(s, &key))),
                     ("exactX".into(), J::String(exact_x)),
                     ("exactY".into(), J::String(exact_y)),
                     ("exactPoint".into(), J::String(exact_pt)),
@@ -3293,6 +3481,8 @@ pub extern "C" fn sf_math_state(
                 "director".into(),
                 J::Object(BTreeMap::from([
                     ("enabled".into(), J::Bool(s.director_enabled)),
+                    ("mode".into(), J::String(s.director_mode.clone())),
+                    ("onlyThisBeat".into(), J::Bool(s.only_this_beat)),
                     ("autoDimming".into(), J::Bool(s.director_auto_dimming)),
                     ("dirty".into(), J::Bool(s.director_dirty)),
                     ("beat".into(), J::Number(s.director_beat as f64)),
@@ -4881,6 +5071,8 @@ mod tests {
                 draw_layer: "formal".into(),
                 construction_vis: "visible".into(),
                 director_enabled: false,
+                director_mode: "off".into(),
+                only_this_beat: false,
                 director_auto_dimming: true,
                 director_beat: 0,
                 director_beats: Vec::new(),
@@ -4932,6 +5124,8 @@ mod tests {
             draw_layer: "formal".into(),
             construction_vis: "visible".into(),
             director_enabled: false,
+            director_mode: "off".into(),
+            only_this_beat: false,
             director_auto_dimming: true,
             director_beat: 0,
             director_beats: Vec::new(),

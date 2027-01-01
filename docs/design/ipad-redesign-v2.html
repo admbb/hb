@@ -1,0 +1,881 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>SampiMath iPad UI 重设计 v2 · 全功能工作台审核稿</title>
+<style>
+:root{
+  --accent:#007AFF;
+  --primary-fill:#005FCC;
+  --accent-soft:rgba(0,122,255,.11);
+  --violet:#6D28D9;
+  --violet-soft:rgba(124,58,237,.10);
+  --emerald:#059669;
+  --emerald-soft:rgba(16,185,129,.12);
+  --radius:22px;
+  --blur:44px;
+  --bg:#F8F9F7;
+  --sheet:#F7F8F6;
+  --canvas:#FFFFFF;
+  --grid:rgba(15,23,42,.06);
+  --axis:rgba(15,23,42,.36);
+  --ink:#111827;
+  --ink2:#374151;
+  --ink3:#6B7280;
+  --hair:rgba(15,23,42,.09);
+  --pill:rgba(255,255,255,.70);
+  --subtle:rgba(15,23,42,.05);
+  --card:#FFFFFF;
+  --shadow:0 4px 18px rgba(15,23,42,.07);
+  --page:#ECEEE9;
+}
+[data-theme="dark"]{
+  --accent:#409CFF;
+  --primary-fill:#005FCC;
+  --accent-soft:rgba(64,156,255,.18);
+  --violet:#A78BFA;
+  --violet-soft:rgba(167,139,250,.20);
+  --emerald:#34D399;
+  --emerald-soft:rgba(52,211,153,.18);
+  --bg:#111317;
+  --sheet:#16181C;
+  --canvas:#1C1F24;
+  --grid:rgba(255,255,255,.06);
+  --axis:rgba(255,255,255,.32);
+  --ink:#F3F4F6;
+  --ink2:#D1D5DB;
+  --ink3:#9CA3AF;
+  --hair:rgba(255,255,255,.10);
+  --pill:rgba(30,33,38,.72);
+  --subtle:rgba(255,255,255,.08);
+  --card:#23262C;
+  --shadow:0 6px 24px rgba(0,0,0,.35);
+  --page:#0B0C0F;
+}
+*{box-sizing:border-box;-webkit-font-smoothing:antialiased}
+html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","PingFang SC",system-ui,sans-serif;background:var(--page);color:var(--ink)}
+body{display:grid;grid-template-columns:1fr 310px;gap:16px;padding:14px;overflow:hidden}
+
+/* ===== iPad Stage ===== */
+.stage-wrap{display:flex;align-items:center;justify-content:center;min-width:0;min-height:0}
+.ipad{
+  position:relative;width:100%;height:100%;max-width:1180px;max-height:834px;
+  border-radius:30px;overflow:hidden;background:var(--canvas);
+  box-shadow:0 24px 64px rgba(0,0,0,.22),0 0 0 10px #16171a,0 0 0 11px rgba(255,255,255,.12);
+  display:flex;flex-direction:column;
+}
+.statusbar{
+  position:absolute;top:0;left:0;right:0;height:26px;padding:0 18px;z-index:40;
+  display:flex;align-items:center;justify-content:space-between;
+  font-size:11.5px;font-weight:600;color:var(--ink);pointer-events:none;
+  transition:opacity .2s,transform .2s;
+}
+.statusbar.hidden{opacity:0;transform:translateY(-100%)}
+
+.app{position:relative;flex:1;display:flex;min-height:0;overflow:hidden;background:var(--canvas)}
+.main-pane{position:relative;flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+
+/* Edge-to-edge Workspace Canvas */
+.canvas-area{
+  position:relative;flex:1;min-height:0;overflow:hidden;
+  background-color:var(--canvas);
+  background-image:
+    linear-gradient(var(--grid) 1px,transparent 1px),
+    linear-gradient(90deg,var(--grid) 1px,transparent 1px);
+  background-size:36px 36px;
+}
+.canvas-area svg.geo{position:absolute;inset:0;width:100%;height:100%;display:block}
+.canvas-area .lab-overlay{
+  position:absolute;inset:0;z-index:12;display:none;
+  background:var(--canvas);padding:64px 20px 18px;flex-direction:column;gap:12px;
+}
+.canvas-area .lab-overlay.active{display:flex}
+
+/* Single-layer Liquid Glass Pills */
+.glass{
+  background:var(--pill);
+  backdrop-filter:blur(var(--blur)) saturate(1.4);
+  -webkit-backdrop-filter:blur(var(--blur)) saturate(1.4);
+  border:0.5px solid var(--hair);
+  box-shadow:var(--shadow);
+  border-radius:var(--radius);
+}
+
+/* Corner Floating Chrome */
+.top-left,.top-right,.vp-pill,.quick-dock,.director-pill,.restore-pill,.mode-switcher{
+  position:absolute;z-index:25;display:flex;align-items:center;
+  transition:all .24s cubic-bezier(.22,1,.36,1);
+}
+.top-left{top:var(--top-pad,32px);left:12px;height:44px;padding:4px 6px 4px 8px;gap:8px;overflow:hidden}
+.top-left.collapsed{width:44px;padding:4px;justify-content:center}
+.top-left.collapsed .brand-text,.top-left.collapsed .collapse-btn{display:none}
+.brand-mark{width:28px;height:28px;border-radius:8px;background:var(--primary-fill);display:flex;align-items:center;justify-content:center;color:#fff;font-size:15px;font-weight:700;flex-shrink:0;cursor:pointer}
+.brand-text{display:flex;flex-direction:column;line-height:1.12;white-space:nowrap}
+.brand-text b{font-size:12.5px;font-weight:500;letter-spacing:1.2px}
+.brand-text b span{font-weight:300;color:var(--ink2)}
+.brand-text small{font-size:10px;color:var(--ink3);font-weight:500}
+
+/* Center Unified Mode Switcher Pill (2D | 3D | 表达式) */
+.mode-switcher{
+  top:var(--top-pad,32px);left:50%;transform:translateX(-50%);
+  height:40px;padding:3px;gap:2px;border-radius:20px;
+}
+.mode-switcher button{
+  border:0;background:transparent;color:var(--ink2);font:600 12px/1 system-ui;
+  padding:7px 12px;border-radius:16px;cursor:pointer;white-space:nowrap;
+  transition:background .15s,color .15s;
+}
+.mode-switcher button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 4px rgba(0,0,0,.10)}
+
+.top-right{top:var(--top-pad,32px);right:12px;height:44px;padding:4px 6px;gap:2px}
+.icon-btn{
+  width:32px;height:32px;border:0;border-radius:16px;background:transparent;
+  color:var(--ink2);cursor:pointer;display:flex;align-items:center;justify-content:center;
+  font-size:14px;transition:transform .14s,background .14s,color .14s;
+}
+.icon-btn:hover{background:var(--subtle);color:var(--accent);transform:scale(1.06)}
+.icon-btn:active{transform:scale(.92)}
+.icon-btn.on{background:var(--accent-soft);color:var(--accent)}
+.vsep{width:0.5px;height:18px;background:var(--hair);margin:0 3px}
+
+/* Bottom-Left Auto-Collapsing Viewport Pill */
+.vp-pill{bottom:14px;left:12px;height:44px;padding:4px 8px;gap:4px;overflow:hidden}
+.vp-pill.collapsed{width:44px;padding:4px;justify-content:center}
+.vp-pill.collapsed .vp-body{display:none}
+.vp-pill:not(.collapsed) .vp-expand{display:none}
+.vp-body{display:flex;align-items:center;gap:3px;white-space:nowrap}
+.chip-sm{
+  border:0;background:transparent;color:var(--ink2);font:500 11.5px/1 system-ui;
+  padding:6px 8px;border-radius:12px;cursor:pointer;
+}
+.chip-sm.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
+
+/* Bottom-Center Quick Tool Dock */
+.quick-dock{bottom:14px;left:50%;transform:translateX(-50%);height:44px;padding:4px 8px;gap:4px}
+.quick-dock .tool-dot{width:34px;height:34px;border-radius:17px;border:0;background:transparent;color:var(--ink2);cursor:pointer;font-size:14px;display:flex;align-items:center;justify-content:center}
+.quick-dock .tool-dot.on{background:var(--primary-fill);color:#fff}
+.quick-dock .layer-tog{border:0;background:var(--subtle);color:var(--ink2);font:600 11px/1 system-ui;padding:7px 10px;border-radius:14px;cursor:pointer}
+.quick-dock .layer-tog.sketch{background:var(--accent-soft);color:var(--accent)}
+
+/* Director Presenter Pill & Restore Pill */
+.director-pill{bottom:66px;left:50%;transform:translateX(-50%);height:44px;padding:4px 8px;gap:8px;white-space:nowrap}
+.director-pill .dtext{display:flex;flex-direction:column;line-height:1.18}
+.director-pill .dtext b{font-size:11.5px;font-weight:600;display:flex;align-items:center;gap:5px}
+.director-pill .dtext small{font-size:10px;color:var(--ink3)}
+.rec-dot{width:7px;height:7px;border-radius:4px;background:#EF4444;display:inline-block;box-shadow:0 0 0 3px rgba(239,68,68,.20);animation:pulse 1.8s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
+.beat-act{border:0;border-radius:13px;padding:6px 10px;font:600 11px/1 system-ui;cursor:pointer;white-space:nowrap}
+.beat-act.new{background:var(--primary-fill);color:#fff}
+.beat-act.play{background:var(--emerald-soft);color:var(--emerald)}
+.beat-act.edit{background:var(--accent-soft);color:var(--accent)}
+.author-strip{
+  position:absolute;bottom:116px;left:50%;transform:translateX(-50%);z-index:24;
+  display:none;align-items:center;gap:5px;padding:4px 7px;border-radius:18px;
+}
+.author-strip.show{display:flex}
+.beat-badge{
+  font:600 9.5px/1 system-ui;padding:2px 6px;border-radius:6px;border:0;
+  background:var(--subtle);color:var(--ink2);cursor:pointer;flex-shrink:0;
+}
+.beat-badge.only{background:rgba(245,158,11,.16);color:#B45309}
+[data-theme="dark"] .beat-badge.only{color:#FBBF24}
+.dots{display:flex;gap:4px;align-items:center}
+.dots i{display:block;width:6px;height:6px;border-radius:3px;background:var(--ink3);opacity:.4;transition:all .2s}
+.dots i.on{width:16px;background:var(--accent);opacity:1}
+
+.restore-pill{
+  bottom:116px;left:50%;transform:translateX(-50%);
+  height:32px;padding:0 13px;border-radius:16px;border:0;
+  background:var(--primary-fill);color:#fff;font:600 11.5px/1 system-ui;
+  box-shadow:0 4px 14px rgba(0,95,204,.35);cursor:pointer;display:none;
+}
+.restore-pill.show{display:flex;align-items:center;gap:5px}
+
+/* Frameless Serif Pinned Formulas on Canvas */
+.pf-card{
+  position:absolute;z-index:18;padding:4px 9px;border-radius:10px;
+  background:rgba(255,255,255,.82);
+  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+  display:flex;align-items:center;gap:7px;cursor:grab;user-select:none;
+  font-family:"New York",Georgia,"Times New Roman",serif;font-weight:600;
+}
+[data-theme="dark"] .pf-card{background:rgba(22,24,28,.78)}
+.pf-card .val{font-family:ui-monospace,SFMono-Regular,monospace;color:var(--accent);font-size:.86em}
+.pf-card .pf-meta{font:700 9.5px/1 system-ui;color:var(--ink3);cursor:pointer;padding:2px 4px;border-radius:4px}
+.pf-card .pf-meta:hover{background:var(--subtle);color:var(--ink)}
+
+/* Flush Derivative Dual Viewport (f' / f'') */
+.deriv-pane{
+  height:148px;border-top:0.5px solid var(--hair);background:var(--sheet);
+  position:relative;flex-shrink:0;display:none;overflow:hidden;
+}
+.deriv-pane.show{display:block}
+.deriv-pane .grab{position:absolute;top:5px;left:50%;transform:translateX(-50%);width:34px;height:4px;border-radius:2px;background:var(--ink3);opacity:.35}
+.deriv-head{position:absolute;top:12px;left:12px;right:12px;display:flex;align-items:center;gap:6px;z-index:2}
+.pill-tag{font:600 11px/1 system-ui;padding:4px 8px;border-radius:10px;border:0;cursor:pointer}
+.pill-tag.v{background:var(--violet-soft);color:var(--violet)}
+.pill-tag.e{background:var(--emerald-soft);color:var(--emerald)}
+.deriv-head .sym{font-style:italic;font-size:12px;font-weight:600}
+.deriv-head .spacer{flex:1}
+.deriv-head .readout{font:500 11px/1 ui-monospace,SFMono-Regular,monospace;color:var(--ink2)}
+.deriv-pane svg{position:absolute;inset:0;width:100%;height:100%}
+
+/* ===== Right Inspector (Sampi L1 Solid Sheet) ===== */
+.inspector{
+  width:292px;flex-shrink:0;background:var(--sheet);
+  border-left:0.5px solid var(--hair);display:flex;flex-direction:column;min-height:0;
+  padding-top:var(--insp-top,26px);
+}
+.inspector.hidden{display:none}
+.seg-wrap{padding:6px 12px 8px;border-bottom:0.5px solid var(--hair)}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);background:var(--subtle);padding:2.5px;border-radius:11px;gap:2px}
+.seg button{border:0;background:transparent;color:var(--ink2);font:500 12px/1 system-ui;padding:7px 4px;border-radius:9px;cursor:pointer}
+.seg button.on{background:var(--card);color:var(--ink);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.09)}
+
+.insp-scroll{flex:1;overflow-y:auto;padding:4px 12px 10px;min-height:0}
+.alg-row{display:flex;align-items:center;gap:8px;padding:8px 2px;border-bottom:0.5px solid var(--hair)}
+.alg-row .dot{width:10px;height:10px;border-radius:5px;flex-shrink:0}
+.alg-row .txt{flex:1;min-width:0}
+.alg-row .txt b{display:block;font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.alg-row .txt .sub{display:flex;align-items:center;gap:6px;margin-top:2px;font:500 10.5px/1 ui-monospace,monospace;color:var(--ink3)}
+.exact-badge{background:var(--violet-soft);color:var(--violet);padding:2px 5px;border-radius:5px;font-weight:600}
+.composer-wrap{padding:8px 0 4px}
+.cmd-bar{display:flex;gap:5px;overflow-x:auto;padding-bottom:6px}
+.cmd-chip{flex-shrink:0;border:0;background:var(--accent-soft);color:var(--accent);font:500 10.5px/1 system-ui;padding:5px 8px;border-radius:10px;cursor:pointer}
+.composer{display:flex;align-items:center;background:var(--subtle);border-radius:11px;padding:4px 4px 4px 10px;gap:6px}
+.composer input{flex:1;border:0;background:transparent;color:var(--ink);font:13px system-ui;outline:none;min-width:0}
+.composer .send{width:28px;height:28px;border-radius:8px;border:0;background:var(--primary-fill);color:#fff;font-weight:700;cursor:pointer}
+
+/* Compact 4-col Borderless Tools */
+.tool-sec{font:600 10.5px/1 system-ui;color:var(--ink3);margin:10px 2px 6px}
+.tool-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:2px}
+.tbtn{border:0;background:transparent;color:var(--ink2);border-radius:10px;padding:7px 2px;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10.5px}
+.tbtn:hover{background:var(--subtle)}
+.tbtn.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.tbtn i{font-style:normal;font-size:15px}
+
+/* Layers & SSOT Tab */
+.sec-lbl{font:600 10.5px/1 system-ui;color:var(--ink3);margin:10px 2px 6px}
+.layer-item{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:10px;cursor:pointer;margin-bottom:3px}
+.layer-item.on{background:var(--accent-soft);color:var(--accent)}
+.layer-item b{display:block;font-size:12.5px;font-weight:600}
+.layer-item small{display:block;font-size:10px;color:var(--ink3)}
+.layer-item.on small{color:var(--ink2)}
+.sw-row{display:flex;align-items:center;justify-content:space-between;padding:6px 2px;font-size:12.5px}
+.sw{width:38px;height:22px;border-radius:11px;background:var(--subtle);position:relative;cursor:pointer;transition:background .15s}
+.sw.on{background:var(--accent)}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:9px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);transition:transform .15s}
+.sw.on::after{transform:translateX(16px)}
+.cta-row{display:flex;gap:6px;margin-top:6px}
+.cta{flex:1;border:0;border-radius:10px;padding:8px;font:600 11.5px/1 system-ui;cursor:pointer}
+.cta.pri{background:var(--primary-fill);color:#fff}
+.cta.soft{background:var(--accent-soft);color:var(--accent)}
+.cta.vio{background:var(--violet-soft);color:var(--violet)}
+
+/* Borderless Math Keypad */
+.keypad{border-top:0.5px solid var(--hair);padding:6px 8px 10px;background:var(--sheet)}
+.keypad.hidden{display:none}
+.kp-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:4px}
+.kp-grid button{border:0;background:var(--card);color:var(--ink);border-radius:8px;padding:8px 0;font:500 13px/1 system-ui;cursor:pointer}
+.kp-grid button.go{background:var(--primary-fill);color:#fff;font-weight:700}
+
+/* ===== Integrated 3D & DynLab Overlays ===== */
+.lab-card{background:var(--card);border:0.5px solid var(--hair);border-radius:16px;padding:12px 14px}
+.lab-strip{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px}
+.lab-pill{flex-shrink:0;border:0;background:var(--subtle);color:var(--ink2);font:500 11.5px/1 system-ui;padding:6px 11px;border-radius:14px;cursor:pointer}
+.lab-pill.on{background:var(--primary-fill);color:#fff;font-weight:600}
+.lab-canvas-box{flex:1;min-height:0;border-radius:16px;background:var(--card);border:0.5px solid var(--hair);position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.metrics-pill{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);font:500 11px/1 ui-monospace,monospace;background:var(--pill);padding:6px 12px;border-radius:10px;border:0.5px solid var(--hair)}
+
+/* Settings Sheet Modal */
+.modal-scrim{position:absolute;inset:0;z-index:50;background:rgba(0,0,0,.32);display:none;align-items:center;justify-content:center;backdrop-filter:blur(4px)}
+.modal-scrim.open{display:flex}
+.modal{width:400px;max-height:86%;background:var(--sheet);border-radius:22px;border:0.5px solid var(--hair);box-shadow:0 24px 60px rgba(0,0,0,.32);display:flex;flex-direction:column;overflow:hidden}
+.modal-h{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:0.5px solid var(--hair);font:600 16px system-ui}
+.modal-b{padding:14px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:10px}
+.icon-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center}
+.app-ic{border:0;background:transparent;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:5px;color:var(--ink);font-size:11px}
+.app-ic .sq{width:54px;height:54px;border-radius:13px;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:600;border:2px solid transparent}
+.app-ic.on .sq{border-color:var(--accent)}
+
+/* ===== Review Control Panel (Outside iPad) ===== */
+.reviewer{
+  background:var(--card);border:0.5px solid var(--hair);border-radius:20px;
+  padding:14px 16px;display:flex;flex-direction:column;gap:11px;overflow-y:auto;
+  box-shadow:0 8px 30px rgba(0,0,0,.08);
+}
+.reviewer h2{margin:0;font-size:14.5px;font-weight:600}
+.reviewer p{margin:0;font-size:11.5px;color:var(--ink3);line-height:1.45}
+.ctrl{display:flex;flex-direction:column;gap:5px}
+.ctrl label{font-size:11px;font-weight:600;color:var(--ink2);display:flex;justify-content:space-between}
+.ctrl-row{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+.ctrl-row.t3{grid-template-columns:repeat(3,1fr)}
+.ctrl-btn{border:0;background:var(--subtle);color:var(--ink2);padding:7px 8px;border-radius:9px;font:500 11.5px/1 system-ui;cursor:pointer}
+.ctrl-btn.on{background:var(--primary-fill);color:#fff;font-weight:600}
+.copy-json{border:0;background:var(--primary-fill);color:#fff;padding:10px;border-radius:11px;font:600 12.5px/1 system-ui;cursor:pointer;margin-top:auto}
+.note-box{background:var(--accent-soft);color:var(--ink2);font-size:11px;line-height:1.45;padding:9px 10px;border-radius:10px}
+</style>
+</head>
+<body data-theme="light">
+
+<div class="stage-wrap">
+  <div class="ipad" id="ipad">
+    <!-- System Status Bar (toggleable) -->
+    <div class="statusbar" id="statusBar">
+      <span>09:30 &nbsp; SampiMath</span>
+      <span>Wi-Fi &nbsp; 100%</span>
+    </div>
+
+    <div class="app">
+      <!-- Main Edge-to-Edge Workspace -->
+      <div class="main-pane">
+        <div class="canvas-area" id="canvasArea">
+          <!-- 2D Live DAG / SSOT Beat SVG -->
+          <svg class="geo" viewBox="0 0 800 620" id="geoSvg">
+            <line x1="0" y1="360" x2="800" y2="360" stroke="var(--axis)" stroke-width="1"/>
+            <line x1="400" y1="0" x2="400" y2="620" stroke="var(--axis)" stroke-width="1"/>
+            <!-- Triangle ABC -->
+            <g id="triGroup">
+              <polygon points="220,360 580,360 400,130" fill="rgba(0,122,255,.04)" stroke="none"/>
+              <line x1="220" y1="360" x2="580" y2="360" stroke="#1D4ED8" stroke-width="2.2" id="triAB"/>
+              <line x1="580" y1="360" x2="400" y2="130" stroke="#1D4ED8" stroke-width="2.2" id="triBC"/>
+              <line x1="400" y1="130" x2="220" y2="360" stroke="#1D4ED8" stroke-width="2.2" id="triCA"/>
+              <circle cx="220" cy="360" r="4.5" fill="#1D4ED8"/><text x="206" y="378" fill="var(--ink)" font-size="13" font-weight="600">A</text>
+              <circle cx="580" cy="360" r="4.5" fill="#1D4ED8"/><text x="588" y="378" fill="var(--ink)" font-size="13" font-weight="600">B</text>
+              <circle cx="400" cy="130" r="4.5" fill="#1D4ED8"/><text x="406" y="122" fill="var(--ink)" font-size="13" font-weight="600">C</text>
+            </g>
+            <!-- Beat 3 Parabola -->
+            <path id="curvePath" d="M 110,60 Q 400,660 690,60" fill="none" stroke="var(--accent)" stroke-width="2.4" style="display:none"/>
+            <!-- Beat 2/3 Promoted Construction Anchors M & P + Formal Segment MP -->
+            <g id="mpGroup" style="display:none">
+              <line id="segMP" x1="310" y1="245" x2="488" y2="243" stroke="#1D4ED8" stroke-width="3.2" stroke-linecap="round"/>
+              <circle id="ptM" cx="310" cy="245" r="5" fill="#F97316"/><text x="291" y="238" fill="var(--ink)" font-size="13" font-weight="600">M</text>
+              <circle id="ptP" cx="488" cy="243" r="5" fill="#fff" stroke="#059669" stroke-width="2.5"/><text x="498" y="236" fill="var(--ink)" font-size="13" font-weight="600">P</text>
+            </g>
+          </svg>
+
+          <!-- Frameless Serif Pinned Formulas -->
+          <div class="pf-card" id="pf1" style="top:86px;left:18px;font-size:17px;display:none">
+            <span>MP</span><span class="val" id="pf1Val">= 3.061 L</span><span class="pf-meta">L</span><span class="pf-meta">×</span>
+          </div>
+          <div class="pf-card" id="pf2" style="top:132px;left:18px;font-size:14.5px;display:none">
+            <span>k·MP</span><span class="val">= 1.342 M</span><span class="pf-meta">M</span><span class="pf-meta">×</span>
+          </div>
+
+          <!-- Unified In-Canvas 3D Lab View -->
+          <div class="lab-overlay" id="lab3d">
+            <div class="lab-strip">
+              <button class="lab-pill on">正方体</button><button class="lab-pill">长方体</button>
+              <button class="lab-pill">正四面体</button><button class="lab-pill">四棱锥</button>
+              <button class="lab-pill">三棱柱</button><button class="lab-pill">正八面体</button>
+              <button class="lab-pill">圆柱</button><button class="lab-pill">圆锥</button>
+              <button class="lab-pill">球体</button><button class="lab-pill">旋转体</button>
+            </div>
+            <div class="lab-canvas-box">
+              <svg viewBox="0 0 420 280" width="380" height="250">
+                <polygon points="120,105 210,55 300,105 210,155" fill="rgba(0,122,255,.10)" stroke="var(--ink)" stroke-width="1.6"/>
+                <polygon points="120,105 210,155 210,235 120,185" fill="rgba(0,122,255,.17)" stroke="var(--ink)" stroke-width="1.6"/>
+                <polygon points="210,155 300,105 300,185 210,235" fill="rgba(0,122,255,.24)" stroke="var(--ink)" stroke-width="1.6"/>
+                <line x1="210" y1="55" x2="210" y2="135" stroke="var(--ink3)" stroke-dasharray="4 4"/>
+                <line x1="210" y1="135" x2="120" y2="185" stroke="var(--ink3)" stroke-dasharray="4 4"/>
+                <line x1="210" y1="135" x2="300" y2="185" stroke="var(--ink3)" stroke-dasharray="4 4"/>
+                <polygon points="150,190 245,92 275,168" fill="rgba(249,115,22,.22)" stroke="#F97316" stroke-width="1.8"/>
+                <text x="106" y="102" font-size="11" fill="var(--ink)" font-weight="600">D₁</text>
+                <text x="206" y="47" font-size="11" fill="var(--ink)" font-weight="600">C₁</text>
+                <text x="306" y="102" font-size="11" fill="var(--ink)" font-weight="600">B₁</text>
+                <text x="206" y="250" font-size="11" fill="var(--ink)" font-weight="600">A</text>
+              </svg>
+              <div class="metrics-pill">V = 8 · S = 24 · 展开图: 1-4-1 十字型 · 三角截面 S = 2√3</div>
+            </div>
+            <div class="lab-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px">
+              <span>展开 0%</span><span>法向量: 斜切 (1,1,1)</span><span>正交 · 截面 · 外接球 · 三视图 · 黑白印刷</span>
+              <button class="cta soft" style="flex:0;white-space:nowrap;padding:6px 12px">导出 TikZ</button>
+            </div>
+          </div>
+
+          <!-- Unified In-Canvas DynLab View -->
+          <div class="lab-overlay" id="labDyn">
+            <div class="lab-card" style="display:flex;flex-direction:column;gap:8px">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <b style="font-size:13px">多表达式动态扫频（m13）</b>
+                <div style="display:flex;gap:6px">
+                  <button class="cta soft" style="flex:0;white-space:nowrap;padding:6px 10px">横轴 X=t</button>
+                  <button class="cta pri" style="flex:0;white-space:nowrap;padding:6px 10px">📌 钉住到画布</button>
+                </div>
+              </div>
+              <div style="font:500 12px/1.6 ui-monospace,monospace;background:var(--subtle);padding:8px 10px;border-radius:10px">
+                <span style="color:var(--accent)">● MP = 2.683 [L]</span><br>
+                <span style="color:var(--violet)">● k*MP = 1.342 [L] · 比值/缩放式</span>
+              </div>
+            </div>
+            <div class="lab-canvas-box">
+              <svg viewBox="0 0 600 220" width="100%" height="100%">
+                <path d="M 40,180 C 160,60 320,40 560,150" fill="none" stroke="var(--accent)" stroke-width="2.5"/>
+                <path d="M 40,195 C 160,135 320,125 560,180" fill="none" stroke="var(--violet)" stroke-width="2.2"/>
+                <circle cx="290" cy="84" r="5" fill="var(--accent)"/>
+                <line x1="290" y1="20" x2="290" y2="205" stroke="var(--ink3)" stroke-dasharray="4 3"/>
+              </svg>
+              <div class="metrics-pill">精度 140 · t = 0.620 · MP = 2.683 · 极大值 1 处（拖拽十字查值）</div>
+            </div>
+          </div>
+
+          <!-- Top-Left Auto-Collapsing Brand Capsule -->
+          <div class="top-left glass" id="topLeft">
+            <div class="brand-mark" onclick="toggleCorners()">Δ</div>
+            <div class="brand-text">
+              <b>Sampi<span>Math</span></b>
+              <small id="brandSub">正式层 · 精确值</small>
+            </div>
+            <button class="icon-btn collapse-btn" title="收起为圆胶囊" onclick="toggleCorners()" style="width:26px;height:26px;font-size:12px">‹</button>
+          </div>
+
+          <!-- NEW! Unified Top-Center Mode Switcher (2D | 3D | 表达式) -->
+          <div class="mode-switcher glass" id="modeSwitcher">
+            <button class="on" data-mode="2d">2D 画板</button>
+            <button data-mode="3d">3D 立体</button>
+            <button data-mode="dyn">自由表达式</button>
+          </div>
+
+          <!-- Top-Right Quiet Action Capsule -->
+          <div class="top-right glass">
+            <button class="icon-btn" title="撤销">↩</button>
+            <button class="icon-btn" title="重做" style="opacity:.45">↪</button>
+            <span class="vsep"></span>
+            <button class="icon-btn" title="导出 TikZ / 分享">↗</button>
+            <button class="icon-btn" title="应用设置" onclick="openSettings()">⚙</button>
+            <button class="icon-btn on" id="dockToggle" title="显示/隐藏侧栏" onclick="toggleSidebar()">◫</button>
+          </div>
+
+          <!-- Restore Beat Pill (Present Mode) -->
+          <button class="restore-pill" id="restorePill" onclick="hideRestore()">↺ 复原本镜</button>
+
+          <!-- Live Author-While-Drawing Quick Strip (Author Mode) -->
+          <div class="author-strip glass" id="authorStrip">
+            <span style="font:600 10.5px/1 system-ui;color:var(--ink3);padding:0 4px">新绘制自动入镜:</span>
+            <button class="chip-sm on" id="tagFormal" onclick="setDrawLayer('formal')">正式</button>
+            <button class="chip-sm" id="tagSketch" onclick="setDrawLayer('sketch')">草图</button>
+            <span class="vsep"></span>
+            <button class="chip-sm" onclick="simulateDraw()">＋ 画新对象</button>
+            <button class="chip-sm" onclick="toggleOnlyThisBeat()" id="onlyBeatBtn">仅本镜</button>
+          </div>
+
+          <!-- Director Presenter / Author Pill -->
+          <div class="director-pill glass" id="directorPill">
+            <button class="icon-btn" style="width:26px;height:26px" onclick="stepBeat(-1)">‹</button>
+            <div class="dtext">
+              <b id="beatTitle"><span class="rec-dot"></span>2 / 3 · 第 2 步 · 边画边导</b>
+              <small id="beatSub">新画图元自动归入本镜 · 锚点自动继承</small>
+            </div>
+            <div class="dots" id="beatDots"><i></i><i class="on"></i><i></i></div>
+            <button class="icon-btn" style="width:26px;height:26px" onclick="stepBeat(1)">›</button>
+            <button class="beat-act new" id="captureBeatBtn" onclick="captureNewBeat()">＋ 新镜</button>
+            <button class="beat-act play" id="presentToggleBtn" onclick="toggleDirectorPresent()">▶ 演播</button>
+          </div>
+
+          <!-- Bottom-Left Auto-Collapsing Viewport Capsule -->
+          <div class="vp-pill glass" id="vpPill">
+            <button class="icon-btn vp-expand" onclick="toggleCorners()" style="width:32px;height:32px;color:var(--accent)">⊞</button>
+            <div class="vp-body">
+              <button class="chip-sm on">网格</button>
+              <button class="chip-sm">吸附</button>
+              <button class="chip-sm on">坐标轴</button>
+              <button class="chip-sm">RAD</button>
+              <button class="chip-sm">－</button>
+              <button class="chip-sm">＋</button>
+              <button class="chip-sm">⌖</button>
+              <button class="icon-btn" style="width:26px;height:26px;font-size:12px" onclick="toggleCorners()">‹</button>
+            </div>
+          </div>
+
+          <!-- Bottom-Center Quick Tool Dock -->
+          <div class="quick-dock glass" id="quickDock">
+            <button class="tool-dot">↖</button>
+            <button class="tool-dot on">●</button>
+            <button class="tool-dot">╱</button>
+            <button class="tool-dot">○</button>
+            <button class="tool-dot">⬠</button>
+            <button class="tool-dot">∿</button>
+            <span class="vsep"></span>
+            <button class="layer-tog" id="layerQuickBtn" onclick="this.classList.toggle('sketch');this.textContent=this.classList.contains('sketch')?'草图':'正式'">正式</button>
+          </div>
+        </div>
+
+        <!-- Flush Derivative Dual Viewport (f' / f'') -->
+        <div class="deriv-pane show" id="derivPane">
+          <div class="grab"></div>
+          <div class="deriv-head">
+            <button class="pill-tag v" id="derivCurveTag">f1′(x)</button>
+            <button class="pill-tag v" id="derivOrderBtn" onclick="cycleDerivOrder()">f′</button>
+            <span class="sym" id="derivSym" style="color:var(--violet)">= 8x / 16</span>
+            <span class="spacer"></span>
+            <span class="readout" id="derivReadout">滑动查看 f′(x)</span>
+            <button class="icon-btn" style="width:22px;height:22px;font-size:11px;background:var(--subtle)" onclick="setDeriv(0)">✕</button>
+          </div>
+          <svg viewBox="0 0 800 148" preserveAspectRatio="none">
+            <line x1="0" y1="98" x2="800" y2="98" stroke="var(--axis)" stroke-width="0.7"/>
+            <line x1="400" y1="0" x2="400" y2="148" stroke="var(--axis)" stroke-width="0.7"/>
+            <line id="derivLine" x1="150" y1="148" x2="650" y2="18" stroke="var(--violet)" stroke-width="2.4"/>
+          </svg>
+        </div>
+      </div>
+
+      <!-- Right Inspector Sheet -->
+      <aside class="inspector" id="inspector">
+        <div class="seg-wrap">
+          <div class="seg" id="tabSeg">
+            <button class="on" data-tab="alg">代数区 10</button>
+            <button data-tab="tools">工具</button>
+            <button data-tab="layers">图层/分镜</button>
+          </div>
+        </div>
+
+        <div class="insp-scroll" id="tab-alg">
+          <div class="alg-row">
+            <span class="dot" style="background:#007AFF"></span>
+            <div class="txt"><b>f(x) = x² / 4</b><div class="sub"><span>f′ = x/2 · f″ = 1/2</span></div></div>
+            <button class="beat-badge" onclick="cycleObjBeat(this)">镜 3</button>
+          </div>
+          <div class="alg-row">
+            <span class="dot" style="background:#F97316"></span>
+            <div class="txt"><b>M = (-1.5, 2) · 草图锚点</b><div class="sub"><span class="exact-badge">= (-3/2, 2)</span><span>引用 1</span></div></div>
+            <button class="beat-badge" onclick="cycleObjBeat(this)" title="由正式线段 MP 继承出生">继承 镜2</button>
+          </div>
+          <div class="alg-row">
+            <span class="dot" style="background:#059669"></span>
+            <div class="txt"><b>P · 对象上的点 (t=0.62)</b><div class="sub"><span class="exact-badge">继承第2镜</span></div></div>
+            <button class="beat-badge only" onclick="cycleObjBeat(this)">仅镜 2</button>
+          </div>
+          <div class="alg-row">
+            <span class="dot" style="background:#1D4ED8"></span>
+            <div class="txt"><b>MP · 长度 2.683</b><div class="sub"><span>正式线段</span></div></div>
+            <button class="beat-badge" onclick="cycleObjBeat(this)">镜 2</button>
+          </div>
+          <div id="drawnRows"></div>
+          <div class="composer-wrap">
+            <div class="cmd-bar">
+              <button class="cmd-chip">切线 · Tangent(P,f)</button>
+              <button class="cmd-chip">积分 · Integral(f,a,b)</button>
+              <button class="cmd-chip">导数 · Derivative(f)</button>
+            </div>
+            <div class="composer">
+              <span style="color:var(--ink3)">＋</span>
+              <input placeholder="输入公式或指令（实时补全）…" />
+              <button class="send">↑</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="insp-scroll" id="tab-tools" style="display:none">
+          <div class="tool-sec">基础构造（无轮廓紧凑 4 列）</div>
+          <div class="tool-grid">
+            <button class="tbtn on"><i>↖</i>移动</button><button class="tbtn"><i>●</i>点</button>
+            <button class="tbtn"><i>╱</i>线段</button><button class="tbtn"><i>↔</i>直线</button>
+            <button class="tbtn"><i>→</i>射线</button><button class="tbtn"><i>↗</i>向量</button>
+            <button class="tbtn"><i>⊗</i>交点</button><button class="tbtn"><i>∙</i>中点</button>
+          </div>
+          <div class="tool-sec">几何与微积分</div>
+          <div class="tool-grid">
+            <button class="tbtn"><i>○</i>圆</button><button class="tbtn"><i>⬠</i>多边形</button>
+            <button class="tbtn"><i>⊥</i>垂线</button><button class="tbtn"><i>∥</i>平行</button>
+            <button class="tbtn"><i>∿</i>切线</button><button class="tbtn"><i>∫</i>积分</button>
+            <button class="tbtn"><i>∠</i>角度</button><button class="tbtn"><i>d</i>轨迹</button>
+          </div>
+          <div class="tool-sec">实验室快捷切换</div>
+          <div class="cta-row">
+            <button class="cta soft" onclick="setMode('3d')">3D 立体</button>
+            <button class="cta vio" onclick="setMode('dyn')">自由表达式</button>
+          </div>
+        </div>
+
+        <div class="insp-scroll" id="tab-layers" style="display:none">
+          <div class="sec-lbl">绘制图层</div>
+          <div class="layer-item on"><div><b>正式层</b><small>导出、推演与主呈现对象</small></div><span>✓</span></div>
+          <div class="layer-item"><div><b>草图构造层</b><small>受防误删保护（推荐隐藏草图层）</small></div></div>
+          <div class="sec-lbl">解析与符号</div>
+          <div class="sw-row"><span>导数同步双视口</span><div class="sw on" onclick="this.classList.toggle('on');setDeriv(this.classList.contains('on')?1:0)"></div></div>
+          <div class="sw-row"><span>精确符号值</span><div class="sw on" onclick="this.classList.toggle('on')"></div></div>
+          <div class="sw-row"><span>连续性防跳变追踪</span><div class="sw on" onclick="this.classList.toggle('on')"></div></div>
+          <div class="sec-lbl">分镜 × 草图 × 双视口 (SSOT)</div>
+          <div class="sw-row"><span>自动淡化历史步骤</span><div class="sw on" onclick="this.classList.toggle('on')"></div></div>
+          <div class="layer-item" onclick="setBeat(0)"><div><b>1/3 · 纯净底图</b><small>锚点隐藏 · 双视口关闭</small></div></div>
+          <div class="layer-item" onclick="setBeat(1)"><div><b>2/3 · 锚点继承出生</b><small>M/P 自动继承 · 显示 MP</small></div></div>
+          <div class="layer-item on" onclick="setBeat(2)"><div><b>3/3 · 双视口联动</b><small>自动开双视口 · 还原 t/k</small></div></div>
+          <div class="cta-row">
+            <button class="cta soft">添加当前对象</button>
+            <button class="cta pri" onclick="document.getElementById('restorePill').classList.add('show')">模拟拖动脏态</button>
+          </div>
+        </div>
+
+        <div class="keypad" id="keypad">
+          <div class="kp-grid">
+            <button>x</button><button>y</button><button>π</button><button>7</button><button>8</button><button>9</button>
+            <button>x²</button><button>√</button><button>∫</button><button>4</button><button>5</button><button>6</button>
+            <button>+</button><button>−</button><button>×</button><button>1</button><button>2</button><button>3</button>
+            <button>(</button><button>)</button><button>=</button><button>0</button><button>.</button><button class="go">↵</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Settings Sheet (matching SampiFolio) -->
+    <div class="modal-scrim" id="settingsModal" onclick="if(event.target===this)closeSettings()">
+      <div class="modal">
+        <div class="modal-h"><span>应用设置</span><button class="icon-btn" onclick="closeSettings()">✕</button></div>
+        <div class="modal-b">
+          <div class="sw-row"><span>隐藏顶部状态栏（时间/电量/Wi-Fi）</span><div class="sw" id="swStatus" onclick="toggleStatusBar()"></div></div>
+          <div class="sec-lbl">应用图标（三套原生叠纸）</div>
+          <div class="icon-grid">
+            <button class="app-ic on"><div class="sq" style="background:linear-gradient(145deg,#1f2636,#0c0e14);color:#fff">Ϡ</div>黑曜靛蓝</button>
+            <button class="app-ic"><div class="sq" style="background:linear-gradient(145deg,#fffdf8,#edeae0);color:#17191d">Ϡ</div>浅色档案纸</button>
+            <button class="app-ic"><div class="sq" style="background:linear-gradient(145deg,#2d261c,#0e0d0b);color:#e9d196">Ϡ</div>黑金典藏</button>
+          </div>
+          <div class="sec-lbl">启动动画（v3 三层叠纸）</div>
+          <div class="sw-row"><span>启用启动动画</span><div class="sw on" onclick="this.classList.toggle('on')"></div></div>
+          <div class="sw-row"><span>几何辅助线</span><div class="sw on" onclick="this.classList.toggle('on')"></div></div>
+          <div class="sw-row"><span>启动音效</span><div class="sw" onclick="this.classList.toggle('on')"></div></div>
+          <button class="cta pri" onclick="closeSettings()">预览启动动画（850ms）</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Live Review Control Sidebar -->
+<div class="reviewer">
+  <h2>SampiMath UI v2 审核台</h2>
+  <p>把 <b>2D 画板 / 3D 立体 / 自由表达式</b> 收口为顶部居中单一模式胶囊，不再打断工作流；保留 Sampi-UI-Design-System 单层玻璃、无轮廓代数、4 列工具、双角自动收圆。</p>
+
+  <div class="ctrl">
+    <label>外观主题</label>
+    <div class="ctrl-row">
+      <button class="ctrl-btn on" id="btnLight" onclick="setTheme('light')">浅色</button>
+      <button class="ctrl-btn" id="btnDark" onclick="setTheme('dark')">深色</button>
+    </div>
+  </div>
+
+  <div class="ctrl">
+    <label>工作区模式</label>
+    <div class="ctrl-row t3">
+      <button class="ctrl-btn on" id="m2d" onclick="setMode('2d')">2D</button>
+      <button class="ctrl-btn" id="m3d" onclick="setMode('3d')">3D</button>
+      <button class="ctrl-btn" id="mdyn" onclick="setMode('dyn')">表达式</button>
+    </div>
+  </div>
+
+  <div class="ctrl">
+    <label>导演模式（核心教学工作流）</label>
+    <div class="ctrl-row t3">
+      <button class="ctrl-btn" id="dmOff" onclick="setDirectorMode('off')">关闭</button>
+      <button class="ctrl-btn on" id="dmAuthor" onclick="setDirectorMode('author')">● 边画边导</button>
+      <button class="ctrl-btn" id="dmPresent" onclick="setDirectorMode('present')">▶ 演播</button>
+    </div>
+  </div>
+
+  <div class="ctrl">
+    <label>SSOT 分镜（联动演示）</label>
+    <div class="ctrl-row t3" id="beatCtrlRow">
+      <button class="ctrl-btn" onclick="setBeat(0)">第1镜</button>
+      <button class="ctrl-btn on" onclick="setBeat(1)">第2镜</button>
+      <button class="ctrl-btn" onclick="setBeat(2)">第3镜</button>
+    </div>
+  </div>
+
+  <div class="ctrl">
+    <label>双视口导数阶数</label>
+    <div class="ctrl-row t3">
+      <button class="ctrl-btn" onclick="setDeriv(0)">关闭</button>
+      <button class="ctrl-btn on" onclick="setDeriv(1)">f′(x)</button>
+      <button class="ctrl-btn" onclick="setDeriv(2)">f″(x)</button>
+    </div>
+  </div>
+
+  <div class="ctrl">
+    <label>边角胶囊与状态栏</label>
+    <div class="ctrl-row">
+      <button class="ctrl-btn" onclick="toggleCorners()">切换收圆</button>
+      <button class="ctrl-btn" onclick="toggleStatusBar()">隐藏状态栏</button>
+    </div>
+    <div class="ctrl-row" style="margin-top:4px">
+      <button class="ctrl-btn" onclick="toggleKeypad()">显示/隐藏键盘</button>
+      <button class="ctrl-btn" onclick="openSettings()">打开设置页</button>
+    </div>
+  </div>
+
+  <div class="ctrl">
+    <label>圆角半径 <span id="rVal">22px</span></label>
+    <input type="range" min="12" max="28" value="22" oninput="document.documentElement.style.setProperty('--radius',this.value+'px');document.getElementById('rVal').textContent=this.value+'px';state.radius=+this.value"/>
+  </div>
+
+  <div class="ctrl">
+    <label>玻璃模糊 <span id="bVal">44px</span></label>
+    <input type="range" min="0" max="60" value="44" oninput="document.documentElement.style.setProperty('--blur',this.value+'px');document.getElementById('bVal').textContent=this.value+'px';state.blur=+this.value"/>
+  </div>
+
+  <div class="note-box">
+    <b>v2 新增「边画边导」闭环：</b><br>
+    1. <b>● 边画边导</b>：新画图元自动打标 <code>bornAtBeat</code>，顶部实时提示「录制第 N 镜」。<br>
+    2. 点 <b>＋ 新镜</b>（快捷键 <code>Shift+Enter</code>）立即拍下下一镜并保留草图上下文；点 <b>仅本镜</b> 自动写入 <code>autoDismissNext</code>。<br>
+    3. 代数每行右侧带 <b>镜N / 继承 / 仅本镜</b> 徽章，点击即可跨镜调整（<code>shiftItemBeat</code>）。<br>
+    4. 点 <b>▶ 演播</b>（<code>F5</code>）收起录制条进入 Keynote 演播态；拖动自动弹出 <b>↺ 复原本镜</b>。
+  </div>
+
+  <button class="copy-json" onclick="copyConfig()">复制当前审核配置 JSON</button>
+</div>
+
+<script>
+const state={theme:'light',mode:'2d',directorMode:'author',drawLayer:'formal',onlyThisBeat:false,beat:1,beatCount:3,deriv:1,cornersCollapsed:false,hideStatusBar:false,keypad:true,radius:22,blur:44};
+let drawnSeq=0;
+function setDirectorMode(dm){
+  state.directorMode=dm;
+  ['off','author','present'].forEach(k=>{
+    const el=document.getElementById('dm'+k[0].toUpperCase()+k.slice(1));
+    if(el)el.classList.toggle('on',k===dm);
+  });
+  directorPill.style.display=dm==='off'?'none':'flex';
+  authorStrip.classList.toggle('show',dm==='author'&&state.mode==='2d');
+  captureBeatBtn.style.display=dm==='author'?'inline-flex':'none';
+  presentToggleBtn.textContent=dm==='present'?'✎ 返回录制':'▶ 演播';
+  presentToggleBtn.className=dm==='present'?'beat-act edit':'beat-act play';
+  if(dm==='author'){
+    brandSub.textContent='● 录制第 '+(state.beat+1)+' 镜 · 自动入镜';
+    restorePill.classList.remove('show');
+  }else if(dm==='present'){
+    brandSub.textContent='演播中 · 第 '+(state.beat+1)+' / '+state.beatCount+' 镜';
+  }else{
+    brandSub.textContent='正式层 · 精确值';
+  }
+  setBeat(state.beat);
+}
+function toggleDirectorPresent(){setDirectorMode(state.directorMode==='present'?'author':'present')}
+function setDrawLayer(l){
+  state.drawLayer=l;
+  tagFormal.classList.toggle('on',l==='formal');
+  tagSketch.classList.toggle('on',l==='sketch');
+}
+function toggleOnlyThisBeat(){
+  state.onlyThisBeat=!state.onlyThisBeat;
+  onlyBeatBtn.classList.toggle('on',state.onlyThisBeat);
+}
+function captureNewBeat(){
+  state.beatCount++;
+  state.beat=state.beatCount-1;
+  renderDots();
+  setBeat(state.beat);
+}
+function simulateDraw(){
+  drawnSeq++;
+  const nm=state.drawLayer==='sketch'?'aux'+drawnSeq:'s'+drawnSeq;
+  const tag=state.onlyThisBeat?('仅镜 '+(state.beat+1)):('镜 '+(state.beat+1));
+  const cls=state.onlyThisBeat?'beat-badge only':'beat-badge';
+  const col=state.drawLayer==='sketch'?'#94A3B8':'#007AFF';
+  const row=document.createElement('div');
+  row.className='alg-row';
+  row.innerHTML='<span class="dot" style="background:'+col+'"></span><div class="txt"><b>'+nm+' · '+(state.drawLayer==='sketch'?'辅助构造':'正式线段')+'</b><div class="sub"><span>自动归入第 '+(state.beat+1)+' 镜</span></div></div><button class="'+cls+'" onclick="cycleObjBeat(this)">'+tag+'</button>';
+  drawnRows.appendChild(row);
+}
+function cycleObjBeat(btn){
+  const t=btn.textContent;
+  if(t.startsWith('仅'))btn.outerHTML='<button class="beat-badge" onclick="cycleObjBeat(this)">镜 1</button>';
+  else if(t.includes('1'))btn.textContent='镜 2';
+  else if(t.includes('2'))btn.textContent='镜 3';
+  else btn.outerHTML='<button class="beat-badge only" onclick="cycleObjBeat(this)">仅镜 '+(state.beat+1)+'</button>';
+}
+function renderDots(){
+  beatDots.innerHTML='';
+  for(let i=0;i<Math.min(state.beatCount,6);i++){
+    const el=document.createElement('i');
+    if(i===state.beat)el.className='on';
+    beatDots.appendChild(el);
+  }
+}
+function setTheme(t){
+  state.theme=t;document.body.dataset.theme=t;
+  btnLight.classList.toggle('on',t==='light');btnDark.classList.toggle('on',t==='dark');
+}
+function setMode(m){
+  state.mode=m;
+  lab3d.classList.toggle('active',m==='3d');
+  labDyn.classList.toggle('active',m==='dyn');
+  authorStrip.classList.toggle('show',state.directorMode==='author'&&m==='2d');
+  document.querySelectorAll('#modeSwitcher button').forEach(b=>b.classList.toggle('on',b.dataset.mode===m));
+  ['2d','3d','dyn'].forEach(k=>document.getElementById('m'+k).classList.toggle('on',k===m));
+  if(m==='3d')brandSub.textContent='3D 消隐与展开';
+  else if(m==='dyn')brandSub.textContent='自由表达式扫频';
+  else if(state.directorMode==='author')brandSub.textContent='● 录制第 '+(state.beat+1)+' 镜 · 自动入镜';
+  else brandSub.textContent='正式层 · 精确值';
+}
+document.querySelectorAll('#modeSwitcher button').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
+document.querySelectorAll('#tabSeg button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('#tabSeg button').forEach(x=>x.classList.toggle('on',x===b));
+  ['alg','tools','layers'].forEach(k=>document.getElementById('tab-'+k).style.display=k===b.dataset.tab?'block':'none');
+});
+function setBeat(b){
+  state.beat=Math.max(0,Math.min(state.beatCount-1,b));
+  const baseTitles=['纯净底图','锚点继承出生','双视口联动'];
+  const baseSubs=['底图三角形 ABC：晋升锚点 M/P 尚未出生','正式线段 MP 出生，草图锚点 M/P 自动继承','自动开双视口、还原 t=0.62 与 k=0.5'];
+  const tName=baseTitles[state.beat]||('自由创作 · 第 '+(state.beat+1)+' 步');
+  const sName=baseSubs[state.beat]||'新画图元自动归入本镜，点「▶ 演播」预览';
+  const dot=state.directorMode==='author'?'<span class="rec-dot"></span>':'';
+  beatTitle.innerHTML=dot+(state.beat+1)+' / '+state.beatCount+' · 第 '+(state.beat+1)+' 步 · '+tName;
+  beatSub.textContent=sName;
+  if(state.directorMode==='author'&&state.mode==='2d')brandSub.textContent='● 录制第 '+(state.beat+1)+' 镜 · 自动入镜';
+  if(state.directorMode==='present'&&state.mode==='2d')brandSub.textContent='演播中 · 第 '+(state.beat+1)+' / '+state.beatCount+' 镜';
+  renderDots();
+  mpGroup.style.display=state.beat>=1?'inline':'none';
+  curvePath.style.display=state.beat>=2?'inline':'none';
+  triGroup.style.opacity=state.beat===0?'1':'0.38';
+  segMP.setAttribute('opacity',state.beat>=2?'0.40':'1');
+  pf1.style.display=state.beat>=1?'flex':'none';
+  pf2.style.display=state.beat>=2?'flex':'none';
+  pf1Val.textContent=state.beat>=2?'= 2.683 L':'= 3.061 L';
+  setDeriv(state.beat>=2?(state.deriv||1):0);
+}
+function stepBeat(d){setBeat(state.beat+d)}
+function setDeriv(ord){
+  state.deriv=ord;
+  derivPane.classList.toggle('show',ord>0);
+  if(ord===0)return;
+  const is2=ord>=2;
+  const col=is2?'var(--emerald)':'var(--violet)';
+  const cls=is2?'pill-tag e':'pill-tag v';
+  derivCurveTag.className=cls;derivOrderBtn.className=cls;
+  derivCurveTag.textContent=is2?'f1″(x)':'f1′(x)';
+  derivOrderBtn.textContent=is2?'f″':'f′';
+  derivSym.textContent=is2?'= 1 / 2':'= 8x / 16';
+  derivSym.style.color=col;
+  derivReadout.textContent=is2?'滑动查看 f″(x)':'滑动查看 f′(x)';
+  derivLine.setAttribute('stroke',col);
+  if(is2){derivLine.setAttribute('x1',0);derivLine.setAttribute('y1',66);derivLine.setAttribute('x2',800);derivLine.setAttribute('y2',66);}
+  else{derivLine.setAttribute('x1',150);derivLine.setAttribute('y1',148);derivLine.setAttribute('x2',650);derivLine.setAttribute('y2',18);}
+}
+function cycleDerivOrder(){setDeriv(state.deriv>=2?1:2)}
+function toggleCorners(){
+  state.cornersCollapsed=!state.cornersCollapsed;
+  topLeft.classList.toggle('collapsed',state.cornersCollapsed);
+  vpPill.classList.toggle('collapsed',state.cornersCollapsed);
+}
+function toggleStatusBar(){
+  state.hideStatusBar=!state.hideStatusBar;
+  statusBar.classList.toggle('hidden',state.hideStatusBar);
+  swStatus.classList.toggle('on',state.hideStatusBar);
+  document.documentElement.style.setProperty('--top-pad',state.hideStatusBar?'12px':'32px');
+  document.documentElement.style.setProperty('--insp-top',state.hideStatusBar?'8px':'26px');
+}
+function toggleSidebar(){
+  inspector.classList.toggle('hidden');
+  dockToggle.classList.toggle('on',!inspector.classList.contains('hidden'));
+}
+function toggleKeypad(){state.keypad=!state.keypad;keypad.classList.toggle('hidden',!state.keypad)}
+function openSettings(){settingsModal.classList.add('open')}
+function closeSettings(){settingsModal.classList.remove('open')}
+function hideRestore(){restorePill.classList.remove('show')}
+function copyConfig(){
+  navigator.clipboard?.writeText(JSON.stringify(state,null,2));
+  const b=document.querySelector('.copy-json');b.textContent='✓ 已复制 JSON 配置';
+  setTimeout(()=>b.textContent='复制当前审核配置 JSON',1600);
+}
+setDirectorMode('author');
+</script>
+</body>
+</html>

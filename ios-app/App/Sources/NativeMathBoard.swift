@@ -18,6 +18,7 @@ import UniformTypeIdentifiers
     let titleLabel = UILabel()
     let eqLabel = UILabel()
     let textStack = UIStackView()
+    let beatBadge = SFDesignTokens.button()
     let kebabButton = SFDesignTokens.button()
     var onToggleVisibility: (() -> Void)?
 
@@ -41,6 +42,16 @@ import UniformTypeIdentifiers
       textStack.addArrangedSubview(titleLabel)
       textStack.addArrangedSubview(eqLabel)
 
+      beatBadge.showsMenuAsPrimaryAction = true
+      beatBadge.isHidden = true
+      beatBadge.translatesAutoresizingMaskIntoConstraints = false
+      beatBadge.setContentHuggingPriority(.required, for: .horizontal)
+      beatBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+      var badgeCfg = UIButton.Configuration.plain()
+      badgeCfg.contentInsets = NSDirectionalEdgeInsets(top: 2.5, leading: 6, bottom: 2.5, trailing: 6)
+      badgeCfg.background.cornerRadius = 6
+      beatBadge.configuration = badgeCfg
+
       kebabButton.setImage(
         UIImage(systemName: "ellipsis", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)),
         for: .normal)
@@ -51,6 +62,7 @@ import UniformTypeIdentifiers
       contentView.addSubview(dotButton)
       contentView.addSubview(gutterLine)
       contentView.addSubview(textStack)
+      contentView.addSubview(beatBadge)
       contentView.addSubview(kebabButton)
       NSLayoutConstraint.activate([
         dotButton.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
@@ -61,8 +73,10 @@ import UniformTypeIdentifiers
         kebabButton.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
         kebabButton.widthAnchor.constraint(equalToConstant: 30),
         kebabButton.heightAnchor.constraint(equalToConstant: 36),
+        beatBadge.trailingAnchor.constraint(equalTo: kebabButton.leadingAnchor, constant: -2),
+        beatBadge.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
         textStack.leadingAnchor.constraint(equalTo: dotButton.trailingAnchor, constant: 6),
-        textStack.trailingAnchor.constraint(equalTo: kebabButton.leadingAnchor, constant: -4),
+        textStack.trailingAnchor.constraint(lessThanOrEqualTo: beatBadge.leadingAnchor, constant: -4),
         textStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
       ])
     }
@@ -240,10 +254,12 @@ import UniformTypeIdentifiers
     private var angleDeg = false
     private var canUndo = false
     private var canRedo = false
-    // m10: sketch/construction layer & director mode
+    // m10: sketch/construction layer & director mode (off | author | present)
     private var drawLayer = "formal"
     private var constructionVis = "visible"
     private var directorEnabled = false
+    private var directorMode = "off" // "off" | "author" | "present"
+    private var onlyThisBeat = false
     private var directorAutoDimming = true
     private var directorDirty = false
     private var directorBeat = 0
@@ -251,6 +267,20 @@ import UniformTypeIdentifiers
     private var pinnedFormulas: [[String: Any]] = []
     private var pinnedFormulaViews: [String: UIView] = [:]
     private let restoreBeatPill = SFDesignTokens.button()
+
+    // UI v2: Unified Top-Center Workspace Mode Switcher (2D | 3D | 自由表达式)
+    private var workspaceMode = "2d" // "2d" | "3d" | "dyn"
+    private let modeSwitcher = UIStackView()
+    private var modeButtons: [(String, UIButton)] = []
+    private var embeddedLabVC: UIViewController?
+
+    // UI v2: Live Author-While-Drawing (边画边导) quick strip
+    private let authorStrip = UIStackView()
+    private let authorFormalBtn = SFDesignTokens.button()
+    private let authorSketchBtn = SFDesignTokens.button()
+    private let authorOnlyBtn = SFDesignTokens.button()
+    private let directorCaptureBtn = SFDesignTokens.button()
+    private let directorModeToggleBtn = SFDesignTokens.button()
     // m11: exact symbolic values & synchronized derivative dual viewport
     private var exactLabels = false
     private var dualView = false
@@ -537,11 +567,22 @@ import UniformTypeIdentifiers
         ]))
       }
       out.append(title)
-      let sub = drawLayer == "construction" ? "草图构造层" : "正式层"
-      let extra = exactLabels ? " · 精确值" : ""
-      out.append(NSAttributedString(string: "\n\(sub)\(extra)", attributes: [
+      let sub: String
+      if workspaceMode == "3d" {
+        sub = "3D 消隐与展开"
+      } else if workspaceMode == "dyn" {
+        sub = "自由表达式扫频"
+      } else if directorMode == "author" {
+        sub = "● 录制 · 第 \(directorBeat + 1) 镜"
+      } else if directorMode == "present" {
+        sub = "演播中 · \(directorBeat + 1) / \(max(1, directorBeats.count))"
+      } else {
+        let base = drawLayer == "construction" ? "草图构造层" : "正式层"
+        sub = exactLabels ? "\(base) · 精确值" : base
+      }
+      out.append(NSAttributedString(string: "\n\(sub)", attributes: [
         .font: UIFont.systemFont(ofSize: 9.5, weight: .medium),
-        .foregroundColor: ink3,
+        .foregroundColor: directorMode == "author" && workspaceMode == "2d" ? UIColor.systemRed : ink3,
       ]))
       return out
     }
@@ -572,7 +613,7 @@ import UniformTypeIdentifiers
       view.tintColor = accent
       plot.paperTheme = paperTheme
 
-      for p in [topLeft, topRight, foot, directorBar, quickDock] {
+      for p in [topLeft, topRight, foot, directorBar, quickDock, modeSwitcher, authorStrip] {
         updateGlassBackdrop(for: p)
         p.layer.borderColor = hairline.cgColor
         p.layer.borderWidth = hairlineWidth
@@ -691,48 +732,79 @@ import UniformTypeIdentifiers
     }
 
     func present3DLab() {
-      guard presentedViewController == nil else { return }
-      let vc = SM3DSheetViewController { [weak self] payload in
-        self?.exec(payload)
-      }
-      present(vc, animated: true)
+      setWorkspaceMode("3d")
     }
 
     func presentDynLab() {
-      guard presentedViewController == nil else { return }
-      var drivers: [SMDynLabViewController.DriverOption] = []
-      var tokens: [SMDynLabViewController.TokenOption] = []
-      for n in nodesState {
-        guard let idx = n["index"] as? Int else { continue }
-        let kind = n["type"] as? String ?? ""
-        let rawName = (n["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = rawName.isEmpty ? "n\(idx)" : rawName
-        if kind == "onObject" || kind == "curvePoint" || (n["isDriver"] as? Bool == true) {
-          drivers.append(.init(index: idx, name: name))
+      setWorkspaceMode("dyn")
+    }
+
+    func setWorkspaceMode(_ mode: String) {
+      let target = (mode == "3d" || mode == "dyn") ? mode : "2d"
+      guard workspaceMode != target || (target != "2d" && embeddedLabVC == nil) else { return }
+      workspaceMode = target
+      if let old = embeddedLabVC {
+        old.willMove(toParent: nil)
+        old.view.removeFromSuperview()
+        old.removeFromParent()
+        embeddedLabVC = nil
+      }
+      if target == "3d" {
+        let vc = SM3DSheetViewController { [weak self] payload in self?.exec(payload) }
+        vc.embedded = true
+        addChild(vc)
+        view.insertSubview(vc.view, belowSubview: topLeft)
+        vc.didMove(toParent: self)
+        embeddedLabVC = vc
+      } else if target == "dyn" {
+        var drivers: [SMDynLabViewController.DriverOption] = []
+        var tokens: [SMDynLabViewController.TokenOption] = []
+        for n in nodesState {
+          guard let idx = n["index"] as? Int else { continue }
+          let kind = n["type"] as? String ?? ""
+          let rawName = (n["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          let name = rawName.isEmpty ? "n\(idx)" : rawName
+          if kind == "onObject" || kind == "glider" || kind == "curvePoint" || (n["isDriver"] as? Bool == true) {
+            drivers.append(.init(index: idx, name: name))
+          }
+          if let m = n["metric"] as? Double, m.isFinite {
+            let dim: String
+            if kind == "angle" { dim = "angle" }
+            else if kind.contains("area") || kind == "polygon" || kind == "circle" { dim = "area" }
+            else if kind == "segment" || kind == "distance" || kind == "arrow" || kind == "arc" { dim = "length" }
+            else { dim = "scalar" }
+            tokens.append(.init(nodeIndex: idx, name: name, dim: dim, value: m))
+          }
         }
-        if let m = n["metric"] as? Double, m.isFinite {
-          let dim: String
-          if kind == "angle" { dim = "angle" }
-          else if kind.contains("area") || kind == "polygon" || kind == "circle" { dim = "area" }
-          else if kind == "segment" || kind == "distance" || kind == "arrow" || kind == "arc" { dim = "length" }
-          else { dim = "scalar" }
-          tokens.append(.init(nodeIndex: idx, name: name, dim: dim, value: m))
+        let vc = SMDynLabViewController(
+          drivers: drivers,
+          tokens: tokens,
+          paramNames: parameters.map(\.name),
+          paramVals: parameters.map(\.value)
+        ) { [weak self] payload in self?.exec(payload) }
+        vc.embedded = true
+        vc.onPinned = { [weak self] in self?.updateMenu() }
+        addChild(vc)
+        view.insertSubview(vc.view, belowSubview: topLeft)
+        vc.didMove(toParent: self)
+        embeddedLabVC = vc
+      }
+      refreshModeSwitcher()
+      view.setNeedsLayout()
+    }
+
+    private func refreshModeSwitcher() {
+      for (id, btn) in modeButtons {
+        let on = (id == workspaceMode)
+        var cfg = btn.configuration ?? UIButton.Configuration.plain()
+        cfg.baseForegroundColor = on ? ink : ink2
+        cfg.background.backgroundColor = on ? cardBg : .clear
+        cfg.background.cornerRadius = 15
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+          var o = $0; o.font = .systemFont(ofSize: 12, weight: on ? .semibold : .medium); return o
         }
+        btn.configuration = cfg
       }
-      let pNames = parameters.map(\.name)
-      let pVals = parameters.map(\.value)
-      let vc = SMDynLabViewController(
-        drivers: drivers,
-        tokens: tokens,
-        paramNames: pNames,
-        paramVals: pVals
-      ) { [weak self] payload in
-        self?.exec(payload)
-      }
-      vc.onPinned = { [weak self] in
-        self?.updateMenu()
-      }
-      present(vc, animated: true)
     }
 
     // MARK: - Lifecycle
@@ -933,10 +1005,102 @@ import UniformTypeIdentifiers
         guard let self, self.exec(["action": "director_set", "enabled": false]) != nil else { return }
         self.updateMenu(); self.plot.refresh()
       }, for: .touchUpInside)
-      for v in [directorPrevBtn, directorTextStack, directorDotsStack, directorNextBtn, directorCloseBtn] {
+      var capCfg = UIButton.Configuration.plain()
+      capCfg.title = "＋ 新镜"
+      capCfg.baseForegroundColor = .white
+      capCfg.background.backgroundColor = SFDesignTokens.primaryFill
+      capCfg.background.cornerRadius = 12
+      capCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 9, bottom: 5, trailing: 9)
+      capCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+        var o = $0; o.font = .systemFont(ofSize: 11, weight: .semibold); return o
+      }
+      directorCaptureBtn.configuration = capCfg
+      directorCaptureBtn.accessibilityIdentifier = "director.captureNext"
+      directorCaptureBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "director_capture_next"]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+        self.setHint("已拍下新镜 · 新绘制图元自动入镜")
+      }, for: .touchUpInside)
+
+      var toggleCfg = UIButton.Configuration.plain()
+      toggleCfg.title = "▶ 演播"
+      toggleCfg.background.cornerRadius = 12
+      toggleCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 9, bottom: 5, trailing: 9)
+      toggleCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+        var o = $0; o.font = .systemFont(ofSize: 11, weight: .semibold); return o
+      }
+      directorModeToggleBtn.configuration = toggleCfg
+      directorModeToggleBtn.accessibilityIdentifier = "director.toggleMode"
+      directorModeToggleBtn.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        let next = self.directorMode == "present" ? "author" : "present"
+        guard self.exec(["action": "director_set_mode", "mode": next]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .touchUpInside)
+
+      for v in [directorPrevBtn, directorTextStack, directorDotsStack, directorNextBtn, directorCaptureBtn, directorModeToggleBtn, directorCloseBtn] {
         directorBar.addArrangedSubview(v)
       }
       view.addSubview(directorBar)
+
+      // UI v2: Floating Author-While-Drawing (边画边导) Quick Strip
+      makePill(authorStrip)
+      authorStrip.spacing = 4
+      authorStrip.alignment = .center
+      authorStrip.isHidden = true
+      let aLbl = UILabel()
+      aLbl.text = "入镜:"
+      aLbl.font = .systemFont(ofSize: 10.5, weight: .semibold)
+      aLbl.textColor = ink3
+      func configureAuthorChip(_ btn: UIButton, title: String) {
+        var c = UIButton.Configuration.plain()
+        c.title = title
+        c.background.cornerRadius = 11
+        c.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
+        c.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+          var o = $0; o.font = .systemFont(ofSize: 11, weight: .semibold); return o
+        }
+        btn.configuration = c
+      }
+      configureAuthorChip(authorFormalBtn, title: "正式")
+      authorFormalBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "set_draw_layer", "layer": "formal"]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .touchUpInside)
+      configureAuthorChip(authorSketchBtn, title: "草图")
+      authorSketchBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "set_draw_layer", "layer": "construction"]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .touchUpInside)
+      configureAuthorChip(authorOnlyBtn, title: "仅本镜")
+      authorOnlyBtn.accessibilityIdentifier = "director.onlyThisBeat"
+      authorOnlyBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "director_set_only_this_beat", "enabled": !self.onlyThisBeat]) != nil else { return }
+        self.updateMenu()
+      }, for: .touchUpInside)
+      for v in [aLbl, authorFormalBtn, authorSketchBtn, hudSep(), authorOnlyBtn] {
+        authorStrip.addArrangedSubview(v)
+      }
+
+      // UI v2: Unified Top-Center Workspace Mode Switcher Pill (2D | 3D | 自由表达式)
+      makePill(modeSwitcher)
+      modeSwitcher.spacing = 2
+      modeSwitcher.alignment = .center
+      modeSwitcher.layoutMargins = UIEdgeInsets(top: 3, left: 3, bottom: 3, right: 3)
+      modeButtons.removeAll()
+      for (id, title) in [("2d", "2D 画板"), ("3d", "3D 立体"), ("dyn", "自由表达式")] {
+        var mCfg = UIButton.Configuration.plain()
+        mCfg.title = title
+        mCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 11, bottom: 5, trailing: 11)
+        mCfg.background.cornerRadius = 15
+        let mb = SFDesignTokens.button(configuration: mCfg, primaryAction: UIAction { [weak self] _ in
+          self?.setWorkspaceMode(id)
+        })
+        mb.accessibilityIdentifier = "mode.\(id)"
+        modeSwitcher.addArrangedSubview(mb)
+        modeButtons.append((id, mb))
+      }
+      refreshModeSwitcher()
 
       // m14: Floating Restore-Beat Pill (appears when live dragging/editing during presentation!)
       restoreBeatPill.setTitle("↺ 复原本镜", for: .normal)
@@ -2265,8 +2429,37 @@ import UniformTypeIdentifiers
       topRight.frame = CGRect(x: canvas.maxX - rightW - 12, y: canvas.minY + topPad, width: rightW, height: 44)
       mark(toggleDockBtn, !collapsed)
 
+      let is2D = (workspaceMode == "2d")
+      if let labView = embeddedLabVC?.view {
+        labView.frame = canvas
+        view.bringSubviewToFront(topLeft)
+        view.bringSubviewToFront(modeSwitcher)
+        view.bringSubviewToFront(topRight)
+      }
+
+      // Top-Center Unified Mode Switcher Pill (2D | 3D | 自由表达式)
+      let showSmart = is2D && !focusMode && selectedKey != nil && !(compact && !collapsed)
+      let showModeSwitcher = !focusMode && !showSmart
+      modeSwitcher.isHidden = !showModeSwitcher
+      if showModeSwitcher {
+        let mw = min(264, min(canvas.width - 24, max(180, modeSwitcher.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)))
+        let gapMin = topLeft.frame.maxX + 10
+        let gapMax = topRight.frame.minX - 10
+        if gapMax - gapMin >= mw {
+          modeSwitcher.frame = CGRect(x: (gapMin + gapMax - mw) / 2, y: canvas.minY + topPad + 2, width: mw, height: 40)
+        } else {
+          modeSwitcher.frame = CGRect(x: canvas.midX - mw / 2, y: canvas.minY + topPad + 52, width: mw, height: 40)
+        }
+      }
+      if let labVC = embeddedLabVC {
+        let chromeBottom = showModeSwitcher ? max(topLeft.frame.maxY, modeSwitcher.frame.maxY) : topLeft.frame.maxY
+        let targetTop = max(0, chromeBottom - canvas.minY - view.safeAreaInsets.top + 6)
+        if abs(labVC.additionalSafeAreaInsets.top - targetTop) > 0.5 {
+          labVC.additionalSafeAreaInsets.top = targetTop
+        }
+      }
+
       // Context smartBar capsule (center strictly inside top gap so it never overlaps topRight)
-      let showSmart = !focusMode && selectedKey != nil && !(compact && !collapsed)
       smartScroll.isHidden = !showSmart
       if showSmart {
         let contentW = max(120, smartBar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
@@ -2283,7 +2476,7 @@ import UniformTypeIdentifiers
       }
 
       // Bottom-Left Auto-Collapsing Viewport Pill / 44×44 Glass Circle (Sampi §5.1)
-      let hideHud = focusMode || (compact && !collapsed)
+      let hideHud = !is2D || focusMode || (compact && !collapsed)
       foot.isHidden = hideHud
       for v in vpExpandedViews { v.isHidden = vpCollapsed }
       vpExpandBtn.isHidden = !vpCollapsed
@@ -2318,16 +2511,23 @@ import UniformTypeIdentifiers
         directorBar.frame = CGRect(x: canvas.midX - dw / 2, y: dy, width: dw, height: 44)
       }
 
-      // m14: Restore-Beat Pill positioned neatly above directorBar when beat is dirty
-      let showRestore = showDirector && directorDirty
+      // m14: Restore-Beat Pill (Present) / Author Strip (Author-While-Drawing) above directorBar
+      let showRestore = showDirector && directorMode == "present" && directorDirty
       restoreBeatPill.isHidden = !showRestore
       if showRestore {
         let rw: CGFloat = 104
         restoreBeatPill.frame = CGRect(x: canvas.midX - rw / 2, y: directorBar.frame.minY - 40, width: rw, height: 34)
       }
+      let showAuthor = showDirector && directorMode == "author"
+      authorStrip.isHidden = !showAuthor
+      if showAuthor {
+        let aw = min(max(220, authorStrip.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width), canvas.width - 24)
+        authorStrip.frame = CGRect(x: canvas.midX - aw / 2, y: directorBar.frame.minY - 42, width: aw, height: 34)
+      }
 
-      // m14: Sync frameless pinned formulas visibility & placement on canvas
-      syncPinnedFormulaViews(in: plotCanvas, hide: focusMode || (compact && !collapsed))
+      // m14: Sync frameless pinned formulas visibility & placement on canvas (shift below row-2 modeSwitcher in portrait)
+      let pinnedMinTopY = max(topLeft.frame.maxY, modeSwitcher.isHidden ? 0 : modeSwitcher.frame.maxY) + 12
+      syncPinnedFormulaViews(in: plotCanvas, hide: !is2D || focusMode || (compact && !collapsed), minTopY: pinnedMinTopY)
 
       // Dark toolStatusBar only during active construction / playback
       let showStatus = !hideHud && shouldShowStatusBar()
@@ -2335,7 +2535,7 @@ import UniformTypeIdentifiers
       if showStatus {
         let fitW = statusBar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width
         let sw = min(max(180, fitW), canvas.width - 24)
-        let anchorTop = showDirector ? directorBar.frame.minY : foot.frame.minY
+        let anchorTop = showAuthor ? authorStrip.frame.minY : (showRestore ? restoreBeatPill.frame.minY : (showDirector ? directorBar.frame.minY : foot.frame.minY))
         statusBar.frame = CGRect(x: canvas.midX - sw / 2, y: anchorTop - 44, width: sw, height: 36)
       }
     }
@@ -2517,8 +2717,17 @@ import UniformTypeIdentifiers
         self.updateMenu(); self.plot.refresh()
       })
 
-      layersStack.addArrangedSubview(hairlineView())
-      layersStack.addArrangedSubview(sectionLabel("导演模式分步脚本"))
+      layersStack.addArrangedSubview(sectionLabel("导演模式（边画边导 / 演播）"))
+      let modeSeg = UISegmentedControl(items: ["关闭", "● 边画边导", "▶ 演播"])
+      modeSeg.selectedSegmentIndex = directorMode == "author" ? 1 : (directorMode == "present" ? 2 : 0)
+      modeSeg.accessibilityIdentifier = "layers.directorMode"
+      modeSeg.addAction(UIAction { [weak self, weak modeSeg] _ in
+        guard let self, let modeSeg else { return }
+        let m = ["off", "author", "present"][max(0, modeSeg.selectedSegmentIndex)]
+        guard self.exec(["action": "director_set_mode", "mode": m]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .valueChanged)
+      layersStack.addArrangedSubview(modeSeg)
       layersStack.addArrangedSubview(switchRow(title: "自动淡化历史步骤", isOn: directorAutoDimming) { [weak self] on in
         guard let self, self.exec(["action": "director_set", "autoDimming": on]) != nil else { return }
         self.updateMenu(); self.plot.refresh()
@@ -3096,7 +3305,10 @@ import UniformTypeIdentifiers
       syncDerivSurface()
     }
 
-    private func syncPinnedFormulaViews(in canvasRect: CGRect, hide: Bool) {
+    private func syncPinnedFormulaViews(in canvasRect: CGRect, hide: Bool, minTopY: CGFloat = 0) {
+      let topFloor = max(canvasRect.minY + 64, minTopY)
+      let minRawY = pinnedFormulas.compactMap { $0["y"] as? Double }.min().map { canvasRect.minY + CGFloat($0) } ?? topFloor
+      let topShift = max(0, topFloor - minRawY)
       let visibleIds: Set<String>? = {
         guard directorEnabled, directorBeats.indices.contains(directorBeat) else { return nil }
         if let arr = directorBeats[directorBeat]["pinnedFormulaIds"] as? [String] {
@@ -3224,7 +3436,7 @@ import UniformTypeIdentifiers
         let fit = card.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
         card.frame = CGRect(
           x: max(canvasRect.minX + 8, min(canvasRect.maxX - fit.width - 8, canvasRect.minX + x)),
-          y: max(canvasRect.minY + 64, min(canvasRect.maxY - fit.height - 64, canvasRect.minY + y)),
+          y: max(topFloor, min(canvasRect.maxY - fit.height - 64, canvasRect.minY + y + topShift)),
           width: fit.width,
           height: fit.height)
       }
@@ -3249,14 +3461,55 @@ import UniformTypeIdentifiers
     private func updateDirectorBar() {
       guard directorEnabled, !directorBeats.isEmpty else {
         directorBar.isHidden = true
+        authorStrip.isHidden = true
         return
       }
       let idx = min(max(0, directorBeat), directorBeats.count - 1)
       let beat = directorBeats[idx]
       let title = beat["title"] as? String ?? "第 \(idx + 1) 步"
       let callout = beat["callout"] as? String ?? ""
-      directorTitleLabel.text = "\(idx + 1) / \(directorBeats.count) · \(title)"
-      directorSubLabel.text = callout.isEmpty ? (directorAutoDimming ? "自动淡化历史步骤" : "演示中") : callout
+      let isAuthor = (directorMode == "author")
+      let prefix = isAuthor ? "● " : ""
+      let tAttr = NSMutableAttributedString(string: prefix, attributes: [
+        .foregroundColor: UIColor.systemRed,
+        .font: UIFont.systemFont(ofSize: 11, weight: .bold),
+      ])
+      tAttr.append(NSAttributedString(string: "\(idx + 1) / \(directorBeats.count) · \(title)", attributes: [
+        .foregroundColor: ink,
+        .font: UIFont.systemFont(ofSize: 12, weight: .semibold),
+      ]))
+      directorTitleLabel.attributedText = tAttr
+      directorSubLabel.text = isAuthor
+        ? (onlyThisBeat ? "新绘制自动仅本镜显示" : "新绘制图元自动归入本镜")
+        : (callout.isEmpty ? (directorAutoDimming ? "自动淡化历史步骤" : "演示中") : callout)
+
+      directorCaptureBtn.isHidden = !isAuthor
+      let em = isDarkTheme ? UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1) : UIColor(red: 0.02, green: 0.59, blue: 0.41, alpha: 1)
+      if var tCfg = directorModeToggleBtn.configuration {
+        tCfg.title = isAuthor ? "▶ 演播" : "✎ 录制"
+        tCfg.baseForegroundColor = isAuthor ? em : accent
+        tCfg.background.backgroundColor = isAuthor ? em.withAlphaComponent(0.14) : accentSoft
+        directorModeToggleBtn.configuration = tCfg
+      }
+
+      let isConstr = (drawLayer == "construction")
+      if var fCfg = authorFormalBtn.configuration {
+        fCfg.baseForegroundColor = !isConstr ? accent : ink2
+        fCfg.background.backgroundColor = !isConstr ? accentSoft : .clear
+        authorFormalBtn.configuration = fCfg
+      }
+      if var sCfg = authorSketchBtn.configuration {
+        sCfg.baseForegroundColor = isConstr ? accent : ink2
+        sCfg.background.backgroundColor = isConstr ? accentSoft : .clear
+        authorSketchBtn.configuration = sCfg
+      }
+      let amber = isDarkTheme ? UIColor(red: 0.98, green: 0.75, blue: 0.14, alpha: 1) : UIColor(red: 0.71, green: 0.33, blue: 0.04, alpha: 1)
+      if var oCfg = authorOnlyBtn.configuration {
+        oCfg.baseForegroundColor = onlyThisBeat ? amber : ink2
+        oCfg.background.backgroundColor = onlyThisBeat ? amber.withAlphaComponent(0.18) : .clear
+        authorOnlyBtn.configuration = oCfg
+      }
+
       directorDotsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
       for i in 0..<min(directorBeats.count, 6) {
         let dot = UIView()
@@ -3410,6 +3663,8 @@ import UniformTypeIdentifiers
       continuityTracking = st["continuityTracking"] as? Bool ?? true
       if let dir = st["director"] as? [String: Any] {
         directorEnabled = dir["enabled"] as? Bool ?? false
+        directorMode = dir["mode"] as? String ?? (directorEnabled ? "present" : "off")
+        onlyThisBeat = dir["onlyThisBeat"] as? Bool ?? false
         directorAutoDimming = dir["autoDimming"] as? Bool ?? true
         directorDirty = dir["dirty"] as? Bool ?? false
         directorBeat = dir["beat"] as? Int ?? 0
@@ -3948,6 +4203,55 @@ import UniformTypeIdentifiers
         self?.deleteWithGuard(key)
       })
       cell.kebabButton.menu = UIMenu(children: menuItems)
+
+      // UI v2: Algebra row birth-beat badge (click to shift beat or toggle 仅本镜!)
+      if directorMode != "off" && !directorBeats.isEmpty {
+        let itemDict = isCurve ? curvesState[path.row] : nodesState[path.row - curvesState.count]
+        let born = itemDict["bornBeat"] as? Int ?? -1
+        let isOnly = itemDict["onlyCurrentBeat"] as? Bool ?? false
+        let isConstr = (itemDict["layer"] as? String) == "construction"
+        let refCount = itemDict["formalRefCount"] as? Int ?? 0
+        var bCfg = cell.beatBadge.configuration ?? UIButton.Configuration.plain()
+        bCfg.contentInsets = NSDirectionalEdgeInsets(top: 2.5, leading: 6, bottom: 2.5, trailing: 6)
+        bCfg.background.cornerRadius = 6
+        bCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+          var o = $0; o.font = .systemFont(ofSize: 10, weight: .semibold); return o
+        }
+        if isOnly {
+          let amber = isDarkTheme ? UIColor(red: 0.98, green: 0.75, blue: 0.14, alpha: 1) : UIColor(red: 0.71, green: 0.33, blue: 0.04, alpha: 1)
+          bCfg.title = "仅镜\(directorBeat + 1)"
+          bCfg.baseForegroundColor = amber
+          bCfg.background.backgroundColor = amber.withAlphaComponent(0.16)
+        } else if isConstr && refCount > 0 {
+          bCfg.title = born >= 0 ? "继承\(born + 1)" : "继承"
+          bCfg.baseForegroundColor = accent
+          bCfg.background.backgroundColor = accentSoft
+        } else if born >= 0 {
+          bCfg.title = "镜\(born + 1)"
+          bCfg.baseForegroundColor = ink2
+          bCfg.background.backgroundColor = subtleBg
+        } else {
+          bCfg.title = "+镜"
+          bCfg.baseForegroundColor = ink3
+          bCfg.background.backgroundColor = subtleBg
+        }
+        cell.beatBadge.configuration = bCfg
+        var shiftActions: [UIAction] = directorBeats.enumerated().map { bIdx, bt in
+          let nm = bt["title"] as? String ?? "第 \(bIdx + 1) 步"
+          return UIAction(title: "移至 \(bIdx + 1)/\(directorBeats.count) · \(nm)", state: born == bIdx ? .on : .off) { [weak self] _ in
+            guard let self, self.exec(["action": "director_shift_item_beat", "key": key, "targetBeat": bIdx]) != nil else { return }
+            self.updateMenu(); self.plot.refresh()
+          }
+        }
+        shiftActions.append(UIAction(title: isOnly ? "取消仅本镜显示" : "仅本镜显示（下镜退场）", state: isOnly ? .on : .off) { [weak self] _ in
+          guard let self, self.exec(["action": "director_toggle_only_current", "key": key]) != nil else { return }
+          self.updateMenu(); self.plot.refresh()
+        })
+        cell.beatBadge.menu = UIMenu(children: shiftActions)
+        cell.beatBadge.isHidden = false
+      } else {
+        cell.beatBadge.isHidden = true
+      }
       return cell
     }
 
@@ -4159,6 +4463,11 @@ import UniformTypeIdentifiers
     }
     func startDebugDirector() {
       if exec(["action": "director_auto_split"]) != nil {
+        if isViewLoaded { updateMenu(); plot.refresh() }
+      }
+    }
+    func setDebugDirectorMode(_ mode: String) {
+      if exec(["action": "director_set_mode", "mode": mode]) != nil {
         if isViewLoaded { updateMenu(); plot.refresh() }
       }
     }
