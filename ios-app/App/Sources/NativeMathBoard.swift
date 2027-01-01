@@ -87,7 +87,7 @@ import UniformTypeIdentifiers
   }
 
   final class NativeMathBoard: UIViewController, UITextFieldDelegate, UIGestureRecognizerDelegate,
-    UITableViewDelegate, UITableViewDataSource, UIDocumentPickerDelegate
+    UITableViewDelegate, UITableViewDataSource, UIDocumentPickerDelegate, UIPencilInteractionDelegate
   {
     func gestureRecognizer(
       _ gestureRecognizer: UIGestureRecognizer,
@@ -143,8 +143,10 @@ import UniformTypeIdentifiers
     private var violetSoft: UIColor {
       isDarkTheme ? UIColor(red: 0.655, green: 0.545, blue: 0.980, alpha: 0.22) : UIColor(red: 0.490, green: 0.230, blue: 0.930, alpha: 0.10)
     }
-    private var glassBackdrops: [ObjectIdentifier: (UIVisualEffectView, UIView)] = [:]
-    private var glassInteractive: [ObjectIdentifier: Bool] = [:]
+    private let chromeManager = SMBoardChrome()
+    private let gridHaptic = UISelectionFeedbackGenerator()
+    private var lastSnappedGrid: CGPoint?
+    private var lastReadingKey = ""
     private var actionFill: UIColor {
       isDarkTheme ? UIColor(red: 0.251, green: 0.612, blue: 1.0, alpha: 1) : UIColor(red: 0.114, green: 0.153, blue: 0.231, alpha: 1)
     }
@@ -462,12 +464,10 @@ import UniformTypeIdentifiers
     private let palette = UIStackView()
     private let filter = UITextField()
     private let groups = UIStackView()
-    private let keys = UIStackView()
-    private let keypadBar = UIStackView()
-    private var keypadIndex = 0
-    private let keypadTitles = ["123", "f(x)", "ABC", "#&¬"]
-    private let foldKey = SFDesignTokens.button()
-    private var keyHeight: NSLayoutConstraint!
+    private let mathKeypad = SMMathKeypadView()
+    private var keys: UIStackView { mathKeypad.keys }
+    private var foldKey: UIButton { mathKeypad.foldKey }
+    private var keyHeight: NSLayoutConstraint! { mathKeypad.keyHeight }
 
     @MainActor private final class ClockTarget: NSObject {
       weak var owner: NativeMathBoard?
@@ -525,73 +525,20 @@ import UniformTypeIdentifiers
     }
 
     private func attachGlassBackdrop(to host: UIView, cornerRadius: CGFloat, interactive: Bool = true) {
-      let key = ObjectIdentifier(host)
-      glassInteractive[key] = interactive
-      guard glassBackdrops[key] == nil else { return }
-      let fx = UIVisualEffectView(effect: SFDesignTokens.makeGlassEffect(interactive: interactive))
-      fx.frame = host.bounds
-      fx.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-      fx.clipsToBounds = true
-      fx.isUserInteractionEnabled = false
-      fx.layer.cornerRadius = cornerRadius
-      fx.layer.cornerCurve = .continuous
-      let tint = UIView(frame: host.bounds)
-      tint.layer.borderColor = UIColor.white.withAlphaComponent(isDarkTheme ? 0.18 : 0.86).cgColor
-      tint.layer.borderWidth = hairlineWidth
-      tint.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
-      tint.layer.shadowOffset = CGSize(width: 0, height: 1)
-      tint.layer.shadowOpacity = 0.045
-      tint.layer.shadowRadius = 2
-      tint.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-      tint.isUserInteractionEnabled = false
-      tint.layer.cornerRadius = cornerRadius
-      tint.layer.cornerCurve = .continuous
-      host.insertSubview(tint, at: 0)
-      host.insertSubview(fx, at: 0)
-      glassBackdrops[key] = (fx, tint)
+      chromeManager.attachGlass(
+        to: host, cornerRadius: cornerRadius, interactive: interactive,
+        isDark: isDarkTheme, hairline: hairline, hairlineWidth: hairlineWidth)
     }
 
     private func updateGlassBackdrop(for host: UIView) {
-      let key = ObjectIdentifier(host)
-      guard let (fx, tint) = glassBackdrops[key] else { return }
-      let reduce = UIAccessibility.isReduceTransparencyEnabled
-      let interactive = glassInteractive[key] ?? true
-      fx.layer.cornerRadius = host.layer.cornerRadius
-      tint.layer.cornerRadius = host.layer.cornerRadius
-      tint.layer.borderColor = UIColor.white.withAlphaComponent(isDarkTheme ? 0.18 : 0.86).cgColor
-      tint.layer.borderWidth = hairlineWidth
-      if reduce {
-        fx.effect = nil
-        fx.isHidden = true
-        tint.backgroundColor = isDarkTheme ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 1) : .white
-      } else {
-        let next = SFDesignTokens.makeGlassEffect(interactive: interactive)
-        fx.effect = next
-        fx.isHidden = (next == nil)
-        // Unified Liquid Glass translucent tint (light 0.25, dark 0.18).
-        tint.backgroundColor = isDarkTheme
-          ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 0.18)
-          : UIColor.white.withAlphaComponent(0.25)
-      }
-      host.backgroundColor = .clear
-      host.layer.borderColor = hairline.cgColor
-      host.layer.borderWidth = hairlineWidth
-      host.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
-      host.layer.shadowOpacity = isDarkTheme ? 0.28 : 0.07
-      host.layer.shadowRadius = 16
-      host.layer.shadowOffset = CGSize(width: 0, height: 5)
+      chromeManager.updateGlass(
+        for: host, isDark: isDarkTheme, hairline: hairline, hairlineWidth: hairlineWidth)
     }
 
     private func makePill(_ s: UIStackView, interactive: Bool = true) {
-      s.backgroundColor = .clear
-      s.spacing = 2
-      s.isLayoutMarginsRelativeArrangement = true
-      s.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
-      s.layer.cornerRadius = 22
-      s.layer.cornerCurve = .continuous
-      attachGlassBackdrop(to: s, cornerRadius: 22, interactive: interactive)
-      updateGlassBackdrop(for: s)
-      view.addSubview(s)
+      chromeManager.configurePill(
+        s, interactive: interactive, in: view,
+        isDark: isDarkTheme, hairline: hairline, hairlineWidth: hairlineWidth)
     }
 
     private func hudSep() -> UIView {
@@ -623,7 +570,6 @@ import UniformTypeIdentifiers
 
       applyThemeColors()
       refreshTools()
-      refreshKeys()
       objects.reloadData()
       buildSmartBar()
     }
@@ -644,15 +590,8 @@ import UniformTypeIdentifiers
       derivGrabber.backgroundColor = ink3.withAlphaComponent(0.45)
       derivHeader.backgroundColor = .clear
       derivReadoutLabel.textColor = ink2
-      derivTitleLabel.textColor = violetInk
-      if var dcCfg = derivCurveBtn.configuration {
-        dcCfg.baseForegroundColor = violetInk
-        dcCfg.background.backgroundColor = violetSoft
-        derivCurveBtn.configuration = dcCfg
-      } else {
-        derivCurveBtn.setTitleColor(violetInk, for: .normal)
-        derivCurveBtn.backgroundColor = violetSoft
-      }
+      derivTitleLabel.textColor = .label
+      formulas.applyTheme(isDark: isDarkTheme, paperColor: paperTheme.bgColor)
       updateGlassBackdrop(for: smartScroll)
       updateGlassBackdrop(for: focusExitPill)
       readingPill.applyMaterial(
@@ -695,12 +634,11 @@ import UniformTypeIdentifiers
       vtTable.layer.borderColor = hairline.cgColor
       filter.backgroundColor = cardBg
       filter.textColor = ink
-      keyStrip.backgroundColor = .clear
-      keys.backgroundColor = .clear
-      foldKey.setTitleColor(ink3, for: .normal)
-      keypadBar.backgroundColor = isDarkTheme ? UIColor.white.withAlphaComponent(0.08) : UIColor.black.withAlphaComponent(0.05)
-      styleKeypadTabs()
-      refreshKeys()
+      mathKeypad.applyTheme(
+        isDark: isDarkTheme,
+        ink: ink, ink2: ink2, ink3: ink3,
+        cardBg: cardBg, hoverBg: hoverBg,
+        actionFill: actionFill, onActionFill: onActionFill)
       brandLogoBtn.setImage(MathSVGIcon.brandLogo(accent: accent), for: .normal)
       brandLogoBtn.menu = buildBrandMenu()
 
@@ -838,6 +776,9 @@ import UniformTypeIdentifiers
       plot.addGestureRecognizer(pan)
       plot.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch)))
       plot.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover)))
+      let pencilInteraction = UIPencilInteraction()
+      pencilInteraction.delegate = self
+      view.addInteraction(pencilInteraction)
       NotificationCenter.default.addObserver(
         self, selector: #selector(pause), name: UIApplication.willResignActiveNotification, object: nil)
       updateMenu()
@@ -1081,81 +1022,55 @@ import UniformTypeIdentifiers
       derivPanel.addSubview(derivTopLine)
       divider.addSubview(derivGrabber)
 
-      // Minimal floating overlay badge & readout on top of derivative canvas
+      // Unified dual viewport header matching BoardScan.swift
       derivHeader.axis = .horizontal
       derivHeader.alignment = .center
       derivHeader.distribution = .fill
       derivHeader.spacing = 6
-      derivHeader.isLayoutMarginsRelativeArrangement = false
-      derivHeader.insetsLayoutMarginsFromSafeArea = false
+      derivHeader.isLayoutMarginsRelativeArrangement = true
+      derivHeader.layoutMargins = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
       derivHeader.backgroundColor = .clear
-      var dcCfg = UIButton.Configuration.plain()
-      dcCfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 9, bottom: 3, trailing: 9)
-      dcCfg.baseForegroundColor = violetInk
-      dcCfg.background.backgroundColor = violetSoft
-      dcCfg.background.cornerRadius = 11
-      dcCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-        var out = incoming
-        out.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        return out
-      }
-      derivCurveBtn.configuration = dcCfg
-      derivCurveBtn.layer.cornerCurve = .continuous
-      derivCurveBtn.showsMenuAsPrimaryAction = true
-      derivCurveBtn.setTitle("f1′(x)", for: .normal)
-      derivCurveBtn.setContentHuggingPriority(.required, for: .horizontal)
-      derivCurveBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-      derivTitleLabel.font = .italicSystemFont(ofSize: 12)
-      derivTitleLabel.textColor = violetInk
+
+      derivTitleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+      derivTitleLabel.textColor = .label
       derivTitleLabel.lineBreakMode = .byTruncatingTail
-      derivTitleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+      derivTitleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
       derivTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-      let derivSpacer = UIView()
-      derivSpacer.setContentHuggingPriority(.fittingSizeLevel, for: .horizontal)
-      derivSpacer.setContentCompressionResistancePriority(.fittingSizeLevel, for: .horizontal)
-      derivReadoutLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+
+      derivReadoutLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
       derivReadoutLabel.textColor = ink2
       derivReadoutLabel.setContentHuggingPriority(.required, for: .horizontal)
       derivReadoutLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-      derivCloseBtn.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10.5, weight: .bold)), for: .normal)
-      derivCloseBtn.tintColor = ink2
-      derivCloseBtn.backgroundColor = subtleBg
-      derivCloseBtn.layer.cornerRadius = 11
-      derivCloseBtn.layer.cornerCurve = .continuous
-      derivCloseBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
-      derivCloseBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
-      derivCloseBtn.setContentHuggingPriority(.required, for: .horizontal)
-      derivCloseBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-      derivCloseBtn.accessibilityLabel = "关闭导数双视口"
-      derivCloseBtn.addAction(UIAction { [weak self] _ in
-        guard let self, self.exec(["action": "set_m11_options", "dualView": false]) != nil else { return }
-        self.updateMenu(); self.plot.refresh()
-      }, for: .touchUpInside)
-      derivHeader.addArrangedSubview(derivCurveBtn)
-      var ordCfg = UIButton.Configuration.plain()
-      ordCfg.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 7, bottom: 2, trailing: 7)
-      ordCfg.background.cornerRadius = 9
-      ordCfg.title = "f′"
-      ordCfg.baseForegroundColor = violetInk
-      ordCfg.background.backgroundColor = violetSoft
-      ordCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
-        var o = $0; o.font = .systemFont(ofSize: 11, weight: .bold); return o
-      }
-      derivOrderBtn.configuration = ordCfg
+
+      chromeManager.styleHeaderPill(derivCurveBtn)
+      derivCurveBtn.showsMenuAsPrimaryAction = true
+      derivCurveBtn.configuration?.title = "f1′(x)"
+
+      chromeManager.styleHeaderPill(derivOrderBtn)
+      derivOrderBtn.configuration?.title = "f′"
       derivOrderBtn.accessibilityLabel = "切换一阶/二阶导数"
       derivOrderBtn.accessibilityIdentifier = "deriv.orderToggle"
-      derivOrderBtn.setContentHuggingPriority(.required, for: .horizontal)
-      derivOrderBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
       derivOrderBtn.addAction(UIAction { [weak self] _ in
         guard let self else { return }
         let next = self.derivOrder >= 2 ? 1 : 2
         guard self.exec(["action": "set_m11_options", "derivOrder": next]) != nil else { return }
         self.updateMenu()
       }, for: .touchUpInside)
-      derivHeader.addArrangedSubview(derivOrderBtn)
+
+      chromeManager.styleHeaderPill(derivCloseBtn, circular: true)
+      derivCloseBtn.setImage(
+        UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)),
+        for: .normal)
+      derivCloseBtn.accessibilityLabel = "关闭导数双视口"
+      derivCloseBtn.addAction(UIAction { [weak self] _ in
+        guard let self, self.exec(["action": "set_m11_options", "dualView": false]) != nil else { return }
+        self.updateMenu(); self.plot.refresh()
+      }, for: .touchUpInside)
+
       derivHeader.addArrangedSubview(derivTitleLabel)
-      derivHeader.addArrangedSubview(derivSpacer)
       derivHeader.addArrangedSubview(derivReadoutLabel)
+      derivHeader.addArrangedSubview(derivCurveBtn)
+      derivHeader.addArrangedSubview(derivOrderBtn)
       derivHeader.addArrangedSubview(derivCloseBtn)
       derivPanel.addSubview(derivHeader)
       view.addSubview(derivPanel)
@@ -2077,159 +1992,13 @@ import UniformTypeIdentifiers
 
     private func buildKeys() {
       dock.addArrangedSubview(hairlineView())
-      keypadBar.axis = .horizontal
-      keypadBar.distribution = .fillEqually
-      keypadBar.spacing = 2
-      keypadBar.isLayoutMarginsRelativeArrangement = true
-      keypadBar.layoutMargins = UIEdgeInsets(top: 3, left: 3, bottom: 3, right: 3)
-      keypadBar.layer.cornerRadius = 16
-      keypadBar.layer.cornerCurve = .continuous
-      keypadBar.heightAnchor.constraint(equalToConstant: 32).isActive = true
-      keypadBar.backgroundColor = isDarkTheme ? UIColor.white.withAlphaComponent(0.08) : UIColor.black.withAlphaComponent(0.05)
-      for (idx, title) in keypadTitles.enumerated() {
-        let btn = SFDesignTokens.button(configuration: .plain(), primaryAction: UIAction { [weak self] _ in
-          guard let self else { return }
-          self.keypadIndex = idx
-          self.styleKeypadTabs()
-          self.refreshKeys()
-        })
-        btn.setTitle(title, for: .normal)
-        btn.layer.cornerRadius = 13
-        btn.layer.cornerCurve = .continuous
-        btn.accessibilityLabel = title
-        keypadBar.addArrangedSubview(btn)
+      mathKeypad.onKey = { [weak self] item in self?.pressKey(item) }
+      mathKeypad.onToggleFold = { [weak self] in
+        guard let self else { return }
+        self.folded = !self.keys.isHidden
+        self.view.setNeedsLayout()
       }
-      styleKeypadTabs()
-      keyStrip.addArrangedSubview(keypadBar)
-      keyStrip.addArrangedSubview(foldKey)
-      keyStrip.spacing = 6
-      keyStrip.alignment = .center
-      keyStrip.isLayoutMarginsRelativeArrangement = true
-      keyStrip.layoutMargins = UIEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
-      keyStrip.heightAnchor.constraint(equalToConstant: 42).isActive = true
-      keyStrip.backgroundColor = .clear
-      foldKey.widthAnchor.constraint(equalToConstant: 56).isActive = true
-      foldKey.heightAnchor.constraint(equalToConstant: 32).isActive = true
-      foldKey.setTitleColor(ink3, for: .normal)
-      foldKey.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .medium)
-      foldKey.addAction(
-        UIAction { [weak self] _ in
-          guard let self else { return }
-          self.folded = !self.keys.isHidden
-          self.view.setNeedsLayout()
-        }, for: .touchUpInside)
-      dock.addArrangedSubview(keyStrip)
-      keys.axis = .vertical
-      keys.distribution = .fillEqually
-      keys.spacing = 5
-      keys.backgroundColor = .clear
-      keys.isLayoutMarginsRelativeArrangement = true
-      keys.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 8, right: 8)
-      keyHeight = keys.heightAnchor.constraint(equalToConstant: 214)
-      keyHeight.priority = .defaultHigh
-      keyHeight.isActive = true
-      dock.addArrangedSubview(keys)
-      refreshKeys()
-    }
-
-    private func styleKeypadTabs() {
-      for (idx, view) in keypadBar.arrangedSubviews.enumerated() {
-        guard let btn = view as? UIButton else { continue }
-        let on = (idx == keypadIndex)
-        var cfg = btn.configuration ?? UIButton.Configuration.plain()
-        cfg.title = keypadTitles[idx]
-        cfg.contentInsets = .zero
-        cfg.baseForegroundColor = on ? (isDarkTheme ? ink : SFDesignTokens.ink) : ink3
-        cfg.background.backgroundColor = on ? (isDarkTheme ? cardBg : .white) : .clear
-        cfg.background.cornerRadius = 13
-        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
-          var out = $0
-          out.font = .systemFont(ofSize: 11.5, weight: on ? .semibold : .medium)
-          return out
-        }
-        btn.configuration = cfg
-        btn.backgroundColor = .clear
-        btn.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
-        btn.layer.shadowOpacity = on ? (isDarkTheme ? 0.25 : 0.08) : 0
-        btn.layer.shadowRadius = 4
-        btn.layer.shadowOffset = CGSize(width: 0, height: 1)
-      }
-    }
-
-    @objc private func keyPressDown(_ sender: UIButton) {
-      let dur: TimeInterval = UIAccessibility.isReduceMotionEnabled ? 0 : 0.08
-      UIView.animate(withDuration: dur, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-        sender.transform = CGAffineTransform(scaleX: 0.95, y: 0.95)
-      }
-    }
-
-    @objc private func keyPressUp(_ sender: UIButton) {
-      let dur: TimeInterval = UIAccessibility.isReduceMotionEnabled ? 0 : 0.12
-      UIView.animate(withDuration: dur, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-        sender.transform = .identity
-      }
-    }
-
-    @objc private func refreshKeys() {
-      keys.arrangedSubviews.forEach { $0.removeFromSuperview() }
-      let items = MathCatalog.keypadTabs[keypadIndex]
-      var cursor = 0
-      while cursor < items.count {
-        let row = UIStackView()
-        row.distribution = .fillProportionally
-        row.spacing = 5
-        var cols = 0
-        var rowButtons: [(UIButton, Bool)] = []
-        while cursor < items.count && cols < 6 {
-          let item = items[cursor]
-          let span = item.wide ? 2 : 1
-          if cols + span > 6 { break }
-          cursor += 1
-          cols += span
-          let b = control(item.label) { owner in owner.pressKey(item) }
-          b.accessibilityIdentifier = "key-" + item.label
-          switch item.role {
-          case "primary":
-            b.backgroundColor = actionFill
-            b.setTitleColor(onActionFill, for: .normal)
-            b.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-          case "op":
-            b.backgroundColor = hoverBg
-            b.setTitleColor(ink2, for: .normal)
-            b.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
-          case "var":
-            b.backgroundColor = cardBg
-            b.setTitleColor(ink, for: .normal)
-            b.titleLabel?.font = UIFont(name: "Georgia-Italic", size: 15.5) ?? .italicSystemFont(ofSize: 15.5)
-          case "fn":
-            b.backgroundColor = cardBg
-            b.setTitleColor(ink2, for: .normal)
-            b.titleLabel?.font = .systemFont(ofSize: item.wide ? 11.5 : 12.5, weight: .medium)
-          default:
-            b.backgroundColor = cardBg
-            b.setTitleColor(ink, for: .normal)
-            b.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-          }
-          b.layer.borderWidth = 0.5
-          b.layer.borderColor = (isDarkTheme ? UIColor.white.withAlphaComponent(0.10) : UIColor.black.withAlphaComponent(0.06)).cgColor
-          b.layer.cornerRadius = 10
-          b.layer.cornerCurve = .continuous
-          b.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
-          b.layer.shadowOpacity = isDarkTheme ? 0.25 : 0.06
-          b.layer.shadowRadius = 2
-          b.layer.shadowOffset = CGSize(width: 0, height: 1)
-          b.addTarget(self, action: #selector(keyPressDown(_:)), for: [.touchDown, .touchDragEnter])
-          b.addTarget(self, action: #selector(keyPressUp(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
-          row.addArrangedSubview(b)
-          rowButtons.append((b, item.wide))
-        }
-        if let first = rowButtons.first?.0 {
-          for (btn, wide) in rowButtons.dropFirst() {
-            btn.widthAnchor.constraint(equalTo: first.widthAnchor, multiplier: wide ? 2.0 : 1.0).isActive = true
-          }
-        }
-        keys.addArrangedSubview(row)
-      }
+      dock.addArrangedSubview(mathKeypad)
     }
 
     private func pressKey(_ item: MathKeypadItem) {
@@ -3122,25 +2891,19 @@ import UniformTypeIdentifiers
         ? (c["symbolicDerivative2"] as? String ?? "")
         : (c["symbolicDerivative"] as? String ?? "")
       let prime = isSecond ? "″" : "′"
-      let emerald = isDarkTheme
-        ? UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1)
-        : UIColor(red: 0.02, green: 0.59, blue: 0.41, alpha: 1)
-      let emeraldSoft = emerald.withAlphaComponent(isDarkTheme ? 0.22 : 0.12)
-      let tint = isSecond ? emerald : violetInk
-      let tintBg = isSecond ? emeraldSoft : violetSoft
-      derivCurveBtn.setTitle("f\(ci + 1)\(prime)(x)", for: .normal)
       if var dcCfg = derivCurveBtn.configuration {
-        dcCfg.baseForegroundColor = tint
-        dcCfg.background.backgroundColor = tintBg
+        dcCfg.title = "f\(ci + 1)\(prime)(x)"
+        dcCfg.baseForegroundColor = .label
+        dcCfg.background.backgroundColor = .clear
         derivCurveBtn.configuration = dcCfg
       }
       if var oCfg = derivOrderBtn.configuration {
         oCfg.title = isSecond ? "f″" : "f′"
-        oCfg.baseForegroundColor = tint
-        oCfg.background.backgroundColor = tintBg
+        oCfg.baseForegroundColor = .label
+        oCfg.background.backgroundColor = .clear
         derivOrderBtn.configuration = oCfg
       }
-      derivTitleLabel.textColor = tint
+      derivTitleLabel.textColor = .label
       derivCurveBtn.menu = UIMenu(children: curvesState.enumerated().map { idx, item in
         let raw = item["raw"] as? String ?? "f\(idx + 1)"
         return UIAction(title: "f\(idx + 1)\(prime)(x) · \(raw)", state: idx == ci ? .on : .off) { [weak self] _ in
@@ -4567,6 +4330,7 @@ import UniformTypeIdentifiers
         if plot.dragging {
           let endPt = (dragMoved && draggingFreePoint) ? snapToGridIfNeeded(p, checkExisting: false) : p
           draggingFreePoint = false
+          lastSnappedGrid = nil
           let moved = plot.finishDrag(dragMoved ? endPt : nil)
           plot.refresh()
           if dragMoved {
@@ -4722,8 +4486,17 @@ import UniformTypeIdentifiers
       let gx = abs(sx) < 1e-12 ? 0 : sx
       let gy = abs(sy) < 1e-12 ? 0 : sy
       let distPt = hypot((p.x - gx) * plot.zoom, (p.y - gy) * plot.zoom)
-      guard distPt <= min(10.0, step * plot.zoom * 0.25) else { return p }
-      return CGPoint(x: gx, y: gy)
+      guard distPt <= min(10.0, step * plot.zoom * 0.25) else {
+        lastSnappedGrid = nil
+        return p
+      }
+      let snapped = CGPoint(x: gx, y: gy)
+      if lastSnappedGrid != snapped {
+        lastSnappedGrid = snapped
+        gridHaptic.selectionChanged()
+        gridHaptic.prepare()
+      }
+      return snapped
     }
 
     private func hitTest(filter: String, at p: CGPoint, radius: Double) -> [String: Any]? {
@@ -4900,6 +4673,7 @@ extension NativeMathBoard {
     stage.drawer.addSubview(dock)
     stage.drawer.addSubview(dockHandle)
     stage.modal.addSubview(editor)
+    chromeManager.installToast(in: stage.chrome)
     for item in [dock, derivPanel, scan] {
       item.layer.cornerRadius = 22
       item.layer.cornerCurve = .continuous
@@ -4955,10 +4729,16 @@ extension NativeMathBoard {
     let hide = focusMode || show
     let dual = board && !focusMode && (scan.open || (dualView && !curvesState.isEmpty))
     if dual && w < 1500 { collapsed = true }
-    dock.isHidden = collapsed || hide || !board
-    dockHandle.isHidden = dock.isHidden || narrow
+    let wantDock = !collapsed && !hide && board
+    if dock.isHidden && wantDock {
+      dock.frame = CGRect(x: w - min(panelWidth, w - 24) - 12, y: (top + (w < 535 ? 50 : 0)) + 54, width: min(panelWidth, w - 24), height: max(1, h - ((top + (w < 535 ? 50 : 0)) + 54) - bottom))
+      SFMotion.animatePresence(dock, show: true, slideOffsetX: 24)
+    } else if !wantDock {
+      dock.isHidden = true
+    }
+    dockHandle.isHidden = !wantDock || narrow
     let width = min(panelWidth, w - 24)
-    let free = dock.isHidden ? w : max(1, w - width - 24)
+    let free = !wantDock ? w : max(1, w - width - 24)
     let narrowTop = w < 535
     let rightY = top + (narrowTop ? 50 : 0)
     let y = rightY + 54
@@ -4967,7 +4747,7 @@ extension NativeMathBoard {
     keys.isHidden = folded ?? (dock.frame.height < 480)
     foldKey.setTitle(keys.isHidden ? "展开 ⌃" : "收起 ⌄", for: .normal)
     keyHeight.constant = min(220, max(136, dock.frame.height * 0.27))
-    mark(toggleDockBtn, !dock.isHidden)
+    mark(toggleDockBtn, wantDock)
     let stageW = narrow && !dual ? w : free
     let left = dual ? floor(stageW * split) : stageW
     plot.frame = CGRect(x: 0, y: 0, width: left, height: h)
@@ -4987,11 +4767,11 @@ extension NativeMathBoard {
         x: (divider.bounds.width - 4) / 2, y: (divider.bounds.height - 44) / 2, width: 4, height: 44)
       if !scan.open {
         derivSurface.frame = derivPanel.bounds
-        derivHeader.frame = CGRect(x: 12, y: 10, width: max(1, card.width - 24), height: 30)
+        derivHeader.frame = CGRect(x: 0, y: 8, width: max(1, card.width), height: 34)
         derivReadoutLabel.isHidden = card.width < 260
         syncDerivSurface()
       }
-      if opening { spring(panel, offset: card.width) }
+      if opening { SFMotion.animatePresence(panel, show: true, slideOffsetX: 28) }
     }
     updateLaser()
     if let lab = embeddedLabVC {
@@ -5017,14 +4797,15 @@ extension NativeMathBoard {
     edge.frame = CGRect(x: 0, y: 0, width: w, height: 2)
     let selected = board && !hide && selectedKey != nil && !(narrow && !dock.isHidden)
     let appear = smartScroll.isHidden
-    smartScroll.isHidden = !selected
     if selected {
       let gap = topRight.frame.minX - topLeft.frame.maxX - 20
       let sw = gap >= 220 ? gap : min(free - 24, 520)
       smartScroll.frame = CGRect(
         x: gap >= 220 ? topLeft.frame.maxX + 10 : (free - sw) / 2,
         y: gap >= 220 ? top : y, width: max(1, sw), height: 44)
-      if appear { spring(smartScroll, offset: 0) }
+      if appear { SFMotion.animatePresence(smartScroll, show: true) }
+    } else {
+      smartScroll.isHidden = true
     }
     let single = !directorEnabled || directorBeats.count < 2
     directorBar.isHidden = !board || focusMode || (!dock.isHidden && narrow)
@@ -5058,6 +4839,7 @@ extension NativeMathBoard {
     statusBar.frame = CGRect(x: (left - sw) / 2, y: h - bottom - 92, width: sw, height: 36)
     formulas.isHidden = !board || focusMode || (narrow && !dock.isHidden)
     formulas.isUserInteractionEnabled = !show
+    formulas.safeInsets = UIEdgeInsets(top: 10, left: 12, bottom: 16, right: 12)
     formulas.frame = CGRect(x: 0, y: y, width: left, height: max(1, h - y - bottom - 54))
     actions.isHidden = !selected || actions.arrangedSubviews.isEmpty || !editor.isHidden
     let aw = min(
@@ -5067,15 +4849,6 @@ extension NativeMathBoard {
       y: max(y + 48, min(h - bottom - 143, lastTap.y + 24)), width: aw, height: 44)
     let ew = min(620, w - 24)
     editor.frame = CGRect(x: (w - ew) / 2, y: y, width: ew, height: 54)
-  }
-
-  private func spring(_ v: UIView, offset: CGFloat) {
-    guard !UIAccessibility.isReduceMotionEnabled else { return }
-    v.transform =
-      offset == 0
-      ? CGAffineTransform(scaleX: 0.9, y: 0.9) : CGAffineTransform(translationX: offset, y: 0)
-    UIViewPropertyAnimator(duration: 0.38, dampingRatio: 0.83) { v.transform = .identity }
-      .startAnimation()
   }
 
   private func updateLaser() {
@@ -5296,11 +5069,16 @@ extension NativeMathBoard {
   }
 
   private func showReading(_ g: UIHoverGestureRecognizer, point: CGPoint) {
-    readingPill.isHidden = true
     guard !presentingBeat, selectedKey == nil, g.state == .changed,
       let key = hitTest(filter: "any", at: point, radius: 10 / plot.zoom)?["key"] as? String,
       let name = hud.token(key)
-    else { return }
+    else {
+      if !readingPill.isHidden {
+        lastReadingKey = ""
+        SFMotion.animatePresence(readingPill, show: false)
+      }
+      return
+    }
     reading.text = hud.read(name)
     reading.textColor = ink
     let size = reading.sizeThatFits(CGSize(width: 280, height: 36))
@@ -5309,7 +5087,10 @@ extension NativeMathBoard {
     readingPill.frame = CGRect(
       x: max(8, min(plot.bounds.width - pillW - 8, p.x + 12)), y: max(82, p.y - 44),
       width: pillW, height: 36)
-    readingPill.isHidden = false
+    if readingPill.isHidden || lastReadingKey != key {
+      lastReadingKey = key
+      if readingPill.isHidden { SFMotion.animatePresence(readingPill, show: true) }
+    }
   }
 
   private func pickMetric(_ key: String?) {
@@ -5364,10 +5145,44 @@ extension NativeMathBoard {
     closeExpression()
   }
   private func pin(_ expr: String) {
+    let topSafeY = max(96, view.safeAreaInsets.top + 72)
+    let bottomLimit = max(topSafeY, view.bounds.height - max(12, view.safeAreaInsets.bottom) - 110)
+    let targetY = min(bottomLimit, topSafeY + CGFloat(hud.doc.cards.count) * 76)
     runBoard([
-      "action": "pin_formula", "expr": expr, "x": 24, "y": 96 + hud.doc.cards.count * 76,
+      "action": "pin_formula", "expr": expr, "x": 24, "y": targetY,
       "showExact": false,
     ])
+  }
+
+  func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+    handlePencilToggle()
+  }
+
+  @available(iOS 17.5, *)
+  func pencilInteraction(
+    _ interaction: UIPencilInteraction,
+    didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze
+  ) {
+    guard squeeze.phase == .ended else { return }
+    handlePencilToggle()
+  }
+
+  private func handlePencilToggle() {
+    guard workspaceMode == "2d" else { return }
+    let topY = max(12, view.safeAreaInsets.top + 8) + 54
+    if presentingBeat {
+      // Whiteboard ink was intentionally removed; double-tap replays current beat reveal.
+      replayCurrentBeat()
+      chromeManager.showToast(
+        "已重播当前分镜", in: view.bounds, topY: topY,
+        isDark: isDarkTheme, ink: ink, hairline: hairline, hairlineWidth: hairlineWidth)
+    } else {
+      sketchToggle()
+      let msg = drawLayer == "construction" ? "已切换至草图构造层" : "已切换至正式层"
+      chromeManager.showToast(
+        msg, in: view.bounds, topY: topY,
+        isDark: isDarkTheme, ink: ink, hairline: hairline, hairlineWidth: hairlineWidth)
+    }
   }
 }
 

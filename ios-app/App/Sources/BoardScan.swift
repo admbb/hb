@@ -19,6 +19,8 @@ final class BoardScan: UIView {
   private var extrema = [Double]()
   private var busy = false
   private var dragExtrema = [Double]()
+  private let haptic = UISelectionFeedbackGenerator()
+  private var lastSnappedExtremum: Double?
   private let titleLabel = UILabel()
   private let compareButton = SFDesignTokens.button()
   private let xButton = SFDesignTokens.button()
@@ -349,10 +351,22 @@ final class BoardScan: UIView {
         target = ts[j - 1] + u * (ts[j] - ts[j - 1])
       }
     }
-    if g.state == .began || g is UITapGestureRecognizer { dragExtrema = extrema }
+    if g.state == .began || g is UITapGestureRecognizer {
+      dragExtrema = extrema
+      lastSnappedExtremum = nil
+      haptic.prepare()
+    }
     if let e = dragExtrema.first(where: { abs($0 - target) < abs(ts[1] - ts[0]) * 1.5 }) {
       target = e
+      if lastSnappedExtremum != e {
+        lastSnappedExtremum = e
+        haptic.selectionChanged()
+        haptic.prepare()
+      }
+    } else {
+      lastSnappedExtremum = nil
     }
+    if [.ended, .cancelled, .failed].contains(g.state) { lastSnappedExtremum = nil }
     busy = true
     defer { busy = false }
     drive?(target, [.ended, .cancelled, .failed].contains(g.state))

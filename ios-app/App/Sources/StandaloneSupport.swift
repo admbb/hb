@@ -252,6 +252,70 @@ final class SampiGlassPillView: UIView {
   }
 }
 
+struct SFMotion {
+  static func animatePresence(
+    _ view: UIView, show: Bool, slideOffsetX: CGFloat = 0, completion: (() -> Void)? = nil
+  ) {
+    let reduce = UIAccessibility.isReduceMotionEnabled
+    if show {
+      if !view.isHidden && view.alpha > 0.99 && view.transform == .identity {
+        completion?()
+        return
+      }
+      view.isHidden = false
+      view.layer.removeAllAnimations()
+      if reduce {
+        view.alpha = 0
+        view.transform = .identity
+        UIView.animate(withDuration: 0.15, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+          view.alpha = 1
+        } completion: { _ in completion?() }
+      } else {
+        view.alpha = 0
+        let startTransform = CGAffineTransform(translationX: slideOffsetX, y: 0).scaledBy(x: 0.96, y: 0.96)
+        view.transform = startTransform
+        let animator = UIViewPropertyAnimator(duration: 0.32, dampingRatio: 0.86) {
+          view.alpha = 1
+          view.transform = .identity
+        }
+        animator.addCompletion { _ in completion?() }
+        animator.startAnimation()
+      }
+    } else {
+      guard !view.isHidden else {
+        completion?()
+        return
+      }
+      view.layer.removeAllAnimations()
+      if reduce {
+        UIView.animate(withDuration: 0.15, delay: 0, options: [.curveEaseIn, .beginFromCurrentState]) {
+          view.alpha = 0
+        } completion: { _ in
+          view.isHidden = true
+          view.alpha = 1
+          view.transform = .identity
+          completion?()
+        }
+      } else {
+        let endTransform = CGAffineTransform(translationX: slideOffsetX, y: 0).scaledBy(x: 0.96, y: 0.96)
+        let animator = UIViewPropertyAnimator(duration: 0.24, dampingRatio: 0.92) {
+          view.alpha = 0
+          view.transform = endTransform
+        }
+        animator.addCompletion { _ in
+          if view.alpha < 0.05 {
+            view.isHidden = true
+            view.alpha = 1
+            view.transform = .identity
+          }
+          completion?()
+        }
+        animator.startAnimation()
+      }
+    }
+  }
+}
+
 struct SFGeoGebraCard: Identifiable, Codable, Equatable {
   let id: String
   var worldRect: CGRect

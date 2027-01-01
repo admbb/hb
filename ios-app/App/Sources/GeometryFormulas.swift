@@ -19,6 +19,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
 
   private struct ParamControl {
     let key: String
+    let container: UIStackView
     let slider: UISlider
     let label: UIButton
     let chips: [(Double, UIButton)]
@@ -122,11 +123,25 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
   private var dwell: Timer?
   private let previewBox = UIView()
   private let preview = UILabel()
-  private let ink = UIColor.label
-  private let accent = SFDesignTokens.brandAccent
-  private let errorRed = MathSVGIcon.colorFromHex("#DC2626")
-  private let mutedGray = MathSVGIcon.colorFromHex("#94A3B8")
-  private let constantGreen = MathSVGIcon.colorFromHex("#047857")
+  private let haptic = UISelectionFeedbackGenerator()
+  private var lastSnappedStop: [String: Double] = [:]
+  var safeInsets = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
+  private var isDark = false
+  private var paperColor: UIColor = .white
+  private var ink: UIColor { isDark ? UIColor(white: 0.94, alpha: 1) : .label }
+  private var accent: UIColor { isDark ? MathSVGIcon.colorFromHex("#60A5FA") : SFDesignTokens.brandAccent }
+  private var errorRed: UIColor { isDark ? MathSVGIcon.colorFromHex("#F87171") : MathSVGIcon.colorFromHex("#DC2626") }
+  private var mutedGray: UIColor { isDark ? MathSVGIcon.colorFromHex("#CBD5E1") : MathSVGIcon.colorFromHex("#94A3B8") }
+  private var constantGreen: UIColor { isDark ? MathSVGIcon.colorFromHex("#34D399") : MathSVGIcon.colorFromHex("#047857") }
+  private var plateBg: UIColor {
+    isDark ? UIColor(red: 0.14, green: 0.16, blue: 0.20, alpha: 0.78) : UIColor.white.withAlphaComponent(0.78)
+  }
+  private var hoverPlateBg: UIColor {
+    isDark ? UIColor(red: 0.14, green: 0.16, blue: 0.20, alpha: 0.76) : UIColor.white.withAlphaComponent(0.72)
+  }
+  private var plateBorderColor: UIColor {
+    isDark ? UIColor.white.withAlphaComponent(0.14) : UIColor.black.withAlphaComponent(0.08)
+  }
   private lazy var thumbImage: UIImage = {
     let size = CGSize(width: 16, height: 16)
     return UIGraphicsImageRenderer(size: size).image { ctx in
@@ -141,11 +156,22 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
   }()
   private var haloShadow: NSShadow {
     let s = NSShadow()
-    s.shadowColor = UIColor.white.withAlphaComponent(0.95)
+    s.shadowColor = isDark ? paperColor.withAlphaComponent(0.92) : UIColor.white.withAlphaComponent(0.95)
     s.shadowBlurRadius = 5
     s.shadowOffset = .zero
     return s
   }
+
+  func applyTheme(isDark: Bool, paperColor: UIColor) {
+    let changed = (self.isDark != isDark)
+    self.isDark = isDark
+    self.paperColor = paperColor
+    if changed {
+      signature.removeAll()
+      render(doc, data, visibility: lastVisibility)
+    }
+  }
+  private var lastVisibility = "visible"
 
   override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
     let hit = super.hitTest(point, with: event)
@@ -179,8 +205,9 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
   func render(_ model: GeometryDocument, _ frameData: GeometryFrame, visibility: String) {
     doc = model
     data = frameData
+    lastVisibility = visibility
     let next =
-      [visibility]
+      [visibility, isDark ? "dark" : "light"]
       + [String(doc.triangle)]
       + doc.cards.map {
         [
@@ -256,11 +283,18 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
         control.slider.maximumValue = Float(range.1)
         control.slider.value = Float(value)
       }
+      control.container.backgroundColor = plateBg
+      control.container.layer.borderColor = plateBorderColor.cgColor
       control.label.setTitle("\(control.key) = " + String(format: "%.3g", value), for: .normal)
+      control.label.setTitleColor(ink, for: .normal)
+      control.slider.minimumTrackTintColor = accent
+      control.slider.maximumTrackTintColor = isDark ? UIColor.white.withAlphaComponent(0.16) : UIColor.black.withAlphaComponent(0.10)
       for (stop, chip) in control.chips {
         let hit = abs(value - stop) < 0.025
-        chip.backgroundColor = hit ? accent.withAlphaComponent(0.14) : UIColor.black.withAlphaComponent(0.05)
-        chip.setTitleColor(hit ? accent : .secondaryLabel, for: .normal)
+        chip.backgroundColor = hit
+          ? accent.withAlphaComponent(isDark ? 0.24 : 0.14)
+          : (isDark ? UIColor.white.withAlphaComponent(0.10) : UIColor.black.withAlphaComponent(0.05))
+        chip.setTitleColor(hit ? accent : (isDark ? mutedGray : .secondaryLabel), for: .normal)
       }
     }
     setNeedsLayout()
@@ -289,8 +323,8 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
 
   private func clamped(_ p: CGPoint, _ size: CGSize) -> CGPoint {
     CGPoint(
-      x: max(5, min(bounds.width - size.width - 5, p.x)),
-      y: max(4, min(bounds.height - size.height - 5, p.y)))
+      x: max(safeInsets.left, min(bounds.width - size.width - safeInsets.right, p.x)),
+      y: max(safeInsets.top, min(bounds.height - size.height - safeInsets.bottom, p.y)))
   }
 
   private func build(_ card: GeometryCard, _ i: Int) -> UIView {
@@ -300,7 +334,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     root.layer.cornerRadius = 12
     root.layer.cornerCurve = .continuous
     root.layer.borderWidth = 0
-    root.layer.borderColor = UIColor.black.withAlphaComponent(0.06).cgColor
+    root.layer.borderColor = plateBorderColor.cgColor
     let edit = UITapGestureRecognizer(target: self, action: #selector(editCard))
     edit.numberOfTapsRequired = 2
     root.addGestureRecognizer(edit)
@@ -414,11 +448,11 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     for key in data.results[card.expr]?.params ?? [] {
       let row = stack(.horizontal, spacing: 6)
       row.alignment = .center
-      row.backgroundColor = UIColor.white.withAlphaComponent(0.78)
+      row.backgroundColor = plateBg
       row.layer.cornerRadius = 15
       row.layer.cornerCurve = .continuous
       row.layer.borderWidth = 0.5
-      row.layer.borderColor = UIColor.black.withAlphaComponent(0.08).cgColor
+      row.layer.borderColor = plateBorderColor.cgColor
       row.isLayoutMarginsRelativeArrangement = true
       row.layoutMargins = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 6)
       row.heightAnchor.constraint(equalToConstant: 30).isActive = true
@@ -427,20 +461,34 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
       label.setContentCompressionResistancePriority(.required, for: .horizontal)
       let slider = UISlider()
       slider.minimumTrackTintColor = accent
-      slider.maximumTrackTintColor = UIColor.black.withAlphaComponent(0.10)
+      slider.maximumTrackTintColor = isDark ? UIColor.white.withAlphaComponent(0.16) : UIColor.black.withAlphaComponent(0.10)
       slider.setThumbImage(thumbImage, for: .normal)
       slider.accessibilityLabel = "参数 " + key
       slider.widthAnchor.constraint(equalToConstant: 96).isActive = true
+      slider.addAction(UIAction { [weak self] _ in self?.haptic.prepare() }, for: .touchDown)
       slider.addAction(
         UIAction { [weak self, weak slider] _ in
           guard let self, let slider else { return }
           let x = Double(slider.value)
           let stops = [0.5, sqrt(2.0) / 2, sqrt(3.0) / 2, 1, sqrt(3.0)]
-          self.doc.params[key] = stops.first { abs($0 - x) < 0.025 } ?? x
+          if let snapped = stops.first(where: { abs($0 - x) < 0.025 }) {
+            if self.lastSnappedStop[key] != snapped {
+              self.lastSnappedStop[key] = snapped
+              self.haptic.selectionChanged()
+              self.haptic.prepare()
+            }
+            self.doc.params[key] = snapped
+          } else {
+            self.lastSnappedStop[key] = nil
+            self.doc.params[key] = x
+          }
           self.publish(!slider.isTracking)
         }, for: .valueChanged)
       slider.addAction(
-        UIAction { [weak self] _ in self?.publish() },
+        UIAction { [weak self] _ in
+          self?.lastSnappedStop[key] = nil
+          self?.publish()
+        },
         for: [.touchUpInside, .touchUpOutside, .touchCancel])
       row.addArrangedSubview(label)
       row.addArrangedSubview(slider)
@@ -474,7 +522,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
         chips.append((stopVal, chip))
         row.addArrangedSubview(chip)
       }
-      controls.append(ParamControl(key: key, slider: slider, label: label, chips: chips))
+      controls.append(ParamControl(key: key, container: row, slider: slider, label: label, chips: chips))
       root.addArrangedSubview(row)
     }
     return root
@@ -484,7 +532,8 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
     guard let panel = panels[index] else { return }
     let more = moreButtons[index]
     UIView.animate(withDuration: 0.16, delay: 0, options: [.allowUserInteraction, .curveEaseOut]) {
-      panel.backgroundColor = active ? UIColor.white.withAlphaComponent(0.72) : .clear
+      panel.backgroundColor = active ? self.hoverPlateBg : .clear
+      panel.layer.borderColor = self.plateBorderColor.cgColor
       panel.layer.borderWidth = active ? 0.5 : 0
       more?.alpha = active ? 1.0 : 0.28
     }
@@ -650,6 +699,7 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
       start = panel.frame.origin
       originalTransform = panel.transform
       setCardHighlighted(i, active: true)
+      haptic.prepare()
       bringSubviewToFront(panel)
     case .changed:
       let delta = gesture.translation(in: self)
@@ -679,6 +729,8 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
       divide = bottom
       let timer = Timer(timeInterval: 0.28, repeats: false) { [weak self] _ in
         guard let self, let v = self.panels[j] else { return }
+        self.haptic.selectionChanged()
+        self.haptic.prepare()
         self.preview.text = self.divide ? "松开合并成分式" : "松开相加"
         self.preview.textAlignment = .center
         self.preview.textColor = .white
