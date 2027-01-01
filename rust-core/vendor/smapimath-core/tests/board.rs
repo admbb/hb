@@ -453,3 +453,12 @@ fn audit_07_board_cusp_extremum_node() {
     b.analyze(0, 17, -1., 1.).unwrap();
     check(&b, 0, 0., 0.);
 }
+
+#[test]
+fn board_forwards_continuity_tracking_to_world() {
+    let mut board = Board::default();
+    board.set_continuity_tracking(false);
+    assert!(!board.world().continuity_tracking());
+    board.set_continuity_tracking(true);
+    assert!(board.world().continuity_tracking());
+}

@@ -1,10 +1,10 @@
 {
-  "commit": "4755d834399f28d71488825a95674047dae11dd2",
+  "commit": "cdd11b7fc0375f422f4ef67a9b1d31f42583b506",
   "files": {
     "Cargo.toml": "cf50cd31c538d19e43319a0def9c18687b498ec016274bafa01fe4b028448deb",
     "THIRD_PARTY.md": "68f43a22c155e8602fb1d1f35bd8e170d8f07b598d4458c64369cb3fe6ea2383",
     "src/analysis.rs": "207d97eadc17e4de8841b3528b97778f5e3cb3642372861ba1afb15b72ee6ec7",
-    "src/board.rs": "9b873f7ab2f61f2681f28aaa9eb9899374dcb8024abbbf1e12e12a2a116adb46",
+    "src/board.rs": "79180fbc3f904d1eba959c78e31f58d4aa8d3000e66c075e7018ab4c2e96f3fd",
     "src/command.rs": "f4978636072c8bd502c722b8d0c8400d6c9050a71b57dbab681d0201a82cc1b8",
     "src/conic.rs": "08fed4de30c3d93134bed90e45751e26e145478545e7f25368b0d4fb6dc641a8",
     "src/dynexpr.rs": "4f331d1e7dfd1c7e9982d21b14cbcd95f3592cce42043882b650f6eb5ca7b5f6",
@@ -20,6 +20,6 @@
     "src/symbolic.rs": "0b54a32b32b42942caafae790d15030fea370c97e79aa926ae063ee9199dbec4",
     "src/tests.rs": "2175cd81a000c0c93df0afb1ccdd70bb9e7b69ed54519218bc2547aefc2a3a93",
     "tests/audit.rs": "a18ed3dc24ef5d9028530c07bfff25d9b861d7ab965a07062c7049c018ad0452",
-    "tests/board.rs": "f95b2fd31f825ee223a018248fa11291447c865ead98cb2c50eae03e6bba86ad"
+    "tests/board.rs": "00bc3d89c77131a2bf146907413ce90b458e5cc99f41aac95b601aee7f1bb37a"
   }
 }
