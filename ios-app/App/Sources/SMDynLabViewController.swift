@@ -19,6 +19,7 @@ final class SMDynLabViewController: UIViewController, UITextViewDelegate, UIText
   }
 
   private let execBlock: ([String: Any]) -> [String: Any]?
+  var onPinned: (() -> Void)?
   private let drivers: [DriverOption]
   private let tokens: [TokenOption]
   private let paramNames: [String]
@@ -26,7 +27,9 @@ final class SMDynLabViewController: UIViewController, UITextViewDelegate, UIText
 
   private var selectedDriver = 0
   private var steps = 140
+  private var lastValidLines: [String] = []
   private let exprView = UITextView()
+  private let pinBtn = SFDesignTokens.button(type: .system)
   private let xExprField = UITextField()
   private let stepsSeg = UISegmentedControl(items: ["60", "140", "280"])
   private let statusLabel = UILabel()
@@ -83,6 +86,18 @@ final class SMDynLabViewController: UIViewController, UITextViewDelegate, UIText
     title.font = .systemFont(ofSize: 18, weight: .semibold)
     title.textColor = .label
     title.translatesAutoresizingMaskIntoConstraints = false
+    var pinCfg = UIButton.Configuration.tinted()
+    pinCfg.title = "钉住到画布"
+    pinCfg.image = UIImage(systemName: "pin")
+    pinCfg.imagePadding = 5
+    pinCfg.cornerStyle = .capsule
+    pinCfg.baseForegroundColor = SFDesignTokens.brandText
+    pinCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+    pinBtn.configuration = pinCfg
+    pinBtn.accessibilityIdentifier = "dynlab.pin"
+    pinBtn.translatesAutoresizingMaskIntoConstraints = false
+    pinBtn.addAction(UIAction { [weak self] _ in self?.pinValidLinesToCanvas() }, for: .touchUpInside)
+
     let closeBtn = SFDesignTokens.button(type: .close)
     closeBtn.accessibilityLabel = "关闭自由表达式实验室"
     closeBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -91,6 +106,7 @@ final class SMDynLabViewController: UIViewController, UITextViewDelegate, UIText
     sep.backgroundColor = UIColor.separator.withAlphaComponent(0.45)
     sep.translatesAutoresizingMaskIntoConstraints = false
     header.addSubview(title)
+    header.addSubview(pinBtn)
     header.addSubview(closeBtn)
     header.addSubview(sep)
     view.addSubview(header)
@@ -242,6 +258,8 @@ final class SMDynLabViewController: UIViewController, UITextViewDelegate, UIText
       title.centerYAnchor.constraint(equalTo: header.centerYAnchor),
       closeBtn.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
       closeBtn.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+      pinBtn.trailingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: -10),
+      pinBtn.centerYAnchor.constraint(equalTo: header.centerYAnchor),
       sep.leadingAnchor.constraint(equalTo: header.leadingAnchor),
       sep.trailingAnchor.constraint(equalTo: header.trailingAnchor),
       sep.bottomAnchor.constraint(equalTo: header.bottomAnchor),
@@ -354,6 +372,8 @@ final class SMDynLabViewController: UIViewController, UITextViewDelegate, UIText
       summary.append(NSAttributedString(string: "\(expr) = \(valStr)  [\(dimShort)\(ratioTag)]", attributes: [.foregroundColor: UIColor.label]))
     }
     statusLabel.attributedText = summary
+    lastValidLines = validLines
+    pinBtn.isEnabled = !validLines.isEmpty
 
     guard !validLines.isEmpty, !drivers.isEmpty else {
       chart.allSeries = []
@@ -405,6 +425,24 @@ final class SMDynLabViewController: UIViewController, UITextViewDelegate, UIText
       infos.append(part)
     }
     metaLabel.text = infos.joined(separator: "   |   ") + (xExpr.isEmpty ? "" : "   (横轴: \(xExpr))")
+  }
+
+  private func pinValidLinesToCanvas() {
+    guard !lastValidLines.isEmpty else { return }
+    for (i, expr) in lastValidLines.enumerated() {
+      let id = "pf_dyn_\(Int(Date().timeIntervalSince1970 * 1000))_\(i)"
+      _ = execBlock([
+        "action": "pin_formula",
+        "id": id,
+        "expr": expr,
+        "x": 24.0,
+        "y": 92.0 + Double(i) * 44.0,
+        "scale": "M",
+        "showExact": true,
+      ])
+    }
+    onPinned?()
+    metaLabel.text = "已将 \(lastValidLines.count) 条算式钉住到画布（可拖拽位置、切 M/L/XL 或点 × 移除）"
   }
 
   func textViewDidChange(_ textView: UITextView) {

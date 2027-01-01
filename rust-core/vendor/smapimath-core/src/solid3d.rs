@@ -135,33 +135,16 @@ impl Default for SolidConfig {
     }
 }
 
-fn json_get_raw<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let mut val = rest[colon + 1..].trim_start();
-    if val.starts_with('"') {
-        val = &val[1..];
-        let end = val.find('"')?;
-        Some(&val[..end])
-    } else {
-        let end = val
-            .find(|c: char| matches!(c, ',' | '}' | ']' | ' ' | '\n' | '\r' | '\t'))
-            .unwrap_or(val.len());
-        Some(&val[..end])
-    }
-}
-
 fn parse_config(json: &str) -> SolidConfig {
     let mut cfg = SolidConfig::default();
-    if let Some(s) = json_get_raw(json, "kind") {
-        if !s.is_empty() {
-            cfg.kind = s.to_owned();
-        }
+    let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(json) else {
+        return cfg;
+    };
+    if let Some(s) = obj.get("kind").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        cfg.kind = s.to_owned();
     }
-    let get_f = |k: &str| json_get_raw(json, k).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite());
-    let get_b = |k: &str| json_get_raw(json, k).map(|s| s == "true");
+    let get_f = |k: &str| obj.get(k)?.as_f64().filter(|v| v.is_finite());
+    let get_b = |k: &str| obj.get(k)?.as_bool();
     if let Some(v) = get_f("yaw") {
         cfg.yaw = v;
     }
@@ -1865,4 +1848,16 @@ pub fn export_3d_tikz(cfg_json: &str) -> String {
     }
     out.push_str("\\end{tikzpicture}\n\\end{document}\n");
     out
+}
+
+#[cfg(test)]
+#[test]
+fn audit_json_scope() {
+    for s in [r#"{"extra":{"kind":"sphere"},"kind":"cube"}"#,r#"{"kind":"c\u0075be","extra":[{"kind":"sphere"}]}"#] {
+        assert_eq!(parse_config(s).kind,"cube");
+    }
+    for s in [r#"{"zoom":"3","ortho":0}"#,r#"{"zoom":3"#] {
+        assert_eq!(parse_config(s).zoom,SolidConfig::default().zoom);
+        assert!(parse_config(s).ortho);
+    }
 }

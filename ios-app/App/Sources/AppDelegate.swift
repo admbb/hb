@@ -38,8 +38,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     {
       _ = board.openCardModel(data.base64EncodedString())
     }
-    if env["MATH_EXACT"] == "1" || env["MATH_DUAL_VIEW"] == "1" {
-      board.applyDebugM11(exact: env["MATH_EXACT"] == "1", dualView: env["MATH_DUAL_VIEW"] == "1")
+    if env["MATH_EXACT"] == "1" || env["MATH_DUAL_VIEW"] == "1" || env["MATH_DERIV_ORDER"] == "2" {
+      board.applyDebugM11(
+        exact: env["MATH_EXACT"] == "1",
+        dualView: env["MATH_DUAL_VIEW"] == "1",
+        derivOrder: env["MATH_DERIV_ORDER"] == "2" ? 2 : 1)
     }
     if env["MATH_DIRECTOR"] == "1" {
       board.startDebugDirector()

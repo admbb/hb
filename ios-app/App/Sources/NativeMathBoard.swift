@@ -255,8 +255,12 @@ import UniformTypeIdentifiers
     private var exactLabels = false
     private var dualView = false
     private var dualViewCurve = 0
+    private var derivOrder = 1
     private var continuityTracking = true
     private var derivCursorX: Double?
+    private var commandCatalog: [[String: String]] = []
+    private let cmdSuggestScroll = UIScrollView()
+    private let cmdSuggestStack = UIStackView()
 
     private let directorBar = UIStackView()
     private let directorPrevBtn = SFDesignTokens.button()
@@ -279,6 +283,7 @@ import UniformTypeIdentifiers
     private let derivPanel = UIView()
     private let derivHeader = UIStackView()
     private let derivCurveBtn = SFDesignTokens.button()
+    private let derivOrderBtn = SFDesignTokens.button()
     private let derivTitleLabel = UILabel()
     private let derivReadoutLabel = UILabel()
     private let derivCloseBtn = SFDesignTokens.button()
@@ -724,6 +729,9 @@ import UniformTypeIdentifiers
       ) { [weak self] payload in
         self?.exec(payload)
       }
+      vc.onPinned = { [weak self] in
+        self?.updateMenu()
+      }
       present(vc, animated: true)
     }
 
@@ -1068,6 +1076,27 @@ import UniformTypeIdentifiers
         self.updateMenu(); self.plot.refresh()
       }, for: .touchUpInside)
       derivHeader.addArrangedSubview(derivCurveBtn)
+      var ordCfg = UIButton.Configuration.plain()
+      ordCfg.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 7, bottom: 2, trailing: 7)
+      ordCfg.background.cornerRadius = 9
+      ordCfg.title = "f′"
+      ordCfg.baseForegroundColor = violetInk
+      ordCfg.background.backgroundColor = violetSoft
+      ordCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+        var o = $0; o.font = .systemFont(ofSize: 11, weight: .bold); return o
+      }
+      derivOrderBtn.configuration = ordCfg
+      derivOrderBtn.accessibilityLabel = "切换一阶/二阶导数"
+      derivOrderBtn.accessibilityIdentifier = "deriv.orderToggle"
+      derivOrderBtn.setContentHuggingPriority(.required, for: .horizontal)
+      derivOrderBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+      derivOrderBtn.addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        let next = self.derivOrder >= 2 ? 1 : 2
+        guard self.exec(["action": "set_m11_options", "derivOrder": next]) != nil else { return }
+        self.updateMenu()
+      }, for: .touchUpInside)
+      derivHeader.addArrangedSubview(derivOrderBtn)
       derivHeader.addArrangedSubview(derivTitleLabel)
       derivHeader.addArrangedSubview(derivSpacer)
       derivHeader.addArrangedSubview(derivReadoutLabel)
@@ -1596,6 +1625,26 @@ import UniformTypeIdentifiers
         entryRow.bottomAnchor.constraint(equalTo: entryWrap.bottomAnchor, constant: -7),
       ])
       objects.tableFooterView = entryWrap
+
+      // Command autocomplete bar powered by Rust `command_catalog_json()`
+      cmdSuggestScroll.showsHorizontalScrollIndicator = false
+      cmdSuggestScroll.isHidden = true
+      cmdSuggestScroll.backgroundColor = dockBg
+      cmdSuggestScroll.heightAnchor.constraint(equalToConstant: 36).isActive = true
+      cmdSuggestStack.axis = .horizontal
+      cmdSuggestStack.spacing = 6
+      cmdSuggestStack.alignment = .center
+      cmdSuggestStack.translatesAutoresizingMaskIntoConstraints = false
+      cmdSuggestScroll.addSubview(cmdSuggestStack)
+      NSLayoutConstraint.activate([
+        cmdSuggestStack.leadingAnchor.constraint(equalTo: cmdSuggestScroll.contentLayoutGuide.leadingAnchor, constant: 10),
+        cmdSuggestStack.trailingAnchor.constraint(equalTo: cmdSuggestScroll.contentLayoutGuide.trailingAnchor, constant: -10),
+        cmdSuggestStack.topAnchor.constraint(equalTo: cmdSuggestScroll.contentLayoutGuide.topAnchor, constant: 3),
+        cmdSuggestStack.bottomAnchor.constraint(equalTo: cmdSuggestScroll.contentLayoutGuide.bottomAnchor, constant: -3),
+        cmdSuggestStack.heightAnchor.constraint(equalToConstant: 30),
+      ])
+      algebra.addArrangedSubview(cmdSuggestScroll)
+      loadCommandCatalog()
 
       // Function value table panel
       buildValueTablePanel()
@@ -3106,6 +3155,19 @@ import UniformTypeIdentifiers
             self.updateMenu()
           }, for: .touchUpInside)
           c.addArrangedSubview(scaleBtn)
+          let rmBtn = SFDesignTokens.button()
+          rmBtn.tag = 103
+          rmBtn.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 9.5, weight: .bold)), for: .normal)
+          rmBtn.tintColor = ink3
+          rmBtn.accessibilityLabel = "移除置顶算式"
+          rmBtn.widthAnchor.constraint(equalToConstant: 20).isActive = true
+          rmBtn.heightAnchor.constraint(equalToConstant: 20).isActive = true
+          rmBtn.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            _ = self.exec(["action": "remove_pinned_formula", "id": id])
+            self.updateMenu()
+          }, for: .touchUpInside)
+          c.addArrangedSubview(rmBtn)
           let pan = UIPanGestureRecognizer(target: self, action: #selector(dragPinnedFormula(_:)))
           c.addGestureRecognizer(pan)
           view.addSubview(c)
@@ -3220,34 +3282,69 @@ import UniformTypeIdentifiers
       derivSurface.zoom = plot.zoom
       derivSurface.paperTheme = plot.paperTheme
       let c = curvesState[ci]
-      let sym = c["symbolicDerivative"] as? String ?? ""
-      derivCurveBtn.setTitle("f\(ci + 1)′(x)", for: .normal)
+      let isSecond = derivOrder >= 2
+      let sym = isSecond
+        ? (c["symbolicDerivative2"] as? String ?? "")
+        : (c["symbolicDerivative"] as? String ?? "")
+      let prime = isSecond ? "″" : "′"
+      let emerald = isDarkTheme
+        ? UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1)
+        : UIColor(red: 0.02, green: 0.59, blue: 0.41, alpha: 1)
+      let emeraldSoft = emerald.withAlphaComponent(isDarkTheme ? 0.22 : 0.12)
+      let tint = isSecond ? emerald : violetInk
+      let tintBg = isSecond ? emeraldSoft : violetSoft
+      derivCurveBtn.setTitle("f\(ci + 1)\(prime)(x)", for: .normal)
+      if var dcCfg = derivCurveBtn.configuration {
+        dcCfg.baseForegroundColor = tint
+        dcCfg.background.backgroundColor = tintBg
+        derivCurveBtn.configuration = dcCfg
+      }
+      if var oCfg = derivOrderBtn.configuration {
+        oCfg.title = isSecond ? "f″" : "f′"
+        oCfg.baseForegroundColor = tint
+        oCfg.background.backgroundColor = tintBg
+        derivOrderBtn.configuration = oCfg
+      }
+      derivTitleLabel.textColor = tint
       derivCurveBtn.menu = UIMenu(children: curvesState.enumerated().map { idx, item in
         let raw = item["raw"] as? String ?? "f\(idx + 1)"
-        return UIAction(title: "f\(idx + 1)′(x) · \(raw)", state: idx == ci ? .on : .off) { [weak self] _ in
+        return UIAction(title: "f\(idx + 1)\(prime)(x) · \(raw)", state: idx == ci ? .on : .off) { [weak self] _ in
           guard let self, self.exec(["action": "set_m11_options", "dualViewCurve": idx]) != nil else { return }
           self.updateMenu()
         }
       })
-      derivTitleLabel.text = sym.isEmpty ? "导函数" : "= \(sym)"
+      derivTitleLabel.text = sym.isEmpty ? (isSecond ? "二阶导函数" : "导函数") : "= \(sym)"
       updateDerivReadout()
       derivSurface.render()
     }
 
     private func updateDerivReadout() {
+      let isSecond = derivOrder >= 2
       guard !curvesState.isEmpty, let wx = derivCursorX else {
-        derivReadoutLabel.text = "滑动查看 f′(x)"
+        derivReadoutLabel.text = isSecond ? "滑动查看 f″(x)" : "滑动查看 f′(x)"
         return
       }
       let ci = min(max(0, dualViewCurve), curvesState.count - 1)
-      let eps = max(1e-5, 1e-4 / max(plot.zoom, 1) * 60)
-      let y1 = sf_math_eval(session.id, UInt32(ci), wx + eps)
-      let y0 = sf_math_eval(session.id, UInt32(ci), wx - eps)
-      if y1.isFinite && y0.isFinite {
-        let dy = (y1 - y0) / (2 * eps)
-        derivReadoutLabel.text = String(format: "x=%.2f  f′=%.2f", wx, dy)
+      let eps = max(1e-4, 4e-4 / max(plot.zoom, 1) * 60)
+      if isSecond {
+        let yp = sf_math_eval(session.id, UInt32(ci), wx + eps)
+        let yc = sf_math_eval(session.id, UInt32(ci), wx)
+        let ym = sf_math_eval(session.id, UInt32(ci), wx - eps)
+        if yp.isFinite && yc.isFinite && ym.isFinite {
+          let d2 = (yp - 2 * yc + ym) / (eps * eps)
+          derivReadoutLabel.text = String(format: "x=%.2f  f″=%.2f", wx, d2)
+        } else {
+          derivReadoutLabel.text = String(format: "x=%.2f  无定义", wx)
+        }
       } else {
-        derivReadoutLabel.text = String(format: "x=%.2f  无定义", wx)
+        let y1 = sf_math_eval(session.id, UInt32(ci), wx + eps)
+        let y0 = sf_math_eval(session.id, UInt32(ci), wx - eps)
+        if y1.isFinite && y0.isFinite {
+          let dy = (y1 - y0) / (2 * eps)
+          derivReadoutLabel.text = String(format: "x=%.2f  f′=%.2f", wx, dy)
+        } else {
+          derivReadoutLabel.text = String(format: "x=%.2f  无定义", wx)
+        }
       }
     }
 
@@ -3309,6 +3406,7 @@ import UniformTypeIdentifiers
       exactLabels = st["exactLabels"] as? Bool ?? false
       dualView = st["dualView"] as? Bool ?? false
       dualViewCurve = st["dualViewCurve"] as? Int ?? 0
+      derivOrder = st["derivOrder"] as? Int ?? 1
       continuityTracking = st["continuityTracking"] as? Bool ?? true
       if let dir = st["director"] as? [String: Any] {
         directorEnabled = dir["enabled"] as? Bool ?? false
@@ -3878,11 +3976,61 @@ import UniformTypeIdentifiers
       }
     }
 
+    // MARK: - Command Catalog Autocomplete (command_catalog_json)
+    private func loadCommandCatalog() {
+      guard let res = session.exec(["action": "command_catalog"]),
+        let raw = res["catalog"] as? String,
+        let data = raw.data(using: .utf8),
+        let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: String]]
+      else { return }
+      commandCatalog = arr
+    }
+
+    private func updateCommandSuggestions() {
+      let query = (input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard !query.isEmpty, !commandCatalog.isEmpty else {
+        cmdSuggestScroll.isHidden = true
+        return
+      }
+      let matches = commandCatalog.filter { item in
+        let name = (item["name"] ?? "").lowercased()
+        let zh = (item["zh"] ?? "").lowercased()
+        let sig = (item["sig"] ?? "").lowercased()
+        return name.contains(query) || zh.contains(query) || sig.contains(query)
+      }.prefix(8)
+      cmdSuggestStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      if matches.isEmpty {
+        cmdSuggestScroll.isHidden = true
+        return
+      }
+      for item in matches {
+        let sig = item["sig"] ?? item["name"] ?? ""
+        let zh = item["zh"] ?? ""
+        var cfg = UIButton.Configuration.tinted()
+        cfg.title = zh.isEmpty ? sig : "\(zh) · \(sig)"
+        cfg.baseForegroundColor = SFDesignTokens.brandText.resolvedColor(with: traitCollection)
+        cfg.cornerStyle = .capsule
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 10, bottom: 3, trailing: 10)
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+          var o = $0; o.font = .systemFont(ofSize: 11.5, weight: .medium); return o
+        }
+        let b = SFDesignTokens.button(configuration: cfg, primaryAction: UIAction { [weak self] _ in
+          guard let self else { return }
+          self.input.text = sig
+          self.cmdSuggestScroll.isHidden = true
+          self.input.becomeFirstResponder()
+        })
+        cmdSuggestStack.addArrangedSubview(b)
+      }
+      cmdSuggestScroll.isHidden = false
+    }
+
     // MARK: - Formula Submit & Analysis
     @objc private func clearSelectionIfEmpty() {
       if input.text?.isEmpty == true {
         input.placeholder = slot < 0 ? "输入公式或指令…" : "修改函数"
       }
+      updateCommandSuggestions()
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
@@ -4004,8 +4152,8 @@ import UniformTypeIdentifiers
     }
 
     #if DEBUG
-    func applyDebugM11(exact: Bool, dualView: Bool) {
-      if exec(["action": "set_m11_options", "exactLabels": exact, "dualView": dualView]) != nil {
+    func applyDebugM11(exact: Bool, dualView: Bool, derivOrder: Int = 1) {
+      if exec(["action": "set_m11_options", "exactLabels": exact, "dualView": dualView, "derivOrder": derivOrder]) != nil {
         if isViewLoaded { updateMenu(); plot.refresh() }
       }
     }

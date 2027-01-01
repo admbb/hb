@@ -422,3 +422,34 @@ fn attach_point_reorders_and_preserves_geometry() {
     b.history(false).unwrap();
     assert_eq!(b.document().nodes[0].kind, "point");
 }
+
+#[test]
+fn audit_01_board_recovery_preserves_scene_and_undo() {
+    let mut b = Board::default();
+    b.curve(None, "x^2").unwrap();
+    b.construct(1, [2., 4., 0., 0.], 0.1).unwrap();
+    let prev = b.document().clone();
+    let prev_val = b.value(0);
+    assert!(b.can_undo());
+
+    for bad in ["x＋1", "数学", "x²+（1）"] {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.curve(None, bad)));
+        assert!(matches!(res, Ok(Err(_))), "expected Err without panic for {bad}");
+        assert_eq!(b.document(), &prev);
+        assert_eq!(b.value(0).map(f64::to_bits), prev_val.map(f64::to_bits));
+        assert!(b.can_undo());
+    }
+
+    // Subsequent valid edit must succeed.
+    b.curve(Some(0), "x^2+1").unwrap();
+    assert!((b.world().eval(0, 2.) - 5.).abs() < 1e-12);
+    assert!(b.can_undo());
+}
+
+#[test]
+fn audit_07_board_cusp_extremum_node() {
+    let mut b = Board::default();
+    b.curve(None, "abs(x)").unwrap();
+    b.analyze(0, 17, -1., 1.).unwrap();
+    check(&b, 0, 0., 0.);
+}

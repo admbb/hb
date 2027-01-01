@@ -883,7 +883,13 @@ impl World {
             if branch > 0 {
                 return NONE;
             }
-            let q = intersect(val, axis_line, false);
+            let q = intersect_bounded(
+                val,
+                self.linear_bounds(i, val),
+                axis_line,
+                LinearBounds::Infinite,
+                false,
+            );
             if let Pt(p) = q {
                 if !self.bounded(i, p) {
                     return NONE;

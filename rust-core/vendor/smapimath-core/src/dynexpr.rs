@@ -462,12 +462,8 @@ pub fn eval_ast(
                 '-' => lv - rv,
                 '*' => lv * rv,
                 '/' => {
-                    // Strict singularity guard: |denominator| < 1e-5 => NaN
-                    if rv.abs() < 1e-5 {
-                        f64::NAN
-                    } else {
-                        lv / rv
-                    }
+                    let quotient = lv / rv;
+                    if quotient.is_finite() { quotient } else { f64::NAN }
                 }
                 '^' => {
                     let v = lv.powf(rv);
@@ -482,18 +478,12 @@ pub fn eval_ast(
                 return f64::NAN;
             }
             match name.as_str() {
-                "sqrt" => {
-                    if x < -1e-9 {
-                        f64::NAN
-                    } else {
-                        x.max(0.).sqrt()
-                    }
-                }
+                "sqrt" => x.sqrt(),
                 "abs" => x.abs(),
                 "sin" => x.sin(),
                 "cos" => x.cos(),
                 "tan" => {
-                    if x.cos().abs() < 1e-5 {
+                    if x.abs() % std::f64::consts::PI == std::f64::consts::FRAC_PI_2 {
                         f64::NAN
                     } else {
                         x.tan()
@@ -636,6 +626,13 @@ fn measure_node(world: &World, ni: usize) -> f64 {
     if ni >= world.values.len() {
         return f64::NAN;
     }
+    // Coincident endpoints have distance zero even when their supporting
+    // line is undefined. Measure the points directly in that case.
+    if let Some(&[2., a, b, _]) = world.inputs.get(ni) {
+        if let (Shape::Pt(p), Shape::Pt(q)) = (world.value(a as usize), world.value(b as usize)) {
+            return (p - q).len();
+        }
+    }
     match world.value(ni) {
         Shape::Circle(_, r) => r,
         Shape::Pt(p) => {
@@ -645,6 +642,22 @@ fn measure_node(world: &World, ni: usize) -> f64 {
         Shape::Line(..) => world.metric(ni),
         Shape::Bad(_) => f64::NAN,
     }
+}
+
+// Certify |AP| + |PB| = |AB| only when the driver is constrained to AB.
+// Numerical agreement alone cannot establish an identity.
+fn segment_sum(world: &World, driver: usize, ast: &Node, tokens: &[String], ids: &[i32]) -> Option<f64> {
+    let Node::Bin('+', lhs, rhs) = ast else { return None };
+    let [9., host, -1., _] = world.inputs[driver] else { return None };
+    let [2., a, b, _] = *world.inputs.get(host as usize)? else { return None };
+    let endpoint = |term: &Node| {
+        let Node::Var(name) = term else { return None };
+        let slot = tokens.iter().position(|t| t == name)?;
+        let [2., p, q, _] = *world.inputs.get(*ids.get(slot)? as usize)? else { return None };
+        if p == driver as f64 { Some(q) } else if q == driver as f64 { Some(p) } else { None }
+    };
+    let pair = (endpoint(lhs)?, endpoint(rhs)?);
+    (pair == (a, b) || pair == (b, a)).then(|| world.metric(host as usize))
 }
 
 pub fn sweep_dyn_exprs_json(
@@ -806,13 +819,13 @@ pub fn sweep_dyn_exprs_json(
     );
     for (i, v) in ts.iter().enumerate() {
         if i > 0 { out.push(','); }
-        let _ = write!(out, "{v:.5}");
+        let _ = write!(out, "{v}");
     }
     out.push_str("],\"xs\":[");
     for (i, v) in xs.iter().enumerate() {
         if i > 0 { out.push(','); }
         if v.is_finite() {
-            let _ = write!(out, "{v:.5}");
+            let _ = write!(out, "{v}");
         } else {
             out.push_str("null");
         }
@@ -822,15 +835,19 @@ pub fn sweep_dyn_exprs_json(
         if si > 0 { out.push(','); }
         let (y_min, y_max, clipped) = robust_y_bounds(ys);
         let finite: Vec<f64> = ys.iter().copied().filter(|v| v.is_finite()).collect();
-        let (invariant, exact_val) = if finite.len() >= (steps / 2).max(4) {
-            let fmin = finite.iter().copied().fold(f64::INFINITY, f64::min);
-            let fmax = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let is_inv = (fmax - fmin) < 1e-4;
-            let ex = if is_inv { symbolic::format_exact(finite[0]) } else { String::new() };
-            (is_inv, ex)
-        } else {
-            (false, String::new())
-        };
+        let min = finite.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let spread = max - min;
+        let tolerance = 32. * f64::EPSILON * max.abs().max(min.abs());
+        let stable = finite.len() == ys.len() && spread <= tolerance;
+        let ratio = finite.len() as f64 / ys.len() as f64;
+        let certified = segment_sum(world, driver_idx, &asts[si], &tokens, token_node_ids)
+            .filter(|v| stable && v.is_finite() && (v - min).abs() <= tolerance);
+        let invariant = certified.is_some();
+        let exact_val = certified.map(symbolic::format_exact).unwrap_or_default();
+        let number = |v: f64| if v.is_finite() { v.to_string() } else { "null".into() };
+        let spread = number(spread);
+        let tolerance = number(tolerance);
         // Local extrema extraction on fine sweeps
         let mut extrema: Vec<(f64, f64, f64)> = Vec::new();
         if steps >= 120 {
@@ -853,14 +870,14 @@ pub fn sweep_dyn_exprs_json(
         for (i, v) in ys.iter().enumerate() {
             if i > 0 { out.push(','); }
             if v.is_finite() {
-                let _ = write!(out, "{v:.5}");
+                let _ = write!(out, "{v}");
             } else {
                 out.push_str("null");
             }
         }
         let _ = write!(
             out,
-            "],\"yMin\":{y_min:.5},\"yMax\":{y_max:.5},\"clipped\":{clipped},\"invariant\":{invariant},\"exactVal\":\"{}\",\"extrema\":[",
+            "],\"spread\":{spread},\"validRatio\":{ratio},\"tolerance\":{tolerance},\"sampleStable\":{stable},\"yMin\":{y_min},\"yMax\":{y_max},\"clipped\":{clipped},\"invariant\":{invariant},\"exactVal\":\"{}\",\"extrema\":[",
             json_escape(&exact_val)
         );
         for (ei, &(et, ex, ey)) in extrema.iter().enumerate() {

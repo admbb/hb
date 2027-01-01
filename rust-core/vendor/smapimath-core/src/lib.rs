@@ -87,7 +87,46 @@ fn at(s: Shape, t: f64) -> Shape {
         _ => NONE,
     }
 }
-fn intersect(a: Shape, b: Shape, second: bool) -> Shape {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinearBounds {
+    Infinite,
+    Ray,
+    Segment,
+}
+
+fn in_linear_bounds(bounds: LinearBounds, t: f64) -> bool {
+    match bounds {
+        LinearBounds::Infinite => true,
+        LinearBounds::Ray => t >= -1e-10,
+        LinearBounds::Segment => (-1e-10..=1. + 1e-10).contains(&t),
+    }
+}
+
+fn project_interval(origin: P, dir: P, bounds: LinearBounds, base: P, axis_u: P) -> (f64, f64) {
+    let s0 = (origin - base).dot(axis_u);
+    match bounds {
+        LinearBounds::Infinite => (f64::NEG_INFINITY, f64::INFINITY),
+        LinearBounds::Ray => {
+            if dir.dot(axis_u) >= 0. {
+                (s0, f64::INFINITY)
+            } else {
+                (f64::NEG_INFINITY, s0)
+            }
+        }
+        LinearBounds::Segment => {
+            let s1 = (origin + dir - base).dot(axis_u);
+            (s0.min(s1), s0.max(s1))
+        }
+    }
+}
+
+fn intersect_bounded(
+    a: Shape,
+    ba: LinearBounds,
+    b: Shape,
+    bb: LinearBounds,
+    second: bool,
+) -> Shape {
     let pair = |base: P, dir: P, h2: f64, r: f64| {
         let eps = 1e-12 * r * r;
         if h2 < -eps || second && h2 <= eps {
@@ -98,32 +137,55 @@ fn intersect(a: Shape, b: Shape, second: bool) -> Shape {
             point(base + dir * (if second { -1. } else { 1. } * h2.sqrt()))
         }
     };
-    let inside = |bounded: bool, t: f64| !bounded || (-1e-10..=1. + 1e-10).contains(&t);
     match (a, b) {
-        (Line(p, d, s), Line(q, e, t)) => {
+        (Line(p, d, _), Line(q, e, _)) => {
+            let dl = d.len();
+            let el = e.len();
+            if dl < 1e-15 || el < 1e-15 {
+                return DEGENERATE;
+            }
             let det = d.normal().dot(e);
             let v = q - p;
-            if det.abs() <= 1e-12 * d.len() * e.len() {
-                return if d.normal().dot(v).abs() <= 1e-12 * d.len() {
-                    MULTIPLE
-                } else {
-                    NONE
-                };
+            if det.abs() <= 1e-12 * dl * el {
+                let scale = dl.max(el).max(v.len());
+                let perp_dist = d.normal().dot(v).abs() / dl;
+                if perp_dist > 16. * f64::EPSILON * scale {
+                    return NONE;
+                }
+                let u = d * (1. / dl);
+                let (a0, a1) = project_interval(p, d, ba, p, u);
+                let (b0, b1) = project_interval(q, e, bb, p, u);
+                let lo = a0.max(b0);
+                let hi = a1.min(b1);
+                let eps = 16. * f64::EPSILON * scale;
+                if hi < lo - eps {
+                    return NONE;
+                }
+                if lo.is_finite() && hi.is_finite() && hi <= lo + eps {
+                    return if second {
+                        NONE
+                    } else {
+                        point(p + u * (0.5 * (lo + hi)))
+                    };
+                }
+                return MULTIPLE;
             }
             let u = v.normal().dot(e) / det;
-            if !second && inside(s, u) && inside(t, v.normal().dot(d) / det) {
+            let t = v.normal().dot(d) / det;
+            if !second && in_linear_bounds(ba, u) && in_linear_bounds(bb, t) {
                 point(p + d * u)
             } else {
                 NONE
             }
         }
-        (Line(p, d, s), Circle(c, r)) | (Circle(c, r), Line(p, d, s)) => {
+        (Line(p, d, _), Circle(c, r)) | (Circle(c, r), Line(p, d, _)) => {
+            let lb = if matches!(a, Line(..)) { ba } else { bb };
             let unit = d * (1. / d.len());
             let base = p + unit * (c - p).dot(unit);
             let v = base - c;
             let h = pair(base, unit, r * r - v.dot(v), r);
             if let Pt(z) = h {
-                if !inside(s, (z - p).dot(d) / d.dot(d)) {
+                if !in_linear_bounds(lb, (z - p).dot(d) / d.dot(d)) {
                     return NONE;
                 }
             }
@@ -145,6 +207,15 @@ fn intersect(a: Shape, b: Shape, second: bool) -> Shape {
         _ => NONE,
     }
 }
+
+#[cfg(test)]
+fn intersect(a: Shape, b: Shape, second: bool) -> Shape {
+    let bounds_of = |s: Shape| match s {
+        Line(_, _, true) => LinearBounds::Segment,
+        _ => LinearBounds::Infinite,
+    };
+    intersect_bounded(a, bounds_of(a), b, bounds_of(b), second)
+}
 impl Shape {
     fn row(self) -> [f64; 5] {
         let n = f64::NAN;
@@ -159,6 +230,8 @@ impl Shape {
 #[derive(Clone)]
 pub struct World {
     formulas: Vec<Option<Expr>>,
+    sources: Vec<String>,
+    node_sources: Vec<Option<String>>,
     inputs: Vec<[f64; 4]>,
     values: Vec<Shape>,
     param_names: Vec<String>,
@@ -179,6 +252,8 @@ impl Default for World {
     fn default() -> Self {
         Self {
             formulas: Vec::new(),
+            sources: Vec::new(),
+            node_sources: Vec::new(),
             inputs: Vec::new(),
             values: Vec::new(),
             param_names: ["a", "b", "c", "d", "k", "m", "n", "r"]
@@ -477,6 +552,10 @@ impl World {
         if self.node_exprs.len() <= i {
             self.node_exprs.resize_with(i + 1, Vec::new);
         }
+        if self.node_sources.len() <= i {
+            self.node_sources.resize(i + 1, None);
+        }
+        self.node_sources[i] = Some(exprs_sep.to_owned());
         self.node_exprs[i] = compiled;
         true
     }
@@ -530,6 +609,27 @@ impl World {
         if i >= MAX_CURVES {
             return -1;
         }
+        // Ref owns a snapshot. Rebind in lexical order, including previously
+        // invalid descendants so a repaired definition restores the chain.
+        if self.sources.len() <= i {
+            self.sources.resize(i + 1, String::new());
+        }
+        self.sources[i] = if s.len() <= 2048 { s.to_owned() } else { String::new() };
+        let result = self.compile_slot(i, s);
+        for j in i + 1..self.sources.len() {
+            let source = self.sources[j].clone();
+            self.compile_slot(j, &source);
+        }
+        for j in 0..self.node_sources.len() {
+            if let Some(source) = self.node_sources[j].clone() {
+                let spec = self.specs[j].clone();
+                self.node_exprs[j].clear();
+                self.define_expr(j, &spec.kind, &source, &spec.refs, spec.count);
+            }
+        }
+        result
+    }
+    fn compile_slot(&mut self, i: usize, s: &str) -> i32 {
         if self.formulas.len() <= i {
             self.formulas.resize_with(i + 1, || None);
         }
@@ -617,6 +717,13 @@ impl World {
             self.projection(i, -1., x, y)
         }
     }
+    fn linear_bounds(&self, i: usize, shape: Shape) -> LinearBounds {
+        match shape {
+            Line(_, _, true) => LinearBounds::Segment,
+            Line(..) if self.kind(i) == "ray" => LinearBounds::Ray,
+            _ => LinearBounds::Infinite,
+        }
+    }
     fn all_crossings(&self, i: usize, j: usize) -> Vec<P> {
         let a = self.value(i);
         let b = self.value(j);
@@ -625,9 +732,11 @@ impl World {
         let pb = self.paths.get(j).unwrap_or(&empty);
         let is_ext = |p: &Path| matches!(p, Path::Arc(..) | Path::Focus(..) | Path::Five(..));
         if !is_ext(pa) && !is_ext(pb) {
+            let ba = self.linear_bounds(i, a);
+            let bb = self.linear_bounds(j, b);
             let mut out = Vec::new();
             for br in [false, true] {
-                if let Pt(p) = intersect(a, b, br) {
+                if let Pt(p) = intersect_bounded(a, ba, b, bb, br) {
                     if self.bounded(i, p)
                         && self.bounded(j, p)
                         && out.iter().all(|prev: &P| (*prev - p).len() > 1e-7)
@@ -825,7 +934,9 @@ impl World {
             if branch >= 2 {
                 return NONE;
             }
-            let q = intersect(a, b, branch != 0);
+            let ba = self.linear_bounds(i, a);
+            let bb = self.linear_bounds(j, b);
+            let q = intersect_bounded(a, ba, b, bb, branch != 0);
             if let Pt(p) = q {
                 if !self.bounded(i, p) || !self.bounded(j, p) {
                     return NONE;
@@ -865,6 +976,16 @@ impl World {
         }
         let rows = data[3..].chunks_exact(4);
         for (i, row) in rows.clone().enumerate() {
+            let forward = |ci: f64| self.expr(ci as usize)
+                .is_some_and(|e| e.node_deps.iter().any(|&p| p >= i));
+            if (row[0] == 10. && forward(row[1]))
+                || (row[0] == 12. && self.specs.get(i).is_some_and(|spec| {
+                    board::function_slots(&spec.kind).iter().any(|&slot|
+                        spec.refs.get(slot).is_some_and(|&ci| forward(ci)))
+                }))
+            {
+                return vec![];
+            }
             let count = match row[0] as usize {
                 0 | 1 | 10 | 12 => 0,
                 2..=8 => 2,
@@ -921,9 +1042,6 @@ impl World {
             let row: [f64; 4] = r.try_into().unwrap();
             let [op, x, y, z] = row;
             let (a, b) = (x as usize, y as usize);
-            if op == 0. {
-                self.values[i] = Bad(5)
-            }
             let needs = self.inputs.get(i) != Some(&row)
                 || match op as usize {
                     2..=8 => dirty[a] || dirty[b],
@@ -938,13 +1056,7 @@ impl World {
                             }
                             s.refs[..s.count].iter().any(|&j| dirty[j as usize])
                                 || {
-                                    let slots: &[usize] = match s.kind.as_str() {
-                                        "cross" | "areaBetween" => &[0, 1],
-                                        "meet" => &[1],
-                                        "root" | "extreme" | "deriv" | "tangent" | "area"
-                                        | "dynTangent" | "dynArea" | "curveAxis" => &[0],
-                                        _ => &[],
-                                    };
+                                    let slots = board::function_slots(&s.kind);
                                     slots.iter().any(|j| {
                                         s.refs
                                             .get(*j)
@@ -965,7 +1077,7 @@ impl World {
             } else {
                 self.inputs[i] = row
             }
-            if !needs || op == 0. {
+            if !needs {
                 continue;
             }
             dirty[i] = true;
@@ -973,6 +1085,7 @@ impl World {
             self.paths[i] = Path::Empty;
             self.metrics[i] = f64::NAN;
             let v = match (op as usize, self.value(a), self.value(b)) {
+                (0, _, _) => Bad(5),
                 (1, _, _) => point(P(x, y)),
                 (2 | 3, Pt(p), Pt(q)) => line(p, q, op == 2.),
                 (4, Pt(p), Pt(q)) => circle(p, (p - q).len()),
@@ -992,32 +1105,36 @@ impl World {
                         cached
                     } else if self.continuity_tracking && had_prev {
                         let cands = self.all_crossings(a, b);
-                        let sibs: Vec<(usize, usize, Option<P>)> = all_rows
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, sr)| {
-                                sr[0] == 8.
-                                    && ((sr[1] as usize == a && sr[2] as usize == b)
-                                        || (sr[1] as usize == b && sr[2] as usize == a))
-                            })
-                            .map(|(si, sr)| {
-                                let br = sr[3].round().max(0.) as usize;
-                                let prev = prev_values.get(si).and_then(|s| match s {
-                                    Pt(p) => Some(*p),
-                                    _ => None,
-                                });
-                                (si, br, prev)
-                            })
-                            .collect();
-                        let assigned = Self::assign_continuous_branches(&cands, &sibs);
-                        let mut mine = NONE;
-                        for (si, sh) in assigned {
-                            if si == i {
-                                mine = sh;
+                        if cands.len() < 2 {
+                            self.cross(a, b, z.round().max(0.) as usize)
+                        } else {
+                            let sibs: Vec<(usize, usize, Option<P>)> = all_rows
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, sr)| {
+                                    sr[0] == 8.
+                                        && ((sr[1] as usize == a && sr[2] as usize == b)
+                                            || (sr[1] as usize == b && sr[2] as usize == a))
+                                })
+                                .map(|(si, sr)| {
+                                    let br = sr[3].round().max(0.) as usize;
+                                    let prev = prev_values.get(si).and_then(|s| match s {
+                                        Pt(p) => Some(*p),
+                                        _ => None,
+                                    });
+                                    (si, br, prev)
+                                })
+                                .collect();
+                            let assigned = Self::assign_continuous_branches(&cands, &sibs);
+                            let mut mine = NONE;
+                            for (si, sh) in assigned {
+                                if si == i {
+                                    mine = sh;
+                                }
+                                cross_cache.push((si, sh));
                             }
-                            cross_cache.push((si, sh));
+                            mine
                         }
-                        mine
                     } else {
                         self.cross(a, b, z.round().max(0.) as usize)
                     }

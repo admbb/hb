@@ -289,8 +289,10 @@ fn try_lower_point_expr(
     // Addition / subtraction at top level (right-to-left for left associativity)
     let mut depth = 0i32;
     let bytes = s.as_bytes();
-    for i in (1..s.len()).rev() {
-        let c = bytes[i] as char;
+    for (i, c) in s.char_indices().rev() {
+        if i == 0 {
+            continue;
+        }
         match c {
             ')' | ']' => depth += 1,
             '(' | '[' => depth -= 1,
@@ -321,8 +323,10 @@ fn try_lower_point_expr(
     }
     // Scalar * point or point * scalar or point / scalar
     depth = 0;
-    for i in (1..s.len()).rev() {
-        let c = bytes[i] as char;
+    for (i, c) in s.char_indices().rev() {
+        if i == 0 {
+            continue;
+        }
         match c {
             ')' | ']' => depth += 1,
             '(' | '[' => depth -= 1,

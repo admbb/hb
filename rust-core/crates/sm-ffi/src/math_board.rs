@@ -6,7 +6,7 @@ use smapimath_core::{
         is_fit_kind, is_line_kind, is_point_kind, is_poly_kind, node_pattern, parent_count, Board,
         Document, Node, Pick, Style, Target,
     },
-    command::parse_command,
+    command::{command_catalog_json, parse_command},
     scene::{
         auto_split_beats, compute_formal_ref_counts, cross_beat_delete_guard,
         delete_guard_affected, resolve_unified_director_states,
@@ -94,6 +94,7 @@ struct Session {
     exact_labels: bool,
     dual_view: bool,
     dual_view_curve: usize,
+    deriv_order: usize,
     continuity_tracking: bool,
     // m14: SSOT frameless pinned formulas & dirty beat tracking
     pinned_formulas: Vec<PinnedFormula>,
@@ -174,6 +175,7 @@ pub extern "C" fn sf_math_create() -> u64 {
                 exact_labels: false,
                 dual_view: false,
                 dual_view_curve: 0,
+                deriv_order: 1,
                 continuity_tracking: true,
                 pinned_formulas: Vec::new(),
                 director_dirty: false,
@@ -1299,6 +1301,7 @@ pub unsafe extern "C" fn sf_math_exec(
                 | "parse_dyn_expr"
                 | "eval_dyn_expr"
                 | "sweep_dyn_exprs"
+                | "command_catalog"
         );
         if !read_only && s.rev != rev {
             return err_vec("画板状态已变化，请重试");
@@ -2218,19 +2221,30 @@ pub unsafe extern "C" fn sf_math_exec(
                         (v.max(0) as usize).min(count - 1)
                     };
                 }
+                if let Some(ord) = req.get("derivOrder").and_then(J::as_i64) {
+                    s.deriv_order = if ord >= 2 { 2 } else { 1 };
+                }
                 if let Some(v) = req.get("continuityTracking").and_then(J::as_bool) {
                     s.continuity_tracking = v;
+                    s.board.set_continuity_tracking(v);
                 }
                 mutated = true;
                 Ok(BTreeMap::from([
                     ("exactLabels".into(), J::Bool(s.exact_labels)),
                     ("dualView".into(), J::Bool(s.dual_view)),
                     ("dualViewCurve".into(), J::Number(s.dual_view_curve as f64)),
+                    ("derivOrder".into(), J::Number(s.deriv_order as f64)),
                     (
                         "continuityTracking".into(),
                         J::Bool(s.continuity_tracking),
                     ),
                 ]))
+            }
+            "command_catalog" => {
+                Ok(BTreeMap::from([(
+                    "catalog".into(),
+                    J::String(command_catalog_json().into()),
+                )]))
             }
             "render_3d" => {
                 let cfg = req.get("cfg").and_then(J::as_str).unwrap_or("{}");
@@ -3038,6 +3052,7 @@ pub extern "C" fn sf_math_state(
                 };
                 let dstate = dir_states.get(&key).copied().unwrap_or(1);
                 let sym_deriv = w.symbolic_derivative(i, 1);
+                let sym_deriv2 = w.symbolic_derivative(i, 2);
                 let disc: Vec<J> = w
                     .discontinuities(i, s.view[0], s.view[2])
                     .into_iter()
@@ -3071,6 +3086,7 @@ pub extern "C" fn sf_math_state(
                     ("layer".into(), J::String(layer.into())),
                     ("directorState".into(), J::Number(dstate as f64)),
                     ("symbolicDerivative".into(), J::String(sym_deriv)),
+                    ("symbolicDerivative2".into(), J::String(sym_deriv2)),
                     ("discontinuities".into(), J::Array(disc)),
                 ]))
             })
@@ -3267,6 +3283,7 @@ pub extern "C" fn sf_math_state(
             ("exactLabels".into(), J::Bool(s.exact_labels)),
             ("dualView".into(), J::Bool(s.dual_view)),
             ("dualViewCurve".into(), J::Number(s.dual_view_curve as f64)),
+            ("derivOrder".into(), J::Number(s.deriv_order as f64)),
             ("continuityTracking".into(), J::Bool(s.continuity_tracking)),
             (
                 "pinnedFormulas".into(),
@@ -4097,11 +4114,47 @@ pub unsafe extern "C" fn sf_math_deriv_frame(
                 emit(a, b, c, d, 0.75, [0.94, 0.27, 0.27]);
             });
         }
-        let color = [0.49, 0.23, 0.93]; // violet f'(x)
-        let samples = s.board.world().plot(ci, &bounds, z * 2., true);
-        emit_dashed_polyline(&samples, false, 0, z, bounds, |a, b, c, d| {
-            emit(a, b, c, d, 1.35, color);
-        });
+        let order = s.deriv_order;
+        let eval_order = |x: f64| -> f64 {
+            if order >= 2 {
+                let h = (1e-3 / z.max(1.0) * 60.0).clamp(1e-4, 5e-3);
+                let d1 = s.board.world().derivative(ci, x + h);
+                let d0 = s.board.world().derivative(ci, x - h);
+                if d1.is_finite() && d0.is_finite() {
+                    (d1 - d0) / (2.0 * h)
+                } else {
+                    f64::NAN
+                }
+            } else {
+                s.board.world().derivative(ci, x)
+            }
+        };
+        if order >= 2 {
+            let color = [0.06, 0.65, 0.47]; // emerald f''(x)
+            let steps = ((w as usize).clamp(120, 640)).max(200);
+            let mut prev: Option<(f64, f64)> = None;
+            let y_span = (t - bot).max(1.0);
+            for k in 0..=steps {
+                let x = l + (right - l) * (k as f64 / steps as f64);
+                let y = eval_order(x);
+                if y.is_finite() && y.abs() < 1e6 {
+                    if let Some((px, py)) = prev {
+                        if (y - py).abs() < y_span * 1.5 {
+                            emit(px, py, x, y, 1.35, color);
+                        }
+                    }
+                    prev = Some((x, y));
+                } else {
+                    prev = None;
+                }
+            }
+        } else {
+            let color = [0.49, 0.23, 0.93]; // violet f'(x)
+            let samples = s.board.world().plot(ci, &bounds, z * 2., true);
+            emit_dashed_polyline(&samples, false, 0, z, bounds, |a, b, c, d| {
+                emit(a, b, c, d, 1.35, color);
+            });
+        }
         if cursor_x.is_finite() && cursor_x >= l && cursor_x <= right {
             emit_dashed_polyline(
                 &[cursor_x, bot, cursor_x, t],
@@ -4111,7 +4164,7 @@ pub unsafe extern "C" fn sf_math_deriv_frame(
                 bounds,
                 |a, b, c, d| emit(a, b, c, d, 0.75, [0.96, 0.45, 0.07]),
             );
-            let dy = s.board.world().derivative(ci, cursor_x);
+            let dy = eval_order(cursor_x);
             if dy.is_finite() && dy >= bot && dy <= t {
                 emit(cursor_x, dy, cursor_x, dy, 4.8, [0.96, 0.45, 0.07]);
                 emit(cursor_x, dy, cursor_x, dy, 2.5, [1.; 3]);
@@ -4834,6 +4887,7 @@ mod tests {
                 exact_labels: false,
                 dual_view: false,
                 dual_view_curve: 0,
+                deriv_order: 1,
                 continuity_tracking: true,
                 pinned_formulas: Vec::new(),
                 director_dirty: false,
@@ -4884,6 +4938,7 @@ mod tests {
             exact_labels: false,
             dual_view: false,
             dual_view_curve: 0,
+            deriv_order: 1,
             continuity_tracking: true,
             pinned_formulas: Vec::new(),
             director_dirty: false,

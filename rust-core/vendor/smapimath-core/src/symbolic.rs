@@ -95,11 +95,17 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
             match (base_has_x, exp_has_x) {
                 (false, false) => num(0.),
                 (true, false) => {
-                    let da = differentiate(a, deg)?;
-                    mul(
-                        mul((**b).clone(), pow((**a).clone(), sub((**b).clone(), num(1.)))),
-                        da,
-                    )
+                    if is_exact_num(b, 0.) {
+                        num(0.)
+                    } else if is_exact_num(b, 1.) {
+                        differentiate(a, deg)?
+                    } else {
+                        let da = differentiate(a, deg)?;
+                        mul(
+                            mul((**b).clone(), pow((**a).clone(), sub((**b).clone(), num(1.)))),
+                            da,
+                        )
+                    }
                 }
                 (false, true) => {
                     let db = differentiate(b, deg)?;
@@ -226,8 +232,25 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
                 ),
                 "cbrt" if args.len() == 1 => div(
                     differentiate(u, deg)?,
-                    mul(num(3.), pow(u.clone(), div(num(2.), num(3.)))),
+                    mul(num(3.), pow(call1("cbrt", u.clone()), num(2.))),
                 ),
+                "nroot" if args.len() == 2 && !contains_x(&args[1]) => {
+                    if let Tree::Num(k) = args[1] {
+                        if k.is_finite() && k.fract() == 0. && k >= 3. && (k % 2.).abs() == 1. {
+                            div(
+                                differentiate(u, deg)?,
+                                mul(
+                                    num(k),
+                                    pow(Tree::Call("nroot".into(), args.clone()), num(k - 1.)),
+                                ),
+                            )
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
                 "abs" if args.len() == 1 => {
                     // u / |u| * u' is undefined (NaN) at u = 0, matching mathematical nondifferentiability.
                     mul(div(u.clone(), call1("abs", u.clone())), differentiate(u, deg)?)
@@ -243,13 +266,13 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
     Some(res)
 }
 
-fn is_num(t: &Tree, target: f64) -> bool {
-    matches!(t, Tree::Num(n) if (*n - target).abs() < 1e-12)
+fn is_exact_num(t: &Tree, target: f64) -> bool {
+    matches!(t, Tree::Num(n) if *n == target)
 }
 
 fn structurally_equal(a: &Tree, b: &Tree) -> bool {
     match (a, b) {
-        (Tree::Num(x), Tree::Num(y)) => (x - y).abs() < 1e-12,
+        (Tree::Num(x), Tree::Num(y)) => x.to_bits() == y.to_bits() || (*x == 0.0 && *y == 0.0),
         (Tree::VarX, Tree::VarX) | (Tree::VarY, Tree::VarY) => true,
         (Tree::Param(i), Tree::Param(j)) => i == j,
         (Tree::Op(o1, a1, b1), Tree::Op(o2, a2, b2)) => {
@@ -280,11 +303,11 @@ fn split_coeff(t: Tree) -> (f64, Tree) {
 }
 
 fn make_term(coeff: f64, base: Tree) -> Tree {
-    if coeff.abs() < 1e-12 {
+    if coeff == 0.0 {
         num(0.)
-    } else if (coeff - 1.).abs() < 1e-12 {
+    } else if coeff == 1.0 {
         base
-    } else if (coeff + 1.).abs() < 1e-12 {
+    } else if coeff == -1.0 {
         neg(base)
     } else if coeff < 0. {
         neg(mul(num(-coeff), base))
@@ -293,27 +316,38 @@ fn make_term(coeff: f64, base: Tree) -> Tree {
     }
 }
 
-fn flatten_add(t: Tree, sign: f64, out: &mut Vec<(f64, Tree)>, const_sum: &mut f64) {
+fn flatten_add(
+    t: Tree,
+    sign: f64,
+    out: &mut Vec<(f64, f64, Tree)>,
+    const_sum: &mut f64,
+    const_max: &mut f64,
+) {
     match t {
-        Tree::Num(n) => *const_sum += sign * n,
+        Tree::Num(n) => {
+            let v = sign * n;
+            *const_sum += v;
+            *const_max = const_max.max(v.abs());
+        }
         Tree::Op(b'+', a, b) => {
-            flatten_add(*a, sign, out, const_sum);
-            flatten_add(*b, sign, out, const_sum);
+            flatten_add(*a, sign, out, const_sum, const_max);
+            flatten_add(*b, sign, out, const_sum, const_max);
         }
         Tree::Op(b'-', a, b) => {
-            flatten_add(*a, sign, out, const_sum);
-            flatten_add(*b, -sign, out, const_sum);
+            flatten_add(*a, sign, out, const_sum, const_max);
+            flatten_add(*b, -sign, out, const_sum, const_max);
         }
         Tree::Call(name, mut args) if name == "-" && args.len() == 1 => {
-            flatten_add(args.remove(0), -sign, out, const_sum);
+            flatten_add(args.remove(0), -sign, out, const_sum, const_max);
         }
         other => {
             let (c, base) = split_coeff(other);
             let c = sign * c;
-            if let Some(entry) = out.iter_mut().find(|(_, b)| structurally_equal(b, &base)) {
+            if let Some(entry) = out.iter_mut().find(|(_, _, b)| structurally_equal(b, &base)) {
                 entry.0 += c;
+                entry.1 = entry.1.max(c.abs());
             } else {
-                out.push((c, base));
+                out.push((c, c.abs(), base));
             }
         }
     }
@@ -333,11 +367,11 @@ fn simplify_once(t: Tree) -> Tree {
             }
             if args.len() == 1 {
                 match (name.as_str(), &args[0]) {
-                    ("sin" | "tan", x) if is_num(x, 0.) => return num(0.),
-                    ("cos" | "exp", x) if is_num(x, 0.) => return num(1.),
-                    ("ln", x) if is_num(x, 1.) => return num(0.),
-                    ("sqrt", x) if is_num(x, 0.) => return num(0.),
-                    ("sqrt", x) if is_num(x, 1.) => return num(1.),
+                    ("sin" | "tan", x) if is_exact_num(x, 0.) => return num(0.),
+                    ("cos" | "exp", x) if is_exact_num(x, 0.) => return num(1.),
+                    ("ln", x) if is_exact_num(x, 1.) => return num(0.),
+                    ("sqrt", x) if is_exact_num(x, 0.) => return num(0.),
+                    ("sqrt", x) if is_exact_num(x, 1.) => return num(1.),
                     _ => {}
                 }
             }
@@ -353,10 +387,10 @@ fn simplify_once(t: Tree) -> Tree {
                             return num(x + y);
                         }
                     }
-                    if is_num(&l, 0.) {
+                    if is_exact_num(&l, 0.) {
                         return r;
                     }
-                    if is_num(&r, 0.) {
+                    if is_exact_num(&r, 0.) {
                         return l;
                     }
                     if let Tree::Call(ref cn, ref ca) = r {
@@ -369,13 +403,14 @@ fn simplify_once(t: Tree) -> Tree {
                             return sub(l, num(-y));
                         }
                     }
-                    // Combine additive terms
+                    // Combine additive terms with relative cancellation check (never drop small nonzero terms)
                     let mut terms = Vec::new();
                     let mut csum = 0.;
-                    flatten_add(add(l, r), 1., &mut terms, &mut csum);
-                    terms.retain(|(c, _)| c.abs() >= 1e-12);
+                    let mut cmax = 0.;
+                    flatten_add(add(l, r), 1., &mut terms, &mut csum, &mut cmax);
+                    terms.retain(|(c, _, _)| *c != 0.);
                     let mut acc: Option<Tree> = None;
-                    for (c, base) in terms {
+                    for (c, _, base) in terms {
                         match acc {
                             None => acc = Some(make_term(c, base)),
                             Some(prev) => {
@@ -387,7 +422,7 @@ fn simplify_once(t: Tree) -> Tree {
                             }
                         }
                     }
-                    if csum.abs() >= 1e-12 {
+                    if csum != 0. {
                         acc = Some(match acc {
                             None => num(csum),
                             Some(prev) if csum < 0. => sub(prev, num(-csum)),
@@ -402,10 +437,10 @@ fn simplify_once(t: Tree) -> Tree {
                             return num(x - y);
                         }
                     }
-                    if is_num(&r, 0.) {
+                    if is_exact_num(&r, 0.) {
                         return l;
                     }
-                    if is_num(&l, 0.) {
+                    if is_exact_num(&l, 0.) {
                         return neg(r);
                     }
                     if structurally_equal(&l, &r) {
@@ -429,19 +464,19 @@ fn simplify_once(t: Tree) -> Tree {
                             return num(x * y);
                         }
                     }
-                    if is_num(&l, 0.) || is_num(&r, 0.) {
+                    if is_exact_num(&l, 0.) || is_exact_num(&r, 0.) {
                         return num(0.);
                     }
-                    if is_num(&l, 1.) {
+                    if is_exact_num(&l, 1.) {
                         return r;
                     }
-                    if is_num(&r, 1.) {
+                    if is_exact_num(&r, 1.) {
                         return l;
                     }
-                    if is_num(&l, -1.) {
+                    if is_exact_num(&l, -1.) {
                         return neg(r);
                     }
-                    if is_num(&r, -1.) {
+                    if is_exact_num(&r, -1.) {
                         return neg(l);
                     }
                     // Lift unary negation
@@ -475,39 +510,53 @@ fn simplify_once(t: Tree) -> Tree {
                             }
                         }
                     }
+                    if let (Tree::Op(b'*', a1, b1), Tree::Op(b'*', a2, b2)) = (&l, &r) {
+                        if let (Tree::Num(k1), Tree::Num(k2)) = (a1.as_ref(), a2.as_ref()) {
+                            if (k1 * k2).is_finite() {
+                                return mul(num(k1 * k2), mul((**b1).clone(), (**b2).clone()));
+                            }
+                        }
+                    }
                     if let (Tree::Num(k), Tree::Op(b'/', num_t, den_t)) = (&l, &r) {
-                        if is_num(num_t, 1.) {
+                        if is_exact_num(num_t, 1.) {
                             return div(num(*k), (**den_t).clone());
                         }
                     }
-                    // sqrt(x) * sqrt(x) -> x
+                    // sqrt(u) * sqrt(u) -> u only when u is constant (preserves domain u >= 0 for x)
                     if let (Tree::Call(n1, a1), Tree::Call(n2, a2)) = (&l, &r) {
                         if n1 == "sqrt"
                             && n2 == "sqrt"
                             && a1.len() == 1
                             && a2.len() == 1
+                            && !contains_x(&a1[0])
                             && structurally_equal(&a1[0], &a2[0])
                         {
                             return a1[0].clone();
                         }
                     }
-                    // x^a * x^b -> x^(a+b) for numeric exponents
+                    // x^n1 * x^n2 -> x^(n1+n2) only for same-sign integer exponents (preserves domain)
                     match (&l, &r) {
                         (Tree::Op(b'^', b1, e1), Tree::Op(b'^', b2, e2))
                             if structurally_equal(b1, b2) =>
                         {
                             if let (Tree::Num(n1), Tree::Num(n2)) = (e1.as_ref(), e2.as_ref()) {
-                                return pow((**b1).clone(), num(n1 + n2));
+                                if n1.fract() == 0. && n2.fract() == 0. && n1 * n2 > 0. {
+                                    return pow((**b1).clone(), num(n1 + n2));
+                                }
                             }
                         }
                         (Tree::Op(b'^', b1, e1), other) if structurally_equal(b1, other) => {
                             if let Tree::Num(n1) = e1.as_ref() {
-                                return pow((**b1).clone(), num(n1 + 1.));
+                                if n1.fract() == 0. && *n1 > 0. {
+                                    return pow((**b1).clone(), num(n1 + 1.));
+                                }
                             }
                         }
                         (other, Tree::Op(b'^', b2, e2)) if structurally_equal(b2, other) => {
                             if let Tree::Num(n2) = e2.as_ref() {
-                                return pow((**b2).clone(), num(n2 + 1.));
+                                if n2.fract() == 0. && *n2 > 0. {
+                                    return pow((**b2).clone(), num(n2 + 1.));
+                                }
                             }
                         }
                         _ => {}
@@ -516,32 +565,35 @@ fn simplify_once(t: Tree) -> Tree {
                 }
                 b'/' => {
                     if let (Tree::Num(x), Tree::Num(y)) = (&l, &r) {
-                        if y.abs() > 1e-14 && (x / y).is_finite() {
-                            // Keep exact division for non-integers like 1/2 only when clean
-                            if (x / y).fract().abs() < 1e-12 {
-                                return num(x / y);
+                        if *y != 0. {
+                            let q = x / y;
+                            if q.is_finite()
+                                && (q == q.round()
+                                    || (q.abs() >= 1. && (q - q.round()).abs() <= 1e-12 * q.abs()))
+                            {
+                                return num(q);
                             }
                         }
                     }
-                    if is_num(&l, 0.) && !is_num(&r, 0.) {
+                    if is_exact_num(&l, 0.) && !is_exact_num(&r, 0.) {
                         return num(0.);
                     }
-                    if is_num(&r, 1.) {
+                    if is_exact_num(&r, 1.) {
                         return l;
                     }
-                    if is_num(&r, -1.) {
+                    if is_exact_num(&r, -1.) {
                         return neg(l);
                     }
-                    // (k * a) / k -> a
+                    // (k * a) / k -> a (exact equality only)
                     if let (Tree::Op(b'*', f1, f2), Tree::Num(d)) = (&l, &r) {
-                        if d.abs() > 1e-12 {
+                        if *d != 0. {
                             if let Tree::Num(k) = f1.as_ref() {
-                                if (k - d).abs() < 1e-12 {
+                                if k == d {
                                     return (**f2).clone();
                                 }
                             }
                             if let Tree::Num(k) = f2.as_ref() {
-                                if (k - d).abs() < 1e-12 {
+                                if k == d {
                                     return (**f1).clone();
                                 }
                             }
@@ -560,22 +612,35 @@ fn simplify_once(t: Tree) -> Tree {
                 b'^' => {
                     if let (Tree::Num(x), Tree::Num(y)) = (&l, &r) {
                         let v = x.powf(*y);
-                        if v.is_finite() && (v.fract().abs() < 1e-12 || y.fract() == 0.) {
+                        if v.is_finite()
+                            && (y.fract() == 0.
+                                || (v.abs() >= 1. && (v - v.round()).abs() <= 1e-12 * v.abs()))
+                        {
                             return num(v);
                         }
                     }
-                    if is_num(&r, 0.) {
+                    if is_exact_num(&r, 0.) {
                         return num(1.);
                     }
-                    if is_num(&r, 1.) {
+                    if is_exact_num(&r, 1.) {
                         return l;
                     }
-                    if is_num(&l, 1.) {
+                    if is_exact_num(&l, 1.) {
                         return num(1.);
                     }
+                    // Only collapse (base^e1)^e2 when both exponents are nonzero integers and not both negative
                     if let Tree::Op(b'^', ref base, ref exp1) = l {
                         if let (Tree::Num(e1), Tree::Num(e2)) = (exp1.as_ref(), &r) {
-                            return pow((**base).clone(), num(e1 * e2));
+                            let prod = e1 * e2;
+                            if e1.fract() == 0.0
+                                && e2.fract() == 0.0
+                                && *e1 != 0.0
+                                && *e2 != 0.0
+                                && !(*e1 < 0.0 && *e2 < 0.0)
+                                && prod.is_finite()
+                            {
+                                return pow((**base).clone(), num(prod));
+                            }
                         }
                     }
                     pow(l, r)
@@ -596,6 +661,20 @@ pub(super) fn simplify(mut t: Tree) -> Tree {
         t = next;
     }
     t
+}
+
+pub(super) fn fmt_sym_num(v: f64) -> String {
+    if !v.is_finite() {
+        return "未定义".into();
+    }
+    if v == 0.0 {
+        return "0".into();
+    }
+    if (1e-4..1e9).contains(&v.abs()) {
+        v.to_string()
+    } else {
+        format!("{v:e}")
+    }
 }
 
 pub(super) fn fmt_num(v: f64) -> String {
@@ -631,7 +710,7 @@ pub(super) fn format_tree(t: &Tree, params: &[String], nodes: &[String]) -> Stri
         }
     };
     match t {
-        Tree::Num(n) => fmt_num(*n),
+        Tree::Num(n) => fmt_sym_num(*n),
         Tree::VarX => "x".into(),
         Tree::VarY => "y".into(),
         Tree::Param(i) => params.get(*i).cloned().unwrap_or_else(|| format!("p{i}")),
@@ -658,7 +737,9 @@ pub(super) fn format_tree(t: &Tree, params: &[String], nodes: &[String]) -> Stri
             format!("{} - {}", f(a), rhs)
         }
         Tree::Op(b'*', a, b) => {
+            let left_str = f(a);
             let implicit = matches!(a.as_ref(), Tree::Num(_))
+                && !left_str.contains('e')
                 && matches!(
                     b.as_ref(),
                     Tree::VarX
@@ -669,21 +750,21 @@ pub(super) fn format_tree(t: &Tree, params: &[String], nodes: &[String]) -> Stri
                 )
                 && !matches!(b.as_ref(), Tree::Call(n, _) if n == "-");
             if implicit {
-                format!("{}{}", f(a), f(b))
+                format!("{left_str}{}", f(b))
             } else {
                 format!("{} * {}", wrap(a, 2), wrap(b, 2))
             }
         }
         Tree::Op(b'/', a, b) => format!("{} / {}", wrap(a, 2), wrap(b, 3)),
         Tree::Op(b'^', a, b) => {
-            let base = if prec_of(a) < 4 {
+            let base = if prec_of(a) < 4 || matches!(a.as_ref(), Tree::Op(b'^', ..)) {
                 format!("({})", f(a))
             } else {
                 f(a)
             };
-            if is_num(b, 2.) {
+            if is_exact_num(b, 2.) {
                 format!("{base}²")
-            } else if is_num(b, 3.) {
+            } else if is_exact_num(b, 3.) {
                 format!("{base}³")
             } else {
                 format!("{base}^{}", wrap(b, 4))

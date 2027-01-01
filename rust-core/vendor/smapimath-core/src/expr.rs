@@ -15,6 +15,11 @@ pub(super) struct GeoEnv<'a> {
     pub metrics: &'a [f64],
     pub paths: &'a [Path],
 }
+impl GeoEnv<'_> {
+    pub(super) fn eval_op(&self, op: &GeoOp) -> f64 {
+        op.eval(self)
+    }
+}
 pub(super) fn resolve_node_name(raw: &str, node_names: &[String]) -> Option<usize> {
     let t = raw.trim();
     if t.is_empty() {
@@ -190,7 +195,8 @@ impl Tree {
                 let f = |u| tree.calc(u, y, p, geo, deg);
                 match k {
                     0 => f(t),
-                    1 => slope(f, t),
+                    1 => tree.eval_deriv(t, y, p, geo, deg)
+                        .map_or_else(|| slope(f, t), |(_, d)| d),
                     _ => slope(|v| slope(f, v), t),
                 }
             }
@@ -290,6 +296,583 @@ impl Tree {
             z
         } else {
             nan
+        }
+    }
+
+    /// Evaluates `(value, running_abs_error_bound)` for rigorous near-zero confirmation.
+    pub(super) fn eval_with_bound(
+        &self,
+        x: f64,
+        y: f64,
+        p: &[f64],
+        geo: Option<&GeoEnv>,
+        deg: bool,
+    ) -> (f64, f64) {
+        const EPS: f64 = f64::EPSILON;
+        let nan = (f64::NAN, f64::INFINITY);
+        let go = |t: &Tree| t.eval_with_bound(x, y, p, geo, deg);
+        let fin = |v: f64, e: f64| {
+            if v.is_finite() && e.is_finite() {
+                (v, e.max(0.))
+            } else {
+                nan
+            }
+        };
+        match self {
+            Self::Num(n) => fin(*n, 0.),
+            Self::VarX => fin(x, EPS * x.abs()),
+            Self::VarY => fin(y, EPS * y.abs()),
+            Self::Param(i) => {
+                let v = p.get(*i).copied().unwrap_or(f64::NAN);
+                fin(v, EPS * v.abs())
+            }
+            Self::Geo(op) => {
+                let v = geo.map_or(f64::NAN, |g| op.eval(g));
+                fin(v, 4. * EPS * v.abs())
+            }
+            Self::Op(op, a, b) => {
+                let (va, ea) = go(a);
+                let (vb, eb) = go(b);
+                if !va.is_finite() || !vb.is_finite() {
+                    return nan;
+                }
+                match op {
+                    b'+' => {
+                        let v = va + vb;
+                        fin(v, ea + eb + EPS * (va.abs() + vb.abs() + v.abs()))
+                    }
+                    b'-' => {
+                        let v = va - vb;
+                        fin(v, ea + eb + EPS * (va.abs() + vb.abs() + v.abs()))
+                    }
+                    b'*' => {
+                        let v = va * vb;
+                        fin(v, va.abs() * eb + vb.abs() * ea + ea * eb + EPS * v.abs())
+                    }
+                    b'/' => {
+                        if vb == 0. {
+                            nan
+                        } else {
+                            let v = va / vb;
+                            let denom_min = (vb.abs() - eb).max(vb.abs() * 0.5);
+                            fin(v, (ea + v.abs() * eb) / denom_min + EPS * v.abs())
+                        }
+                    }
+                    _ => {
+                        let v = va.powf(vb);
+                        if !v.is_finite() {
+                            return nan;
+                        }
+                        if eb == 0. && vb == 0. {
+                            return (1., 0.);
+                        }
+                        let mut err = 4. * EPS * v.abs();
+                        if va != 0. && ea > 0. {
+                            let d_a = (vb * va.powf(vb - 1.)).abs();
+                            if d_a.is_finite() {
+                                err += d_a * ea;
+                            }
+                        }
+                        if va > 0. && eb > 0. {
+                            let d_b = (v * va.ln()).abs();
+                            if d_b.is_finite() {
+                                err += d_b * eb;
+                            }
+                        }
+                        fin(v, err)
+                    }
+                }
+            }
+            Self::Ref(tree, arg, 0) => {
+                let (t, et) = go(arg);
+                if !t.is_finite() {
+                    return nan;
+                }
+                let (v, ev) = tree.eval_with_bound(t, y, p, geo, deg);
+                let mut err = ev;
+                if et > 0. {
+                    if let Some((_, dv)) = tree.eval_deriv(t, y, p, geo, deg) {
+                        if dv.is_finite() {
+                            err += dv.abs() * et;
+                        }
+                    }
+                }
+                fin(v, err)
+            }
+            Self::Ref(..) | Self::Compare(..) => {
+                let v = self.calc(x, y, p, geo, deg);
+                fin(v, 4. * EPS * (1. + v.abs()))
+            }
+            Self::Call(name, args) => {
+                if args.is_empty() {
+                    return nan;
+                }
+                if name == "function" || name == "if" {
+                    let v = self.calc(x, y, p, geo, deg);
+                    return fin(v, 4. * EPS * (1. + v.abs()));
+                }
+                let (a, ea) = go(&args[0]);
+                if !a.is_finite() {
+                    return nan;
+                }
+                let v = self.calc(x, y, p, geo, deg);
+                if !v.is_finite() {
+                    return nan;
+                }
+                let k_trig = if deg { PI / 180. } else { 1. };
+                let trig_arg = a * k_trig;
+                let extra = match name.as_str() {
+                    "-" => ea,
+                    "sin" => trig_arg.cos().abs() * k_trig * ea + 2. * EPS * (1. + a.abs()),
+                    "cos" => trig_arg.sin().abs() * k_trig * ea + 2. * EPS * (1. + a.abs()),
+                    "tan" => {
+                        let c = trig_arg.cos();
+                        if c.abs() < 1e-14 {
+                            return nan;
+                        }
+                        (k_trig / (c * c)) * ea + 4. * EPS * (1. + v.abs())
+                    }
+                    "exp" => v.abs() * ea + 2. * EPS * v.abs(),
+                    "ln" => ea / a.abs().max(1e-300) + 2. * EPS * (1. + v.abs()),
+                    "abs" => ea,
+                    "sqrt" => {
+                        if a == 0. {
+                            ea.sqrt()
+                        } else {
+                            ea / (2. * a.sqrt()) + 2. * EPS * v.abs()
+                        }
+                    }
+                    _ => {
+                        if let Some((_, dv)) = self.eval_deriv(x, y, p, geo, deg) {
+                            if dv.is_finite() {
+                                dv.abs() * ea + 4. * EPS * (1. + v.abs())
+                            } else {
+                                4. * EPS * (1. + v.abs())
+                            }
+                        } else {
+                            4. * EPS * (1. + v.abs())
+                        }
+                    }
+                };
+                fin(v, extra)
+            }
+        }
+    }
+
+    /// Extracts polynomial coefficients `[c0, c1, ..., cd]` in `x` (degree `<= 12`)
+    /// when the AST is purely polynomial in `x`. Returns `None` otherwise.
+    pub(super) fn extract_poly(
+        &self,
+        p: &[f64],
+        geo: Option<&GeoEnv>,
+        deg: bool,
+    ) -> Option<Vec<f64>> {
+        const MAX_DEG: usize = 12;
+        fn trim(mut v: Vec<f64>) -> Vec<f64> {
+            while v.len() > 1 && *v.last().unwrap() == 0. {
+                v.pop();
+            }
+            v
+        }
+        fn add_p(a: &[f64], b: &[f64], sign: f64) -> Vec<f64> {
+            let n = a.len().max(b.len());
+            let mut out = vec![0.; n];
+            for (i, &v) in a.iter().enumerate() {
+                out[i] += v;
+            }
+            for (i, &v) in b.iter().enumerate() {
+                out[i] += sign * v;
+            }
+            trim(out)
+        }
+        fn mul_p(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+            let d = (a.len() - 1) + (b.len() - 1);
+            if d > MAX_DEG {
+                return None;
+            }
+            let mut out = vec![0.; d + 1];
+            for (i, &va) in a.iter().enumerate() {
+                for (j, &vb) in b.iter().enumerate() {
+                    out[i + j] += va * vb;
+                }
+            }
+            if out.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+            Some(trim(out))
+        }
+        fn pow_p(base: &[f64], mut exp: usize) -> Option<Vec<f64>> {
+            if (base.len() - 1).saturating_mul(exp) > MAX_DEG {
+                return None;
+            }
+            let mut acc = vec![1.];
+            let mut cur = base.to_vec();
+            while exp > 0 {
+                if exp & 1 == 1 {
+                    acc = mul_p(&acc, &cur)?;
+                }
+                exp >>= 1;
+                if exp > 0 {
+                    cur = mul_p(&cur, &cur)?;
+                }
+            }
+            Some(trim(acc))
+        }
+        match self {
+            Self::Num(n) => n.is_finite().then(|| vec![*n]),
+            Self::VarX => Some(vec![0., 1.]),
+            Self::VarY => None,
+            Self::Param(i) => {
+                let v = p.get(*i).copied()?;
+                v.is_finite().then(|| vec![v])
+            }
+            Self::Geo(op) => {
+                let v = geo?.eval_op(op);
+                v.is_finite().then(|| vec![v])
+            }
+            Self::Op(op, a, b) => {
+                let pa = a.extract_poly(p, geo, deg)?;
+                let pb = b.extract_poly(p, geo, deg)?;
+                match op {
+                    b'+' => Some(add_p(&pa, &pb, 1.)),
+                    b'-' => Some(add_p(&pa, &pb, -1.)),
+                    b'*' => mul_p(&pa, &pb),
+                    b'/' => {
+                        if pb.len() != 1 || pb[0] == 0. {
+                            return None;
+                        }
+                        let inv = pb[0];
+                        let out: Vec<f64> = pa.into_iter().map(|c| c / inv).collect();
+                        out.iter().all(|v| v.is_finite()).then(|| trim(out))
+                    }
+                    b'^' => {
+                        if pb.len() != 1 {
+                            return None;
+                        }
+                        let e = pb[0];
+                        if !e.is_finite() || e < 0. || e.fract() != 0. || e > MAX_DEG as f64 {
+                            return None;
+                        }
+                        pow_p(&pa, e as usize)
+                    }
+                    _ => None,
+                }
+            }
+            Self::Call(name, args) if name == "-" && args.len() == 1 => {
+                let pa = args[0].extract_poly(p, geo, deg)?;
+                Some(pa.into_iter().map(|c| -c).collect())
+            }
+            Self::Call(..) => {
+                // Constant call with no x dependency reduces to degree-0 polynomial.
+                if self.has_var_x() {
+                    None
+                } else {
+                    let v = self.calc(0., 0., p, geo, deg);
+                    v.is_finite().then(|| vec![v])
+                }
+            }
+            Self::Ref(inner, arg, 0) => {
+                let pa = arg.extract_poly(p, geo, deg)?;
+                let p_in = inner.extract_poly(p, geo, deg)?;
+                // Horner composition p_in(pa(x))
+                let mut acc = vec![*p_in.last()?];
+                for &c in p_in.iter().rev().skip(1) {
+                    acc = mul_p(&acc, &pa)?;
+                    acc[0] += c;
+                    acc = trim(acc);
+                }
+                Some(acc)
+            }
+            Self::Ref(..) | Self::Compare(..) => None,
+        }
+    }
+
+    fn has_var_x(&self) -> bool {
+        match self {
+            Self::VarX => true,
+            Self::Num(_) | Self::VarY | Self::Param(_) | Self::Geo(_) => false,
+            Self::Op(_, a, b) => a.has_var_x() || b.has_var_x(),
+            Self::Call(_, v) | Self::Compare(_, v) => v.iter().any(Tree::has_var_x),
+            Self::Ref(_, arg, _) => arg.has_var_x(),
+        }
+    }
+
+    /// Forward-mode automatic differentiation returning `(value, d/dx)` while preserving
+    /// every subexpression's real domain. Returns `None` for piecewise/discrete constructs
+    /// where finite-difference fallback is needed.
+    pub(super) fn eval_deriv(
+        &self,
+        x: f64,
+        y: f64,
+        p: &[f64],
+        geo: Option<&GeoEnv>,
+        deg: bool,
+    ) -> Option<(f64, f64)> {
+        let nan = f64::NAN;
+        let go = |t: &Tree| t.eval_deriv(x, y, p, geo, deg);
+        let fin_pair = |v: f64, d: f64| {
+            let vv = if v.is_finite() { v } else { nan };
+            let dd = if vv.is_finite() && d.is_finite() { d } else { nan };
+            (vv, dd)
+        };
+        match self {
+            Self::Num(n) => Some(fin_pair(*n, 0.)),
+            Self::VarX => Some(fin_pair(x, 1.)),
+            Self::VarY => Some(fin_pair(y, 0.)),
+            Self::Param(i) => Some(fin_pair(p.get(*i).copied().unwrap_or(nan), 0.)),
+            Self::Geo(op) => Some(fin_pair(geo.map_or(nan, |g| op.eval(g)), 0.)),
+            Self::Op(op, a, b) => {
+                let (va, da) = go(a)?;
+                let (vb, db) = go(b)?;
+                if !va.is_finite() || !vb.is_finite() {
+                    return Some((nan, nan));
+                }
+                Some(match op {
+                    b'+' => fin_pair(va + vb, da + db),
+                    b'-' => fin_pair(va - vb, da - db),
+                    b'*' => fin_pair(va * vb, da * vb + va * db),
+                    b'/' => {
+                        if vb == 0. {
+                            (nan, nan)
+                        } else {
+                            fin_pair(va / vb, (da * vb - va * db) / (vb * vb))
+                        }
+                    }
+                    _ => {
+                        if db == 0. {
+                            if vb == 0. {
+                                (1., 0.)
+                            } else if vb == 1. {
+                                fin_pair(va, da)
+                            } else {
+                                let val = va.powf(vb);
+                                if !val.is_finite() {
+                                    (nan, nan)
+                                } else if va == 0. {
+                                    if vb > 1. && da.is_finite() {
+                                        (0., 0.)
+                                    } else {
+                                        (val, nan)
+                                    }
+                                } else {
+                                    fin_pair(val, vb * va.powf(vb - 1.) * da)
+                                }
+                            }
+                        } else if da == 0. {
+                            let val = va.powf(vb);
+                            if !val.is_finite() || va <= 0. {
+                                (if val.is_finite() { val } else { nan }, nan)
+                            } else {
+                                fin_pair(val, val * va.ln() * db)
+                            }
+                        } else {
+                            let val = va.powf(vb);
+                            if !val.is_finite() || va <= 0. {
+                                (if val.is_finite() { val } else { nan }, nan)
+                            } else {
+                                fin_pair(val, val * (db * va.ln() + vb * da / va))
+                            }
+                        }
+                    }
+                })
+            }
+            Self::Ref(tree, arg, 0) => {
+                let (t, dt) = go(arg)?;
+                if !t.is_finite() {
+                    return Some((nan, nan));
+                }
+                let (v, dv) = tree.eval_deriv(t, y, p, geo, deg)?;
+                Some(fin_pair(v, dv * dt))
+            }
+            Self::Ref(..) | Self::Compare(..) => None,
+            Self::Call(name, v) => {
+                if v.is_empty() {
+                    return None;
+                }
+                match name.as_str() {
+                    "if" | "function" | "floor" | "ceil" | "round" | "sign" | "sgn" | "min"
+                    | "max" | "mod" => return None,
+                    _ => {}
+                }
+                let (a, da) = go(&v[0])?;
+                if !a.is_finite() {
+                    return Some((nan, nan));
+                }
+                let k_trig = if deg { PI / 180. } else { 1. };
+                let k_inv = if deg { 180. / PI } else { 1. };
+                let trig_arg = a * k_trig;
+                Some(match name.as_str() {
+                    "-" => fin_pair(-a, -da),
+                    "deg" => {
+                        let k = if deg { 1. } else { PI / 180. };
+                        fin_pair(a * k, da * k)
+                    }
+                    "sin" => fin_pair(trig_arg.sin(), trig_arg.cos() * k_trig * da),
+                    "cos" => fin_pair(trig_arg.cos(), -trig_arg.sin() * k_trig * da),
+                    "tan" => {
+                        let c = trig_arg.cos();
+                        if c.abs() < 1e-14 {
+                            (nan, nan)
+                        } else {
+                            fin_pair(trig_arg.tan(), (k_trig / (c * c)) * da)
+                        }
+                    }
+                    "cot" => {
+                        let s = trig_arg.sin();
+                        if s.abs() < 1e-14 {
+                            (nan, nan)
+                        } else {
+                            fin_pair(trig_arg.cos() / s, (-k_trig / (s * s)) * da)
+                        }
+                    }
+                    "sec" => {
+                        let c = trig_arg.cos();
+                        if c.abs() < 1e-14 {
+                            (nan, nan)
+                        } else {
+                            let sc = 1. / c;
+                            fin_pair(sc, k_trig * sc * trig_arg.tan() * da)
+                        }
+                    }
+                    "csc" => {
+                        let s = trig_arg.sin();
+                        if s.abs() < 1e-14 {
+                            (nan, nan)
+                        } else {
+                            let cs = 1. / s;
+                            fin_pair(cs, -k_trig * cs * (trig_arg.cos() / s) * da)
+                        }
+                    }
+                    "asin" | "arcsin" => {
+                        let denom = (1. - a * a).sqrt();
+                        if !denom.is_finite() || denom == 0. {
+                            (a.asin() * k_inv, nan)
+                        } else {
+                            fin_pair(a.asin() * k_inv, (k_inv / denom) * da)
+                        }
+                    }
+                    "acos" | "arccos" => {
+                        let denom = (1. - a * a).sqrt();
+                        if !denom.is_finite() || denom == 0. {
+                            (a.acos() * k_inv, nan)
+                        } else {
+                            fin_pair(a.acos() * k_inv, (-k_inv / denom) * da)
+                        }
+                    }
+                    "atan" | "arctan" => {
+                        fin_pair(a.atan() * k_inv, (k_inv / (1. + a * a)) * da)
+                    }
+                    "sinh" => fin_pair(a.sinh(), a.cosh() * da),
+                    "cosh" => fin_pair(a.cosh(), a.sinh() * da),
+                    "tanh" => {
+                        let ch = a.cosh();
+                        fin_pair(a.tanh(), da / (ch * ch))
+                    }
+                    "sqrt" => {
+                        if a < 0. {
+                            (nan, nan)
+                        } else if a == 0. {
+                            (0., nan)
+                        } else {
+                            let s = a.sqrt();
+                            fin_pair(s, da / (2. * s))
+                        }
+                    }
+                    "cbrt" => {
+                        let c = a.cbrt();
+                        if c == 0. {
+                            if da == 0. {
+                                return None;
+                            }
+                            (0., nan)
+                        } else {
+                            fin_pair(c, da / (3. * c * c))
+                        }
+                    }
+                    "exp" => {
+                        let ev = a.exp();
+                        fin_pair(ev, ev * da)
+                    }
+                    "abs" => {
+                        if a > 0. {
+                            fin_pair(a, da)
+                        } else if a < 0. {
+                            fin_pair(-a, -da)
+                        } else if da == 0. {
+                            (0., 0.)
+                        } else {
+                            (0., nan)
+                        }
+                    }
+                    "ln" => {
+                        if a <= 0. {
+                            (nan, nan)
+                        } else {
+                            fin_pair(a.ln(), da / a)
+                        }
+                    }
+                    "lg" => {
+                        if a <= 0. {
+                            (nan, nan)
+                        } else {
+                            fin_pair(a.log10(), da / (a * 10f64.ln()))
+                        }
+                    }
+                    "log" if v.len() == 2 => {
+                        let (b, db) = go(&v[1])?;
+                        if !b.is_finite() || a <= 0. || a == 1. || b <= 0. {
+                            (nan, nan)
+                        } else {
+                            let lna = a.ln();
+                            let lnb = b.ln();
+                            let d = (db / b * lna - lnb * da / a) / (lna * lna);
+                            fin_pair(lnb / lna, d)
+                        }
+                    }
+                    "log" => {
+                        if a <= 0. {
+                            (nan, nan)
+                        } else {
+                            fin_pair(a.log10(), da / (a * 10f64.ln()))
+                        }
+                    }
+                    "pow" if v.len() == 2 => {
+                        let pow_node = Tree::Op(b'^', Box::new(v[0].clone()), Box::new(v[1].clone()));
+                        return pow_node.eval_deriv(x, y, p, geo, deg);
+                    }
+                    "nroot" if v.len() == 2 => {
+                        let (k, dk) = go(&v[1])?;
+                        if !k.is_finite() || k == 0. {
+                            return Some((nan, nan));
+                        }
+                        if dk != 0. {
+                            return None;
+                        }
+                        let odd_int = k.fract() == 0. && (k.abs() % 2.) == 1.;
+                        let val = if a < 0. && odd_int {
+                            -(-a).powf(1. / k)
+                        } else {
+                            a.powf(1. / k)
+                        };
+                        if !val.is_finite() {
+                            return Some((nan, nan));
+                        }
+                        if val == 0. {
+                            if da == 0. {
+                                return None;
+                            }
+                            return Some((0., nan));
+                        }
+                        let denom_pow = if k.fract() == 0. && k.abs() <= 1e6 {
+                            val.powi(k as i32 - 1)
+                        } else {
+                            val.powf(k - 1.)
+                        };
+                        fin_pair(val, da / (k * denom_pow))
+                    }
+                    _ => return None,
+                })
+            }
         }
     }
 }
@@ -669,6 +1252,60 @@ impl Reader<'_> {
         Ok(left)
     }
 }
+fn can_open_abs(prev: Option<char>) -> bool {
+    matches!(
+        prev,
+        None | Some(
+            '(' | '[' | ',' | '+' | '-' | '*' | '/' | '^' | '=' | '<' | '>' | '&' | '∧' | '∨'
+        )
+    )
+}
+
+fn has_cmp_or_logic(s: &str) -> bool {
+    s.contains(['<', '>', '∧', '∨']) || s.contains("&&")
+}
+
+fn rewrite_abs_bars(s: &str) -> Result<String, &'static str> {
+    let allow_or = has_cmp_or_logic(s);
+    let mut out = String::with_capacity(s.len());
+    let mut abs_depth = 0usize;
+    let mut prev_non_ws: Option<char> = None;
+    let mut skip_until = 0usize;
+    for (i, ch) in s.char_indices() {
+        if i < skip_until {
+            continue;
+        }
+        if ch == '|' {
+            if abs_depth == 0
+                && allow_or
+                && !can_open_abs(prev_non_ws)
+                && s[i..].starts_with("||")
+            {
+                out.push_str("||");
+                skip_until = i + 2;
+                prev_non_ws = Some('∨');
+            } else if abs_depth > 0 && !can_open_abs(prev_non_ws) {
+                out.push(')');
+                abs_depth -= 1;
+                prev_non_ws = Some(')');
+            } else {
+                out.push_str("abs(");
+                abs_depth += 1;
+                prev_non_ws = Some('(');
+            }
+        } else {
+            out.push(ch);
+            if !ch.is_whitespace() {
+                prev_non_ws = Some(ch);
+            }
+        }
+    }
+    if abs_depth != 0 {
+        return Err("BAR");
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug)]
 pub struct Expr {
     first: Rc<Tree>,
@@ -729,25 +1366,7 @@ impl Expr {
                 .replace('[', "(")
                 .replace(']', ")"),
         );
-        let mut bar = false;
-        s = s
-            .chars()
-            .map(|c| {
-                if c == '|' {
-                    bar = !bar;
-                    if bar {
-                        "abs(".into()
-                    } else {
-                        ")".into()
-                    }
-                } else {
-                    c.to_string()
-                }
-            })
-            .collect();
-        if bar {
-            return Err("BAR");
-        }
+        s = rewrite_abs_bars(&s)?;
         // Check for top-level 1D/2D/compound inequalities before equation parsing.
         // Comparisons inside `If(x<0, ...)` are NOT top-level, so piecewise functions stay kind=0.
         if let Some(parsed) =

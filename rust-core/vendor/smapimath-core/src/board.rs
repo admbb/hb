@@ -691,6 +691,15 @@ impl Document {
             if node.nums.iter().any(|x| !x.is_finite() || x.abs() > 1e9) {
                 return Err("number");
             }
+            // Curve calls inherit the geometric reads of their callees.
+            for &slot in function_slots(k) {
+                let ci = *node.nums.get(slot).ok_or("dependency")?;
+                if !is_valid_index(ci, n)
+                    || w.curve_node_deps(ci as usize).iter().any(|&p| p as usize >= i)
+                {
+                    return Err("dependency");
+                }
+            }
             let kind_of = |j: usize| self.nodes[j].kind.as_str();
             match k {
                 "point" => {
@@ -891,6 +900,9 @@ impl Board {
     }
     pub fn world(&self) -> &World {
         &self.world
+    }
+    pub fn set_continuity_tracking(&mut self, on: bool) {
+        self.world.set_continuity_tracking(on);
     }
     pub fn value(&self, i: usize) -> [f64; 5] {
         self.world.value(i).row()
@@ -2006,6 +2018,21 @@ impl Board {
         self.replace(d)
     }
 
+    fn geometry_parents(&self, i: usize, nd: &Node) -> Vec<usize> {
+        let mut refs: Vec<usize> = if is_dynamic_expr_kind(&nd.kind) {
+            self.world.node_expr_node_deps(i).into_iter().map(|u| u as usize).collect()
+        } else {
+            nd.nums[..parent_count(&nd.kind)].iter().map(|&v| v as usize).collect()
+        };
+        for &slot in function_slots(&nd.kind) {
+            refs.extend(self.world.curve_node_deps(nd.nums[slot] as usize)
+                .into_iter().map(|u| u as usize));
+        }
+        refs.sort_unstable();
+        refs.dedup();
+        refs
+    }
+
     pub fn delete_object(&mut self, target: Target) -> Result<()> {
         let (remove_node, remove_curve) = match target {
             Target::Node(i) => {
@@ -2026,20 +2053,7 @@ impl Board {
             .nodes
             .iter()
             .enumerate()
-            .map(|(i, nd)| {
-                if is_dynamic_expr_kind(&nd.kind) {
-                    self.world
-                        .node_expr_node_deps(i)
-                        .into_iter()
-                        .map(|u| u as usize)
-                        .collect()
-                } else {
-                    nd.nums[..parent_count(&nd.kind)]
-                        .iter()
-                        .map(|&v| v as usize)
-                        .collect()
-                }
-            })
+            .map(|(i, nd)| self.geometry_parents(i, nd))
             .collect();
         let node_curve_refs: Vec<Vec<usize>> = self
             .doc
@@ -2212,16 +2226,7 @@ impl Board {
             .nodes
             .iter()
             .enumerate()
-            .map(|(_, nd)| {
-                if is_dynamic_expr_kind(&nd.kind) {
-                    vec![]
-                } else {
-                    nd.nums[..parent_count(&nd.kind)]
-                        .iter()
-                        .map(|&v| v as usize)
-                        .collect()
-                }
-            })
+            .map(|(i, nd)| self.geometry_parents(i, nd))
             .collect();
         let old_to_new = scene::topological_reorder(&parents)?;
         let mut map = BTreeMap::new();

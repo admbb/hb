@@ -1379,3 +1379,491 @@ fn m14_ssot_anchor_birth_beat_and_cross_beat_guard() {
     let guarded_c = scene::cross_beat_delete_guard(&parents, &is_constr, &is_point, &born, 2, 2);
     assert_eq!(guarded_c, vec![3, 4, 5]);
 }
+
+#[test]
+fn audit_01_utf8_parse_recovery() {
+    let mut w = World::default();
+    assert!(w.compile(0, "x^2") >= 0);
+    near(w.eval(0, 3.), 9.);
+
+    // None of these inputs may panic, and valid ones must compile correctly.
+    assert_eq!(w.compile(0, "x＋1"), -1);
+    assert!(w.compile(0, "x°") >= 0);
+    near(w.eval(0, 180.), std::f64::consts::PI);
+    assert_eq!(w.compile(0, "数学"), -1);
+    assert!(w.compile(0, "α+1") >= 0);
+    assert_eq!(w.compile(0, "x²+（1）"), -1);
+    assert!(w.compile(0, "x≤2") >= 0);
+    assert!(w.compile(0, "2π") >= 0);
+    near(w.eval(0, 0.), TAU);
+
+    // Follow-up valid formula on the exact same World instance must recover cleanly.
+    assert!(w.compile(0, "x^2") >= 0);
+    near(w.eval(0, -4.), 16.);
+
+    // command::parse_command must also never panic on multibyte inputs.
+    for input in ["x＋1", "x°", "数学", "A=(1＋2, 3)", "l: y≤2", "α+β", "（1,2）"] {
+        let out = command::parse_command(input, &w, &[], &[]);
+        assert!(out.contains("\"ok\":"), "unexpected command output for {input}: {out}");
+    }
+}
+
+#[test]
+fn audit_13_logical_or_and_abs() {
+    let mut w = World::default();
+    assert!(w.compile(0, "x<0 || x>1") >= 0);
+    assert_eq!(w.metadata(0)[0], 4.);
+    assert!(w.compile(1, "x<0 ∨ x>1") >= 0);
+    assert_eq!(w.metadata(1)[0], 4.);
+    let iq0 = w.expr(0).unwrap().ineq.as_ref().unwrap();
+    let iq1 = w.expr(1).unwrap().ineq.as_ref().unwrap();
+    for (x, want) in [(-1., true), (0., false), (0.5, false), (1., false), (2., true)] {
+        assert_eq!(iq0.holds(x, 0., &w.param_values, None, false), want, "|| at x={x}");
+        assert_eq!(iq1.holds(x, 0., &w.param_values, None, false), want, "∨ at x={x}");
+    }
+
+    assert!(w.compile(2, "(x<0) || (x>1)") >= 0);
+    let iq2 = w.expr(2).unwrap().ineq.as_ref().unwrap();
+    assert!(iq2.holds(-1., 0., &w.param_values, None, false));
+    assert!(!iq2.holds(0.5, 0., &w.param_values, None, false));
+    assert!(iq2.holds(2., 0., &w.param_values, None, false));
+
+    assert!(w.compile(3, "|x|<1 || |x|>2") >= 0);
+    let iq3 = w.expr(3).unwrap().ineq.as_ref().unwrap();
+    assert!(iq3.holds(0.5, 0., &w.param_values, None, false));
+    assert!(!iq3.holds(1.5, 0., &w.param_values, None, false));
+    assert!(iq3.holds(-3., 0., &w.param_values, None, false));
+
+    assert!(w.compile(4, "|x|") >= 0);
+    near(w.eval(4, -3.), 3.);
+    assert!(w.compile(5, "|x|+|x-2|") >= 0);
+    near(w.eval(5, 1.), 2.);
+    assert!(w.compile(6, "||x|-1|") >= 0);
+    near(w.eval(6, -3.), 2.);
+    assert!(w.compile(7, "|x||x-1|") >= 0);
+    near(w.eval(7, -2.), 6.);
+    assert!(w.compile(8, "2|x|") >= 0);
+    near(w.eval(8, -5.), 10.);
+    assert!(w.compile(9, "|x-|-2||") >= 0);
+    near(w.eval(9, -1.), 3.);
+    assert!(w.compile(10, "0 <= y <= 2") >= 0);
+    let iq10 = w.expr(10).unwrap().ineq.as_ref().unwrap();
+    assert!(iq10.holds(0., 1., &w.param_values, None, false));
+    assert!(!iq10.holds(0., 3., &w.param_values, None, false));
+
+    // Unclosed absolute value bar must fail cleanly.
+    assert_eq!(w.compile(11, "|x"), -1);
+}
+
+#[test]
+fn audit_02_nested_power_derivatives() {
+    let mut w = World::default();
+    assert!(w.compile(0, "(x^2)^1.5") >= 0);
+    near(w.derivative(0, -2.), -12.);
+    near(w.derivative(0, 0.), 0.);
+    near(w.derivative(0, 2.), 12.);
+    let sym0 = w.symbolic_derivative(0, 1);
+    assert!(sym0.contains("^0.5") && sym0.contains("(x²)"), "got {sym0}");
+
+    assert!(w.compile(1, "(x^2)^0.5") >= 0);
+    near(w.derivative(1, -2.), -1.);
+    near(w.derivative(1, 2.), 1.);
+    assert!(w.derivative(1, 0.).is_nan());
+
+    assert!(w.compile(2, "((x+1)^2)^0.5") >= 0);
+    near(w.derivative(2, -3.), -1.);
+    near(w.derivative(2, 1.), 1.);
+
+    assert!(w.compile(3, "(x^2)^3") >= 0);
+    near(w.derivative(3, -2.), -192.);
+    near(w.derivative(3, 2.), 192.);
+
+    assert!(w.compile(4, "sqrt(x)*sqrt(x)") >= 0);
+    assert!(w.derivative(4, -1.).is_nan());
+    near(w.derivative(4, 2.), 1.);
+}
+
+#[test]
+fn audit_03_derivative_domain_guard() {
+    let mut w = World::default();
+    assert!(w.compile(0, "ln(x)") >= 0);
+    assert!(w.derivative(0, -1.).is_nan());
+    assert!(w.derivative(0, -2.).is_nan());
+    assert!(w.derivative(0, 0.).is_nan());
+    near(w.derivative(0, 2.), 0.5);
+    near(w.derivative(0, 1e-10), 1e10);
+    let plot_d = w.plot(0, &[-4., 4., 4., -4.], 50., true);
+    for pair in plot_d.chunks_exact(2) {
+        if pair[0].is_finite() && pair[0] <= 0. {
+            assert!(!pair[1].is_finite(), "ln'(x) must be undefined at x={}", pair[0]);
+        }
+    }
+
+    assert!(w.compile(1, "log(2,x)") >= 0);
+    assert!(w.derivative(1, -1.).is_nan());
+    near(w.derivative(1, 2.), 1. / (2. * 2f64.ln()));
+
+    assert!(w.compile(2, "x/x") >= 0);
+    assert!(w.derivative(2, 0.).is_nan());
+    near(w.derivative(2, 1.), 0.);
+
+    assert!(w.compile(3, "0*ln(x)") >= 0);
+    assert!(w.derivative(3, -1.).is_nan());
+    near(w.derivative(3, 2.), 0.);
+
+    assert!(w.compile(4, "x^1.5") >= 0);
+    assert!(w.derivative(4, 0.).is_nan());
+    near(w.derivative(4, 4.), 3.);
+
+    assert!(w.compile(5, "sqrt(x)") >= 0);
+    assert!(w.derivative(5, 0.).is_nan());
+    near(w.derivative(5, 4.), 0.25);
+}
+
+#[test]
+fn audit_04_special_point_derivatives() {
+    let mut w = World::default();
+    assert!(w.compile(0, "cbrt(x)") >= 0);
+    near(w.derivative(0, -8.), 1. / 12.);
+    near(w.derivative(0, 8.), 1. / 12.);
+    assert!(w.derivative(0, 0.).is_nan());
+    let sym_cbrt = w.symbolic_derivative(0, 1);
+    assert!(sym_cbrt.contains("cbrt(x)"), "got {sym_cbrt}");
+
+    assert!(w.compile(1, "abs(x^2)") >= 0);
+    near(w.derivative(1, 0.), 0.);
+    near(w.derivative(1, -2.), -4.);
+    near(w.derivative(1, 2.), 4.);
+
+    assert!(w.compile(2, "abs(x^3)") >= 0);
+    near(w.derivative(2, 0.), 0.);
+    near(w.derivative(2, -2.), -12.);
+
+    assert!(w.compile(3, "abs(sin(x)^2)") >= 0);
+    near(w.derivative(3, 0.), 0.);
+
+    assert!(w.compile(4, "abs(x)") >= 0);
+    assert!(w.derivative(4, 0.).is_nan());
+
+    assert!(w.compile(5, "abs(x^2-1)") >= 0);
+    assert!(w.derivative(5, 1.).is_nan());
+    assert!(w.derivative(5, -1.).is_nan());
+
+    assert!(w.compile(6, "nroot(x,3)") >= 0);
+    near(w.derivative(6, -8.), 1. / 12.);
+    near(w.derivative(6, 8.), 1. / 12.);
+}
+
+#[test]
+fn audit_08_small_coefficients_and_display() {
+    let mut w = World::default();
+    assert!(w.compile(0, "1e-13*x^2") >= 0);
+    near(w.eval(0, 1e7), 10.);
+    near(w.derivative(0, 1e7), 2e-6);
+    let sym0 = w.symbolic_derivative(0, 1);
+    assert_ne!(sym0, "0", "symbolic derivative of 1e-13*x^2 must not be zero");
+    assert!(sym0.contains("2e-13"), "got {sym0}");
+
+    assert!(w.compile(1, "0.000001*x") >= 0);
+    let sym1 = w.symbolic_derivative(1, 1);
+    assert_ne!(sym1, "0", "symbolic derivative of 0.000001*x must not be zero");
+    let parsed: f64 = sym1.parse().unwrap_or_else(|_| panic!("cannot parse {sym1}"));
+    near(parsed, 1e-6);
+
+    assert!(w.compile(2, "1e-14*x + 1e-14*x") >= 0);
+    let sym2 = w.symbolic_derivative(2, 1);
+    let parsed2: f64 = sym2.parse().unwrap_or_else(|_| panic!("cannot parse {sym2}"));
+    near(parsed2, 2e-14);
+}
+
+#[test]
+fn audit_05_quadrature_aliasing_and_convergence() {
+    let mut w = World::default();
+    assert!(w.compile(0, "cos(256*pi*x)") >= 0);
+    assert!(w.integrate(0, 0., 1.).abs() < 1e-9, "got {}", w.integrate(0, 0., 1.));
+
+    assert!(w.compile(1, "sin(128*pi*x)^2") >= 0);
+    near(w.integrate(1, 0., 1.), 0.5);
+
+    assert!(w.compile(2, "cos(256*pi*x + 0.37)") >= 0);
+    assert!(w.integrate(2, 0., 1.).abs() < 1e-9, "got {}", w.integrate(2, 0., 1.));
+    let want_shift = ((256. * std::f64::consts::PI * 0.73 + 0.37).sin()
+        - (256. * std::f64::consts::PI * 0.1 + 0.37).sin())
+        / (256. * std::f64::consts::PI);
+    near(w.integrate(2, 0.1, 0.73), want_shift);
+
+    assert!(w.compile(3, "cos(512*pi*x)") >= 0);
+    assert!(w.integrate(3, 0., 1.).abs() < 1e-9, "got {}", w.integrate(3, 0., 1.));
+
+    assert!(w.compile(4, "sin(64*pi*x + 1.1)^2") >= 0);
+    near(w.integrate(4, 0., 1.), 0.5);
+    let anti = |x: f64| 0.5 * x - (128. * std::f64::consts::PI * x + 2.2).sin() / (256. * std::f64::consts::PI);
+    near(w.integrate(4, 0.1, 0.73), anti(0.73) - anti(0.1));
+
+    assert!(w.compile(5, "cbrt(x)") >= 0);
+    assert!((w.integrate(5, 0., 1.) - 0.75).abs() < 1e-7, "got {}", w.integrate(5, 0., 1.));
+
+    assert!(w.compile(6, "x^2") >= 0);
+    near(w.integrate(6, 0., 1.), 1. / 3.);
+    near(w.integrate(6, 1., 0.), -1. / 3.);
+
+    // Poles and divergent integrals must return NaN.
+    for (idx, s, a, b) in [
+        (7, "1/(x-0.5)", 0., 1.),
+        (8, "1/(x-0.3)^2", 0., 1.),
+        (9, "1/x", -1., 1.),
+    ] {
+        assert!(w.compile(idx, s) >= 0);
+        assert!(w.integrate(idx, a, b).is_nan(), "{s} on [{a},{b}] should be NaN");
+    }
+
+    // Extreme frequency beyond subdivision budget must report non-convergence (NaN).
+    assert!(w.compile(10, "cos(100000*pi*x)") >= 0);
+    assert!(w.integrate(10, 0., 1.).is_nan(), "expected NaN for unconverged extreme frequency");
+
+    // areaBetween node also uses GK7-15 quadrature.
+    assert!(w.compile(11, "0") >= 0);
+    assert!(w.compile(12, "x") >= 0);
+    assert!(w.define_expr(13, "areaBetween", "0\n1", &[0., 11.], 0));
+    assert!(w.define_expr(14, "areaBetween", "0\n1", &[12., 6.], 0));
+    let mut data = vec![1., 1., 0.];
+    for _ in 0..13 {
+        data.extend([1., 0., 0., 0.]);
+    }
+    data.extend([12., 0., 0., 0., 12., 0., 0., 0.]);
+    w.batch(&data);
+    assert!(w.metric(13).abs() < 1e-9, "got {}", w.metric(13));
+    near(w.metric(14), 1. / 6.);
+}
+
+#[test]
+fn audit_06_roots_false_positive_and_close_roots() {
+    let mut w = World::default();
+    for (i, s) in [
+        "x^2+1e-13",
+        "x^2+0.0000000000001",
+        "(x-0.123)^4+1e-13",
+        "sin(x)^2+1e-13",
+        "cos(x)+1+1e-13",
+        "abs(x)+1e-13",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(w.compile(i, s) >= 0, "{s}");
+        assert!(
+            w.roots(i, -1., 1., false).is_empty(),
+            "{s} must have no real roots, got {:?}",
+            w.roots(i, -1., 1., false)
+        );
+    }
+
+    for (i, s, want) in [
+        (6, "x^2", 0.0_f64),
+        (7, "(x-0.123)^4", 0.123),
+        (8, "sin(x)^2", 0.0),
+        (9, "1e-13*x^2", 0.0),
+    ] {
+        assert!(w.compile(i, s) >= 0, "{s}");
+        let r = w.roots(i, -1., 1., false);
+        assert_eq!(r.len(), 1, "{s}: got {r:?}");
+        assert!((r[0] - want).abs() <= 1e-9, "{s}: got {}, want {want}", r[0]);
+    }
+
+    assert!(w.compile(10, "(x-0.0002)*(x-0.0004)") >= 0);
+    let r10 = w.roots(10, -1., 1., false);
+    assert_eq!(r10.len(), 2, "got {r10:?}");
+    near(r10[0], 0.0002);
+    near(r10[1], 0.0004);
+
+    assert!(w.compile(11, "(sin(x)-0.0002)*(sin(x)-0.0004)") >= 0);
+    let r11 = w.roots(11, -1., 1., false);
+    assert_eq!(r11.len(), 2, "got {r11:?}");
+    assert!((r11[0] - 0.0002_f64.asin()).abs() <= 1e-9, "got {r11:?}");
+    assert!((r11[1] - 0.0004_f64.asin()).abs() <= 1e-9, "got {r11:?}");
+
+    assert!(w.compile(12, "1/(x-0.5)") >= 0);
+    assert!(w.roots(12, -1., 1., false).is_empty());
+
+    assert!(w.compile(13, "If(x<0,-1,1)") >= 0);
+    assert!(w.roots(13, -1., 1., false).is_empty());
+
+    assert!(w.compile(17, "0*sin(x)") >= 0);
+    assert!(w.roots(17, -1., 1., false).is_empty());
+
+    // Tangency intersections must continue to work.
+    assert!(w.compile(14, "x^2") >= 0);
+    assert!(w.compile(15, "2*x-1") >= 0);
+    assert!(w.compile(16, "0") >= 0);
+    let t1 = w.solve("cross", 14, 15, 1.01, -1.);
+    near(t1[0], 1.);
+    near(t1[1], 1.);
+    let t2 = w.solve("cross", 14, 16, 0.02, -1.);
+    near(t2[0], 0.);
+    near(t2[1], 0.);
+}
+
+#[test]
+fn audit_07_cusp_and_kink_extrema() {
+    let mut w = World::default();
+    assert!(w.compile(0, "abs(x)") >= 0);
+    let e0 = w.roots(0, -1., 1., true);
+    assert_eq!(e0.len(), 1, "got {e0:?}");
+    near(e0[0], 0.);
+    assert!(w.derivative(0, 0.).is_nan(), "cusp slope must remain NaN");
+
+    assert!(w.compile(1, "abs(x-0.3)") >= 0);
+    let e1 = w.roots(1, -1., 1., true);
+    assert_eq!(e1.len(), 1, "got {e1:?}");
+    near(e1[0], 0.3);
+
+    assert!(w.compile(2, "abs(x^2-0.25)") >= 0);
+    let e2 = w.roots(2, -1., 1., true);
+    assert_eq!(e2.len(), 3, "got {e2:?}");
+    near(e2[0], -0.5);
+    near(e2[1], 0.);
+    near(e2[2], 0.5);
+
+    assert!(w.compile(3, "-abs(x)") >= 0);
+    let e3 = w.roots(3, -1., 1., true);
+    assert_eq!(e3.len(), 1, "got {e3:?}");
+    near(e3[0], 0.);
+
+    assert!(w.compile(4, "cbrt(x^2)") >= 0);
+    let e4 = w.roots(4, -1., 1., true);
+    assert_eq!(e4.len(), 1, "got {e4:?}");
+    near(e4[0], 0.);
+
+    assert!(w.compile(5, "If(x<0,-x,2*x)") >= 0);
+    let e5 = w.roots(5, -1., 1., true);
+    assert_eq!(e5.len(), 1, "got {e5:?}");
+    near(e5[0], 0.);
+
+    // Discontinuities, removable spikes, poles, endpoints, and inflections are not extrema.
+    for (i, s) in [
+        (6, "If(x<0,-1,2)"),
+        (7, "If(x==0,-5,x^2)"),
+        (8, "1/x^2"),
+        (9, "sqrt(x)"),
+        (10, "x^3"),
+    ] {
+        assert!(w.compile(i, s) >= 0, "{s}");
+        let ex = w.roots(i, -1., 1., true);
+        assert!(ex.is_empty(), "{s} should have no extrema, got {ex:?}");
+    }
+
+    // solve("extreme", ...) handles cusps too.
+    let s0 = w.solve("extreme", 0, 0, 0.01, -1.);
+    near(s0[0], 0.);
+    near(s0[1], 0.);
+}
+
+#[test]
+fn audit_09_collinear_segment_and_ray_intersections() {
+    let seg_cross = |a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64), br: bool| {
+        let mut w = World::default();
+        w.batch(&[
+            1., 1., 0.,
+            1., a.0, a.1, 0.,
+            1., b.0, b.1, 0.,
+            1., c.0, c.1, 0.,
+            1., d.0, d.1, 0.,
+            2., 0., 1., 0.,
+            2., 2., 3., 0.,
+        ]);
+        w.crossing(4, 5, br)
+    };
+    // Endpoint-touching x-axis segments (both orders and reversed endpoints).
+    for (a, b, c, d) in [
+        ((0., 0.), (1., 0.), (1., 0.), (3., 0.)),
+        ((1., 0.), (3., 0.), (0., 0.), (1., 0.)),
+        ((1., 0.), (0., 0.), (3., 0.), (1., 0.)),
+    ] {
+        let r = seg_cross(a, b, c, d, false);
+        assert_eq!(r[0], 0., "{a:?}-{b:?} vs {c:?}-{d:?}: {r:?}");
+        near(r[1], 1.);
+        near(r[2], 0.);
+        assert_eq!(seg_cross(a, b, c, d, true)[0], 1.);
+    }
+    // Disjoint collinear segments.
+    for (a, b, c, d) in [
+        ((0., 0.), (1., 0.), (2., 0.), (3., 0.)),
+        ((2., 0.), (3., 0.), (0., 0.), (1., 0.)),
+        ((1., 0.), (0., 0.), (3., 0.), (2., 0.)),
+    ] {
+        assert_eq!(seg_cross(a, b, c, d, false)[0], 1.);
+    }
+    // Positive-length overlap.
+    assert_eq!(seg_cross((0., 0.), (1., 0.), (0.5, 0.), (3., 0.), false)[0], 2.);
+
+    // Slanted collinear segments and large scale.
+    let r = seg_cross((1., 2.), (3., 6.), (3., 6.), (5., 10.), false);
+    assert_eq!(r[0], 0., "{r:?}");
+    near(r[1], 3.);
+    near(r[2], 6.);
+    assert_eq!(seg_cross((1., 2.), (3., 6.), (4., 8.), (6., 12.), false)[0], 1.);
+    assert_eq!(seg_cross((1., 2.), (3., 6.), (2., 4.), (5., 10.), false)[0], 2.);
+    let big = seg_cross((1e5, 2e5), (1e5 + 1., 2e5 + 2.), (1e5 + 1., 2e5 + 2.), (1e5 + 3., 2e5 + 6.), false);
+    assert_eq!(big[0], 0., "{big:?}");
+    near(big[1], 1e5 + 1.);
+    near(big[2], 2e5 + 2.);
+
+    // Rays & lines collinear cases.
+    let mut w = World::default();
+    w.define(4, "ray", &[0., 1.], 2);
+    w.define(5, "ray", &[0., 2.], 2);
+    w.define(6, "ray", &[1., 3.], 2);
+    let data = [
+        1., 1., 0.,
+        1., 0., 0., 0., // 0: (0,0)
+        1., 1., 0., 0., // 1: (1,0)
+        1., -1., 0., 0., // 2: (-1,0)
+        1., 2., 0., 0., // 3: (2,0)
+        12., 0., 0., 0., // 4: ray 0->1 (+x)
+        12., 0., 0., 0., // 5: ray 0->-1 (-x)
+        12., 0., 0., 0., // 6: ray 1->2 (+x)
+        2., 0., 1., 0., // 7: seg [0,1]
+        2., 1., 3., 0., // 8: seg [1,2]
+        3., 0., 1., 0., // 9: infinite line x-axis
+        8., 7., 8., 0., // 10: seg [0,1] x seg [1,2] -> (1,0)
+    ];
+    w.batch(&data);
+    // Opposite rays sharing origin -> (0,0).
+    let rr = w.crossing(4, 5, false);
+    assert_eq!(rr[0], 0., "{rr:?}");
+    near(rr[1], 0.);
+    near(rr[2], 0.);
+    // Disjoint opposite rays: [1,+inf) and (-inf,0].
+    assert_eq!(w.crossing(6, 5, false)[0], 1.);
+    // Same-direction overlapping rays: [0,+inf) and [1,+inf).
+    assert_eq!(w.crossing(4, 6, false)[0], 2.);
+    // Ray [1,+inf) and seg [0,1] touch at (1,0).
+    let rs = w.crossing(6, 7, false);
+    assert_eq!(rs[0], 0., "{rs:?}");
+    near(rs[1], 1.);
+    // Ray (-inf,0] and seg [1,2] are disjoint.
+    assert_eq!(w.crossing(5, 8, false)[0], 1.);
+    // Ray [0,+inf) and seg [1,2] overlap.
+    assert_eq!(w.crossing(4, 8, false)[0], 2.);
+    // Segment/ray with same infinite line overlap.
+    assert_eq!(w.crossing(7, 9, false)[0], 2.);
+    assert_eq!(w.crossing(4, 9, false)[0], 2.);
+
+    // Continuity tracking must preserve MULTIPLE (status 2) across repeated batch() updates.
+    let mut wc = World::default();
+    let mut dc = [
+        1., 1., 0.,
+        1., 0., 0., 0.,
+        1., 2., 0., 0.,
+        1., 1., 0., 0.,
+        1., 3., 0., 0.,
+        2., 0., 1., 0.,
+        2., 2., 3., 0.,
+        8., 4., 5., 0.,
+    ];
+    wc.batch(&dc);
+    assert_eq!(wc.value(6).row()[0], 2.);
+    dc[3 + 3 * 4 + 1] = 4.; // extend second segment so it still overlaps
+    wc.batch(&dc);
+    assert_eq!(wc.value(6).row()[0], 2.);
+}

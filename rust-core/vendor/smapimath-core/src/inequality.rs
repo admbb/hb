@@ -63,21 +63,21 @@ fn split_top_str<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' | b'[' => depth += 1,
-            b')' | b']' => depth -= 1,
+    let mut skip_until = 0usize;
+    for (i, ch) in s.char_indices() {
+        if i < skip_until {
+            continue;
+        }
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
             _ if depth == 0 && s[i..].starts_with(sep) => {
                 out.push(s[start..i].trim());
-                i += sep.len();
-                start = i;
-                continue;
+                skip_until = i + sep.len();
+                start = skip_until;
             }
             _ => {}
         }
-        i += 1;
     }
     out.push(s[start..].trim());
     out
@@ -86,32 +86,60 @@ fn split_top_str<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
 fn find_top_comparisons(s: &str) -> Vec<(usize, &'static str)> {
     let mut out = Vec::new();
     let mut depth = 0i32;
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' | b'[' => depth += 1,
-            b')' | b']' => depth -= 1,
+    let mut skip_until = 0usize;
+    for (i, ch) in s.char_indices() {
+        if i < skip_until {
+            continue;
+        }
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
             _ if depth == 0 => {
                 if s[i..].starts_with("<=") {
                     out.push((i, "<="));
-                    i += 2;
-                    continue;
+                    skip_until = i + 2;
                 } else if s[i..].starts_with(">=") {
                     out.push((i, ">="));
-                    i += 2;
-                    continue;
-                } else if bytes[i] == b'<' {
+                    skip_until = i + 2;
+                } else if ch == '<' {
                     out.push((i, "<"));
-                } else if bytes[i] == b'>' {
+                } else if ch == '>' {
                     out.push((i, ">"));
                 }
             }
             _ => {}
         }
-        i += 1;
     }
     out
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    let mut t = s.trim();
+    loop {
+        if !(t.starts_with('(') && t.ends_with(')')) {
+            return t;
+        }
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        for (i, c) in t.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && i != t.len() - 1 {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            t = t[1..t.len() - 1].trim();
+        } else {
+            return t;
+        }
+    }
 }
 
 fn compile_atom(
@@ -204,6 +232,21 @@ fn compile_atom(
             }
         }
     }
+    // Check rhs == "y" (e.g. `0 <= y` in `0 <= y <= 2`)
+    if rhs_low == "y" {
+        if let Ok(le) = Expr::compile_full(lhs, scope, param_names, node_names, scalar_nodes) {
+            if !le.has_xy_y() {
+                merge(&le, param_indices, curve_deps, node_deps, args_mask, deps_mask);
+                return Ok(IneqAtom {
+                    kind: AtomKind::ExplicitY {
+                        rhs: le.first_rc(),
+                        above: sign < 0.,
+                    },
+                    strict,
+                });
+            }
+        }
+    }
     let eq = format!("({lhs})-({rhs})=0");
     let diff = Expr::compile_full(&eq, scope, param_names, node_names, scalar_nodes)?;
     merge(&diff, param_indices, curve_deps, node_deps, args_mask, deps_mask);
@@ -246,8 +289,10 @@ pub(super) fn try_parse_inequality(
 
     let mut or_nodes = Vec::new();
     for or_part in split_top_str(&s, "||") {
+        let or_part = strip_outer_parens(or_part);
         let mut and_nodes = Vec::new();
         for and_part in split_top_str(or_part, "&&") {
+            let and_part = strip_outer_parens(and_part);
             let cmps = find_top_comparisons(and_part);
             if cmps.is_empty() {
                 return Err("INEQ");
