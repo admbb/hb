@@ -4,17 +4,22 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 const NAN: f64 = f64::NAN;
 pub fn slope(f: impl Fn(f64) -> f64, x: f64) -> f64 {
-    let h = 1e-5 * (1. + x.abs());
     let y = f(x);
-    if !y.is_finite() {
-        return NAN;
+    if !y.is_finite() { return NAN; }
+    // A smooth steep curve's one-sided slopes converge as the step shrinks.
+    // At a corner they stay separated.
+    let mut h = (1e-5 * (1. + x.abs())).min(0.01).max(32. * f64::EPSILON * x.abs());
+    for _ in 0..10 {
+        let (l, r) = (x-h, x+h);
+        if l == x || r == x { break; }
+        let a = (y-f(l))/(x-l);
+        let b = (f(r)-y)/(r-x);
+        if a.is_finite() && b.is_finite() && (a-b).abs() <= 0.005 * (1. + a.abs() + b.abs()) {
+            return a * 0.5 + b * 0.5;
+        }
+        h *= 0.25;
     }
-    let a = (y - f(x - h)) / h;
-    let b = (f(x + h) - y) / h;
-    if (a - b).abs() > 0.005 * (1. + a.abs() + b.abs()) {
-        return NAN;
-    }
-    (a + b) / 2.
+    NAN
 }
 fn bisect_sign_change(f: &impl Fn(f64) -> f64, mut u: f64, mut v: f64, fu: f64) -> f64 {
     let sign_u = fu.signum();
@@ -48,6 +53,13 @@ fn golden_min_at(f: &impl Fn(f64) -> f64, mut a: f64, mut b: f64, seed: f64) -> 
     if !best_f.is_finite() {
         best_f = f64::INFINITY;
     }
+    if !best_f.is_finite() {
+        for i in 0..=16 {
+            let x = (a + (b-a) * (i as f64 / 16.)).clamp(a,b);
+            let v = f(x);
+            if v.is_finite() && v < best_f { best_x = x; best_f = v; }
+        }
+    }
     let mut c = b - INV_PHI * (b - a);
     let mut d = a + INV_PHI * (b - a);
     let mut fc = f(c);
@@ -61,13 +73,16 @@ fn golden_min_at(f: &impl Fn(f64) -> f64, mut a: f64, mut b: f64, seed: f64) -> 
         best_x = d;
     }
     for _ in 0..72 {
-        if !fc.is_finite() || !fd.is_finite() {
+        if !fc.is_finite() && !fd.is_finite() && !best_f.is_finite() { break; }
+        if (b - a) <= 4. * f64::EPSILON * (1. + (0.5 * (a + b)).abs()) {
             break;
         }
-        if (b - a) <= 1e-12 * (1. + (0.5 * (a + b)).abs()) {
-            break;
-        }
-        if fc <= fd {
+        let left = match (fc.is_finite(), fd.is_finite()) {
+            (true, true) => fc <= fd,
+            (false, false) => best_x <= (c+d)*0.5,
+            (valid, _) => valid,
+        };
+        if left {
             b = d;
             d = c;
             fd = fc;
@@ -107,27 +122,26 @@ fn refine(f: &impl Fn(f64) -> f64, mut x: f64) -> f64 {
         if y == 0. {
             return x;
         }
-        let h = 1e-6 * (1. + x.abs());
+        let h = (1e-6 * (1. + x.abs())).min(0.01).max(16. * f64::EPSILON * x.abs());
         let fp = f(x + h);
         let fm = f(x - h);
-        let d = (fp - fm) / (2. * h);
-        let scale_y = (fp.abs().max(fm.abs()).max(1.)).max(y.abs());
-        if !d.is_finite() || d.abs() < 1e-15 {
-            if y.abs() <= 1e-14 * scale_y {
-                return x;
+        let d = (fp - fm) / ((x+h) - (x-h));
+        if !d.is_finite() || d == 0. { break; }
+        let step = y / d;
+        if step.abs() <= 4. * f64::EPSILON * (1. + x.abs()) {
+            let z = x - step;
+            let residual = f(z).abs();
+            if residual <= y.abs() && residual <= 16. * f64::EPSILON * (1. + x.abs()) * d.abs() {
+                return z;
             }
             break;
-        }
-        let step = y / d;
-        if step.abs() <= 1e-10 * (1. + x.abs()) && y.abs() <= 1e-12 * scale_y {
-            return x - step;
         }
         if step.abs() > 1e4 * (1. + x.abs()) || (step.abs() > prev_step * 2. && y.abs() > 1.) {
             break;
         }
         prev_step = step.abs();
         x -= step;
-        if !x.is_finite() || x.abs() > 1e7 {
+        if !x.is_finite() {
             break;
         }
     }
@@ -1096,42 +1110,49 @@ impl World {
     }
     fn scan(l: f64, r: f64, f: impl Fn(f64) -> f64, accept: impl Fn(f64) -> bool) -> Vec<f64> {
         let mut out = vec![];
-        let n = 1024;
-        let step = (r - l) / n as f64;
-        let mut a = NAN;
-        let mut b = f(l);
+        let width = r-l;
+        if !width.is_finite() || width <= 0. { return out; }
+        let n = (width.ceil() as usize).saturating_mul(32).clamp(1024, 8192);
+        let step = width / n as f64;
+        let sample = |j: usize| {
+            let x = if j == n { r } else { (l + step * j as f64).clamp(l,r) };
+            (x, f(x))
+        };
+        let mut prev = (l,NAN);
+        let mut cur = sample(0);
         for j in 0..=n {
-            let x = l + step * j as f64;
-            let c = f(x + step);
-            if b == 0. || b * c < 0. || b.abs() < a.abs() && b.abs() < c.abs() {
-                let mut z = refine(&f, x);
-                if !z.is_finite() && b * c < 0. {
-                    let (mut u, mut v) = (x, x + step);
-                    for _ in 0..56 {
-                        let m = (u + v) / 2.;
-                        if f(m) * b > 0. {
-                            u = m
-                        } else {
-                            v = m
-                        }
-                    }
-                    z = (u + v) / 2.
-                }
-                if z >= l - 1e-9
-                    && z <= r + 1e-9
-                    && f(z).abs() < 1e-7
-                    && (f(z + 1e-4) != 0. || f(z - 1e-4) != 0.)
-                    && accept(z)
-                    && !out.iter().any(|q: &f64| (q - z).abs() < 1e-6)
-                {
+            let next = if j == n { (r,NAN) } else { sample(j+1) };
+            let (x,y) = cur;
+            let (v,fv) = next;
+            let (u,fu) = prev;
+            let mut consider = |z: f64, scale: f64, span: f64| {
+                if !z.is_finite() || z < l || z > r || span <= 0. || out.len() >= 128 { return; }
+                let tol = 32. * f64::EPSILON * (1. + z.abs());
+                if out.iter().any(|q: &f64| (q-z).abs() <= tol.max(1e-10)) { return; }
+                let residual = f(z).abs();
+                // Require a real reduction relative to the bracket, even at a pole.
+                let relative = (tol / span).clamp(1e-11, 1e-3);
+                if residual.is_finite() && residual <= scale * relative && accept(z) {
                     out.push(z);
-                    if out.len() == 128 {
-                        break;
+                }
+            };
+            if y.is_finite() {
+                if y == 0. {
+                    if (fu.is_finite() && fu != 0.) || (fv.is_finite() && fv != 0.) {
+                        consider(x, 0., step);
                     }
+                } else if fv.is_finite() && fv != 0. && y.is_sign_positive() != fv.is_sign_positive() {
+                    consider(bisect_sign_change(&f, x, v, y), y.abs().max(fv.abs()), v-x);
+                } else if fu.is_finite() && fv.is_finite() && fu.signum() == y.signum()
+                    && fv.signum() == y.signum() && y.abs() <= fu.abs() && y.abs() < fv.abs() {
+                    // Same-sign neighbors can bracket an even root or a tangency.
+                    let z = golden_min_at(&|t| f(t).abs(), u, v, x);
+                    consider(z, fu.abs().max(fv.abs()), v-u);
                 }
             }
-            a = b;
-            b = c
+            if out.len() >= 128 { break; }
+            prev = cur;
+            cur = next;
         }
         out.sort_by(f64::total_cmp);
         out
@@ -1149,7 +1170,7 @@ impl World {
             "extreme" => self.derivative(i, x),
             "meet" => match shape {
                 Circle(c, r) => (P(x, f(x)) - c).len() - r,
-                Line(a, d, _) => (P(x, f(x)) - a).dot(d.normal()) / d.len(),
+                Line(a, d, _) if d.len() > 0. => (P(x, f(x)) - a).dot(d.normal()) / d.len(),
                 _ => NAN,
             },
             _ => f(x),
@@ -1434,5 +1455,38 @@ impl World {
         } else {
             start
         }
+    }
+}
+
+#[cfg(test)]
+mod stability_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_scan_handles_poles_tangencies_and_scale() {
+        for scale in [1e-16, 1., 1e10] {
+            let scan = |f: fn(f64) -> f64| World::scan(-1., 2., |x| {
+                assert!((-1.0..=2.0).contains(&x));
+                scale * f(x)
+            }, |_| true);
+            for roots in [scan(|x| x - 0.1234), scan(|x| (x - 0.1234).powi(2))] {
+                assert_eq!(roots.len(), 1);
+                assert!((roots[0] - 0.1234).abs() < 1e-10);
+            }
+            assert!(scan(|x| 1./(x - 0.1234)).is_empty());
+            assert!(scan(|x| (x - 0.1234).powi(2) + 1e-8).is_empty());
+            assert_eq!(scan(|x| (x+1.)*(x-2.)), vec![-1., 2.]);
+        }
+        assert!(World::scan(-1., 1., |x| 1./x, |_| true).is_empty());
+        assert!(bisect_sign_change(&|x| 1./x, -1., 1., -1.).is_nan());
+    }
+
+    #[test]
+    fn domain_and_large_coordinate_refinement() {
+        let m = golden_min(&|x| if x < 0.85 { NAN } else { (x-0.94).powi(2) }, 0., 1.);
+        assert!((m-0.94).abs() < 1e-9);
+        assert!(slope(f64::abs, 0.).is_nan());
+        assert!((slope(|x| (1e4*x).exp(), 0.) / 1e4 - 1.).abs() < 1e-5);
+        assert_eq!(refine(&|x| x - 1e9, 1e9 - 20.), 1e9);
     }
 }

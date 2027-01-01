@@ -65,7 +65,47 @@ fn subst_x(t: &Tree, replacement: &Tree) -> Tree {
     }
 }
 
+const MAX_NODES: usize = 4096;
+const MAX_DEPTH: usize = 96;
+
+// Count an expanded tree, including shared references. With replacement set,
+// preflight substitution before cloning the argument for every occurrence of x.
+fn measure(t: &Tree, replacement: Option<&Tree>, depth: usize, left: &mut usize) -> Option<()> {
+    if depth > MAX_DEPTH { return None; }
+    *left = left.checked_sub(1)?;
+    match t {
+        Tree::VarX => if let Some(arg) = replacement { measure(arg, None, depth + 1, left)?; },
+        Tree::Op(_, a, b) => {
+            measure(a, replacement, depth + 1, left)?;
+            measure(b, replacement, depth + 1, left)?;
+        }
+        Tree::Ref(inner, arg, _) => {
+            measure(inner, None, depth + 1, left)?;
+            measure(arg, replacement, depth + 1, left)?;
+        }
+        Tree::Call(_, args) | Tree::Compare(_, args) => {
+            for arg in args { measure(arg, replacement, depth + 1, left)?; }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+fn bounded(t: &Tree, replacement: Option<&Tree>) -> Option<usize> {
+    let mut left = MAX_NODES;
+    measure(t, replacement, 0, &mut left)?;
+    Some(MAX_NODES - left)
+}
+
 pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
+    // Also bound total work for nested references whose intermediate results
+    // simplify to a much smaller tree.
+    let mut work = MAX_NODES * 32;
+    derive_tree(t, deg, &mut work)
+}
+
+fn derive_tree(t: &Tree, deg: bool, work: &mut usize) -> Option<Tree> {
+    *work = work.checked_sub(bounded(t, None)?)?;
     if !contains_x(t) {
         return Some(num(0.));
     }
@@ -74,16 +114,16 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
     let res = match t {
         Tree::VarX => num(1.),
         Tree::Num(_) | Tree::VarY | Tree::Param(_) | Tree::Geo(_) => num(0.),
-        Tree::Op(b'+', a, b) => add(differentiate(a, deg)?, differentiate(b, deg)?),
-        Tree::Op(b'-', a, b) => sub(differentiate(a, deg)?, differentiate(b, deg)?),
+        Tree::Op(b'+', a, b) => add(derive_tree(a, deg, work)?, derive_tree(b, deg, work)?),
+        Tree::Op(b'-', a, b) => sub(derive_tree(a, deg, work)?, derive_tree(b, deg, work)?),
         Tree::Op(b'*', a, b) => {
-            let da = differentiate(a, deg)?;
-            let db = differentiate(b, deg)?;
+            let da = derive_tree(a, deg, work)?;
+            let db = derive_tree(b, deg, work)?;
             add(mul(da, (**b).clone()), mul((**a).clone(), db))
         }
         Tree::Op(b'/', a, b) => {
-            let da = differentiate(a, deg)?;
-            let db = differentiate(b, deg)?;
+            let da = derive_tree(a, deg, work)?;
+            let db = derive_tree(b, deg, work)?;
             div(
                 sub(mul(da, (**b).clone()), mul((**a).clone(), db)),
                 pow((**b).clone(), num(2.)),
@@ -98,9 +138,9 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
                     if is_exact_num(b, 0.) {
                         num(0.)
                     } else if is_exact_num(b, 1.) {
-                        differentiate(a, deg)?
+                        derive_tree(a, deg, work)?
                     } else {
-                        let da = differentiate(a, deg)?;
+                        let da = derive_tree(a, deg, work)?;
                         mul(
                             mul((**b).clone(), pow((**a).clone(), sub((**b).clone(), num(1.)))),
                             da,
@@ -108,15 +148,15 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
                     }
                 }
                 (false, true) => {
-                    let db = differentiate(b, deg)?;
+                    let db = derive_tree(b, deg, work)?;
                     mul(
                         mul(pow((**a).clone(), (**b).clone()), call1("ln", (**a).clone())),
                         db,
                     )
                 }
                 (true, true) => {
-                    let da = differentiate(a, deg)?;
-                    let db = differentiate(b, deg)?;
+                    let da = derive_tree(a, deg, work)?;
+                    let db = derive_tree(b, deg, work)?;
                     mul(
                         t.clone(),
                         add(
@@ -128,12 +168,13 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
             }
         }
         Tree::Ref(inner, arg, order) => {
-            let mut d = differentiate(inner, deg)?;
+            let mut d = derive_tree(inner, deg, work)?;
             for _ in 0..*order {
-                d = differentiate(&d, deg)?;
+                d = derive_tree(&d, deg, work)?;
             }
+            bounded(&d, Some(arg))?;
             let d_sub = subst_x(&d, arg);
-            let d_arg = differentiate(arg, deg)?;
+            let d_arg = derive_tree(arg, deg, work)?;
             mul(d_sub, d_arg)
         }
         Tree::Call(name, args) => {
@@ -142,9 +183,9 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
             }
             let u = &args[0];
             match name.as_str() {
-                "-" if args.len() == 1 => neg(differentiate(u, deg)?),
+                "-" if args.len() == 1 => neg(derive_tree(u, deg, work)?),
                 "deg" if args.len() == 1 => {
-                    let du = differentiate(u, deg)?;
+                    let du = derive_tree(u, deg, work)?;
                     if deg {
                         du
                     } else {
@@ -152,30 +193,30 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
                     }
                 }
                 "sin" if args.len() == 1 => {
-                    let du = differentiate(u, deg)?;
+                    let du = derive_tree(u, deg, work)?;
                     mul(mul(k_trig(), call1("cos", u.clone())), du)
                 }
                 "cos" if args.len() == 1 => {
-                    let du = differentiate(u, deg)?;
+                    let du = derive_tree(u, deg, work)?;
                     mul(mul(neg(k_trig()), call1("sin", u.clone())), du)
                 }
                 "tan" if args.len() == 1 => {
-                    let du = differentiate(u, deg)?;
+                    let du = derive_tree(u, deg, work)?;
                     mul(div(k_trig(), pow(call1("cos", u.clone()), num(2.))), du)
                 }
                 "cot" if args.len() == 1 => {
-                    let du = differentiate(u, deg)?;
+                    let du = derive_tree(u, deg, work)?;
                     mul(div(neg(k_trig()), pow(call1("sin", u.clone()), num(2.))), du)
                 }
                 "sec" if args.len() == 1 => {
-                    let du = differentiate(u, deg)?;
+                    let du = derive_tree(u, deg, work)?;
                     mul(
                         mul(k_trig(), mul(call1("sec", u.clone()), call1("tan", u.clone()))),
                         du,
                     )
                 }
                 "csc" if args.len() == 1 => {
-                    let du = differentiate(u, deg)?;
+                    let du = derive_tree(u, deg, work)?;
                     mul(
                         mul(
                             neg(k_trig()),
@@ -185,14 +226,14 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
                     )
                 }
                 "asin" | "arcsin" if args.len() == 1 => {
-                    let du = differentiate(u, deg)?;
+                    let du = derive_tree(u, deg, work)?;
                     mul(
                         div(k_inv(), call1("sqrt", sub(num(1.), pow(u.clone(), num(2.))))),
                         du,
                     )
                 }
                 "acos" | "arccos" if args.len() == 1 => {
-                    let du = differentiate(u, deg)?;
+                    let du = derive_tree(u, deg, work)?;
                     mul(
                         div(
                             neg(k_inv()),
@@ -202,67 +243,64 @@ pub(super) fn differentiate(t: &Tree, deg: bool) -> Option<Tree> {
                     )
                 }
                 "atan" | "arctan" if args.len() == 1 => {
-                    let du = differentiate(u, deg)?;
+                    let du = derive_tree(u, deg, work)?;
                     mul(div(k_inv(), add(num(1.), pow(u.clone(), num(2.)))), du)
                 }
-                "sinh" if args.len() == 1 => mul(call1("cosh", u.clone()), differentiate(u, deg)?),
-                "cosh" if args.len() == 1 => mul(call1("sinh", u.clone()), differentiate(u, deg)?),
+                "sinh" if args.len() == 1 => mul(call1("cosh", u.clone()), derive_tree(u, deg, work)?),
+                "cosh" if args.len() == 1 => mul(call1("sinh", u.clone()), derive_tree(u, deg, work)?),
                 "tanh" if args.len() == 1 => mul(
                     div(num(1.), pow(call1("cosh", u.clone()), num(2.))),
-                    differentiate(u, deg)?,
+                    derive_tree(u, deg, work)?,
                 ),
-                "exp" if args.len() == 1 => mul(call1("exp", u.clone()), differentiate(u, deg)?),
-                "ln" if args.len() == 1 => div(differentiate(u, deg)?, u.clone()),
+                "exp" if args.len() == 1 => mul(call1("exp", u.clone()), derive_tree(u, deg, work)?),
+                "ln" if args.len() == 1 => div(derive_tree(u, deg, work)?, u.clone()),
                 "lg" if args.len() == 1 => {
-                    div(differentiate(u, deg)?, mul(u.clone(), call1("ln", num(10.))))
+                    div(derive_tree(u, deg, work)?, mul(u.clone(), call1("ln", num(10.))))
                 }
                 "log" if args.len() == 1 => {
-                    div(differentiate(u, deg)?, mul(u.clone(), call1("ln", num(10.))))
+                    div(derive_tree(u, deg, work)?, mul(u.clone(), call1("ln", num(10.))))
                 }
                 "log" if args.len() == 2 && !contains_x(u) => {
                     let v = &args[1];
                     div(
-                        differentiate(v, deg)?,
+                        derive_tree(v, deg, work)?,
                         mul(v.clone(), call1("ln", u.clone())),
                     )
                 }
+                "log" if args.len() == 2 => {
+                    let ratio = div(call1("ln", args[1].clone()), call1("ln", u.clone()));
+                    derive_tree(&ratio, deg, work)?
+                }
                 "sqrt" if args.len() == 1 => div(
-                    differentiate(u, deg)?,
+                    derive_tree(u, deg, work)?,
                     mul(num(2.), call1("sqrt", u.clone())),
                 ),
                 "cbrt" if args.len() == 1 => div(
-                    differentiate(u, deg)?,
+                    derive_tree(u, deg, work)?,
                     mul(num(3.), pow(call1("cbrt", u.clone()), num(2.))),
                 ),
                 "nroot" if args.len() == 2 && !contains_x(&args[1]) => {
-                    if let Tree::Num(k) = args[1] {
-                        if k.is_finite() && k.fract() == 0. && k >= 3. && (k % 2.).abs() == 1. {
-                            div(
-                                differentiate(u, deg)?,
-                                mul(
-                                    num(k),
-                                    pow(Tree::Call("nroot".into(), args.clone()), num(k - 1.)),
-                                ),
-                            )
-                        } else {
-                            return None;
-                        }
+                    let k = &args[1];
+                    if is_exact_num(k, 0.) { return None; }
+                    if is_exact_num(k, 1.) {
+                        derive_tree(u, deg, work)?
                     } else {
-                        return None;
+                        div(derive_tree(u, deg, work)?, mul(k.clone(), pow(t.clone(), sub(k.clone(), num(1.)))))
                     }
                 }
                 "abs" if args.len() == 1 => {
                     // u / |u| * u' is undefined (NaN) at u = 0, matching mathematical nondifferentiability.
-                    mul(div(u.clone(), call1("abs", u.clone())), differentiate(u, deg)?)
+                    mul(div(u.clone(), call1("abs", u.clone())), derive_tree(u, deg, work)?)
                 }
                 "pow" if args.len() == 2 => {
-                    differentiate(&pow(u.clone(), args[1].clone()), deg)?
+                    derive_tree(&pow(u.clone(), args[1].clone()), deg, work)?
                 }
                 _ => return None,
             }
         }
         _ => return None,
     };
+    bounded(&res, None)?;
     Some(res)
 }
 
@@ -611,7 +649,7 @@ fn simplify_once(t: Tree) -> Tree {
                 }
                 b'^' => {
                     if let (Tree::Num(x), Tree::Num(y)) = (&l, &r) {
-                        let v = x.powf(*y);
+                        let v = super::expr::real_pow(*x, *y);
                         if v.is_finite()
                             && (y.fract() == 0.
                                 || (v.abs() >= 1. && (v - v.round()).abs() <= 1e-12 * v.abs()))
@@ -654,7 +692,9 @@ fn simplify_once(t: Tree) -> Tree {
 
 pub(super) fn simplify(mut t: Tree) -> Tree {
     for _ in 0..6 {
+        if bounded(&t, None).is_none() { return t; }
         let next = simplify_once(t.clone());
+        if bounded(&next, None).is_none() { return t; }
         if structurally_equal(&next, &t) {
             return next;
         }

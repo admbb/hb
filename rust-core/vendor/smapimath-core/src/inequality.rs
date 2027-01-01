@@ -293,7 +293,23 @@ pub(super) fn try_parse_inequality(
         let mut and_nodes = Vec::new();
         for and_part in split_top_str(or_part, "&&") {
             let and_part = strip_outer_parens(and_part);
-            let cmps = find_top_comparisons(and_part);
+            let mut cmps = find_top_comparisons(and_part);
+            // In a logical clause, equality is the conjunction of both weak
+            // comparisons. Standalone equations still go to the equation parser.
+            if has_logic && cmps.is_empty() {
+                let mut depth = 0i32;
+                for (pos, ch) in and_part.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        '=' if depth == 0 && !and_part[..pos].ends_with('!') => {
+                            cmps.push((pos, if and_part[pos..].starts_with("==") { "==" } else { "=" }));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if cmps.is_empty() {
                 return Err("INEQ");
             }
@@ -305,21 +321,24 @@ pub(super) fn try_parse_inequality(
             }
             operands.push(&and_part[prev..]);
             for (k, &(_, op)) in cmps.iter().enumerate() {
-                let atom = compile_atom(
-                    operands[k],
-                    op,
-                    operands[k + 1],
-                    scope,
-                    param_names,
-                    node_names,
-                    scalar_nodes,
-                    &mut param_indices,
-                    &mut curve_deps,
-                    &mut node_deps,
-                    &mut args,
-                    &mut deps,
-                )?;
-                and_nodes.push(IneqExpr::Atom(atom));
+                let comparisons: &[&str] = if matches!(op, "=" | "==") { &["<=", ">="] } else { std::slice::from_ref(&op) };
+                for &op in comparisons {
+                    let atom = compile_atom(
+                        operands[k],
+                        op,
+                        operands[k + 1],
+                        scope,
+                        param_names,
+                        node_names,
+                        scalar_nodes,
+                        &mut param_indices,
+                        &mut curve_deps,
+                        &mut node_deps,
+                        &mut args,
+                        &mut deps,
+                    )?;
+                    and_nodes.push(IneqExpr::Atom(atom));
+                }
             }
         }
         let mut and_it = and_nodes.into_iter();

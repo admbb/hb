@@ -167,6 +167,37 @@ pub(super) enum Tree {
     Compare(Vec<&'static str>, Vec<Tree>),
     Ref(Rc<Tree>, Box<Tree>, usize),
 }
+// Recover a small reduced rational only within floating-point roundoff.
+// Continued-fraction convergents are coprime, so parity is unambiguous.
+pub(super) fn real_pow(base: f64, exponent: f64) -> f64 {
+    if base >= 0. || exponent.fract() == 0. { return base.powf(exponent); }
+    let e = exponent.abs();
+    let mut x = e;
+    let (mut a, mut b, mut c, mut d) = (0., 1., 1., 0.);
+    for _ in 0..20 {
+        let k = x.floor();
+        (a, b) = (b, a + k * b);
+        (c, d) = (d, c + k * d);
+        if d > 1023. || b > 1e12 { break; }
+        if (e - b/d).abs() <= 4. * f64::EPSILON * e.min(1.) {
+            if d as u64 % 2 == 0 { break; }
+            let y = (-base).powf(exponent);
+            return if b as u64 % 2 == 0 { y } else { -y };
+        }
+        x = (x-k).recip();
+    }
+    f64::NAN
+}
+
+fn nth_root(a: f64, k: f64) -> f64 {
+    if !k.is_finite() || k == 0. { return f64::NAN; }
+    if a >= 0. { return a.powf(1. / k); }
+    if k.fract() != 0. || k.abs() >= (1u64 << 53) as f64 || k as i64 & 1 == 0 {
+        return f64::NAN;
+    }
+    -(-a).powf(1. / k)
+}
+
 impl Tree {
     pub(super) fn calc(&self, x: f64, y: f64, p: &[f64], geo: Option<&GeoEnv>, deg: bool) -> f64 {
         let eval = |t: &Tree| t.calc(x, y, p, geo, deg);
@@ -187,7 +218,7 @@ impl Tree {
                     b'-' => l - r,
                     b'*' => l * r,
                     b'/' => l / r,
-                    _ => l.powf(r),
+                    _ => real_pow(l, r),
                 }
             }
             Self::Ref(tree, arg, k) => {
@@ -197,13 +228,24 @@ impl Tree {
                     0 => f(t),
                     1 => tree.eval_deriv(t, y, p, geo, deg)
                         .map_or_else(|| slope(f, t), |(_, d)| d),
-                    _ => slope(|v| slope(f, v), t),
+                    2 => {
+                        // Differentiate the analytic first derivative, or use a
+                        // single second-order stencil with a roundoff-aware step.
+                        if tree.eval_deriv(t, y, p, geo, deg).is_some() {
+                            slope(|u| tree.eval_deriv(u, y, p, geo, deg).map_or(nan, |v| v.1), t)
+                        } else {
+                            let h = f64::EPSILON.sqrt().sqrt() * (1. + t.abs());
+                            ((f(t+h)-f(t)) + (f(t-h)-f(t))) / (h*h)
+                        }
+                    }
+                    _ => nan,
                 }
             }
             Self::Compare(ops, v) => {
                 let mut a = eval(&v[0]);
                 for (i, &op) in ops.iter().enumerate() {
                     let b = eval(&v[i + 1]);
+                    if !a.is_finite() || !b.is_finite() { return 0.; }
                     if !(match op {
                         "<" => a < b,
                         ">" => a > b,
@@ -262,7 +304,9 @@ impl Tree {
                     "sinh" => a.sinh(),
                     "cosh" => a.cosh(),
                     "tanh" => a.tanh(),
-                    "cot" => 1. / trig_arg.tan(),
+                    "cot" | "csc" if trig_arg.sin().abs() < 1e-14 => nan,
+                    "sec" if trig_arg.cos().abs() < 1e-14 => nan,
+                    "cot" => trig_arg.cos() / trig_arg.sin(),
                     "sec" => 1. / trig_arg.cos(),
                     "csc" => 1. / trig_arg.sin(),
                     "sqrt" => a.sqrt(),
@@ -274,7 +318,7 @@ impl Tree {
                     "lg" | "log" => a.log10(),
                     "floor" => a.floor(),
                     "ceil" => a.ceil(),
-                    "round" => (a + 0.5).floor(),
+                    "round" => a.round(),
                     "sign" | "sgn" => {
                         if a == 0. {
                             0.
@@ -285,9 +329,8 @@ impl Tree {
                     "min" => a.min(b),
                     "max" => a.max(b),
                     "mod" => a % b,
-                    "pow" => a.powf(b),
-                    "nroot" if a < 0. && (b % 2.).abs() == 1. => -(-a).powf(1. / b),
-                    "nroot" => a.powf(1. / b),
+                    "pow" => real_pow(a, b),
+                    "nroot" => nth_root(a, b),
                     _ => nan,
                 }
             }
@@ -359,7 +402,7 @@ impl Tree {
                         }
                     }
                     _ => {
-                        let v = va.powf(vb);
+                        let v = real_pow(va, vb);
                         if !v.is_finite() {
                             return nan;
                         }
@@ -368,7 +411,7 @@ impl Tree {
                         }
                         let mut err = 4. * EPS * v.abs();
                         if va != 0. && ea > 0. {
-                            let d_a = (vb * va.powf(vb - 1.)).abs();
+                            let d_a = (vb * real_pow(va, vb - 1.)).abs();
                             if d_a.is_finite() {
                                 err += d_a * ea;
                             }
@@ -467,7 +510,7 @@ impl Tree {
         geo: Option<&GeoEnv>,
         deg: bool,
     ) -> Option<Vec<f64>> {
-        const MAX_DEG: usize = 12;
+        const MAX_DEG: usize = 32;
         fn trim(mut v: Vec<f64>) -> Vec<f64> {
             while v.len() > 1 && *v.last().unwrap() == 0. {
                 v.pop();
@@ -645,7 +688,7 @@ impl Tree {
                             } else if vb == 1. {
                                 fin_pair(va, da)
                             } else {
-                                let val = va.powf(vb);
+                                let val = real_pow(va, vb);
                                 if !val.is_finite() {
                                     (nan, nan)
                                 } else if va == 0. {
@@ -655,18 +698,18 @@ impl Tree {
                                         (val, nan)
                                     }
                                 } else {
-                                    fin_pair(val, vb * va.powf(vb - 1.) * da)
+                                    fin_pair(val, vb * real_pow(va, vb - 1.) * da)
                                 }
                             }
                         } else if da == 0. {
-                            let val = va.powf(vb);
+                            let val = real_pow(va, vb);
                             if !val.is_finite() || va <= 0. {
                                 (if val.is_finite() { val } else { nan }, nan)
                             } else {
                                 fin_pair(val, val * va.ln() * db)
                             }
                         } else {
-                            let val = va.powf(vb);
+                            let val = real_pow(va, vb);
                             if !val.is_finite() || va <= 0. {
                                 (if val.is_finite() { val } else { nan }, nan)
                             } else {
@@ -848,12 +891,8 @@ impl Tree {
                         if dk != 0. {
                             return None;
                         }
-                        let odd_int = k.fract() == 0. && (k.abs() % 2.) == 1.;
-                        let val = if a < 0. && odd_int {
-                            -(-a).powf(1. / k)
-                        } else {
-                            a.powf(1. / k)
-                        };
+                        let val = nth_root(a, k);
+                        if k == 1. { return Some(fin_pair(val, da)); }
                         if !val.is_finite() {
                             return Some((nan, nan));
                         }
@@ -1262,7 +1301,7 @@ fn can_open_abs(prev: Option<char>) -> bool {
 }
 
 fn has_cmp_or_logic(s: &str) -> bool {
-    s.contains(['<', '>', '∧', '∨']) || s.contains("&&")
+    s.contains(['<', '>', '=', '∧', '∨']) || s.contains("&&")
 }
 
 fn rewrite_abs_bars(s: &str) -> Result<String, &'static str> {

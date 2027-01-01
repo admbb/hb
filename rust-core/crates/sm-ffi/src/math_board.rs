@@ -120,6 +120,12 @@ struct Session {
     director_dirty: bool,
 }
 
+// Frame counts are signed so a negative result requests a larger buffer.
+fn frame_count(count: usize, capacity: usize) -> i32 {
+    let n = i32::try_from(count).unwrap_or(i32::MAX);
+    if count > capacity { -n } else { n }
+}
+
 static NEXT: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     static LIVE: RefCell<BTreeMap<u64, Session>> = const { RefCell::new(BTreeMap::new()) };
@@ -162,11 +168,17 @@ fn err_json(msg: &str) -> SFBytesResult {
 
 #[no_mangle]
 pub extern "C" fn sf_math_abi_version() -> u32 {
-    1
+    crate::boundary(Default::default(), || {
+        1
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sf_math_create() -> u64 {
+    crate::boundary(Default::default(), || create_impl())
+}
+
+fn create_impl() -> u64 {
     #[allow(deprecated)]
     let Ok(h) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) else {
         return 0;
@@ -210,12 +222,16 @@ pub extern "C" fn sf_math_create() -> u64 {
 
 #[no_mangle]
 pub extern "C" fn sf_math_destroy(h: u64) {
-    LIVE.with(|map| map.borrow_mut().remove(&h));
+    crate::boundary(Default::default(), || {
+        LIVE.with(|map| map.borrow_mut().remove(&h));
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sf_math_revision(h: u64) -> u64 {
-    access(h, |s| s.rev)
+    crate::boundary(Default::default(), || {
+        access(h, |s| s.rev)
+    })
 }
 
 fn strings(j: &J) -> Option<Vec<String>> {
@@ -767,11 +783,17 @@ fn encode(s: &Session) -> Option<Vec<u8>> {
 
 #[no_mangle]
 pub extern "C" fn sf_math_save(h: u64) -> SFBytesResult {
-    owned_bytes(access(h, |s| encode(s)).unwrap_or_default())
+    crate::boundary(Default::default(), || {
+        owned_bytes(access(h, |s| encode(s)).unwrap_or_default())
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sf_math_analysis(h: u64, slot: u32) -> SFBytesResult {
+    crate::boundary(Default::default(), || analysis_impl(h, slot))
+}
+
+fn analysis_impl(h: u64, slot: u32) -> SFBytesResult {
     let data = access(h, |s| {
         let b = &s.board;
         let k = slot as usize;
@@ -862,79 +884,103 @@ pub extern "C" fn sf_math_analysis(h: u64, slot: u32) -> SFBytesResult {
 
 #[no_mangle]
 pub extern "C" fn sf_math_sliders(h: u64) -> SFBytesResult {
-    owned_bytes(access(h, |s| {
-        J::Array(
-            s.board
-                .sliders()
-                .iter()
-                .map(|name| {
-                    let mut row = vec![
-                        J::String(name.clone()),
-                        J::Number(s.board.world().get_param(name)),
-                    ];
-                    row.extend(s.board.document().range(name).into_iter().map(J::Number));
-                    J::Array(row)
-                })
-                .collect(),
-        )
-        .to_json_string()
-        .into_bytes()
-    }))
+    crate::boundary(Default::default(), || {
+        owned_bytes(access(h, |s| {
+            J::Array(
+                s.board
+                    .sliders()
+                    .iter()
+                    .map(|name| {
+                        let mut row = vec![
+                            J::String(name.clone()),
+                            J::Number(s.board.world().get_param(name)),
+                        ];
+                        row.extend(s.board.document().range(name).into_iter().map(J::Number));
+                        J::Array(row)
+                    })
+                    .collect(),
+            )
+            .to_json_string()
+            .into_bytes()
+        }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sf_math_tick(h: u64, rev: u64, seconds: f64) -> f64 {
-    access(h, |s| {
-        if s.rev == rev {
-            if s.orbit {
-                let (i, t) = s.board.orbit(seconds).ok()?;
-                let [status, x, y, ..] = s.board.value(i);
-                if status != 0. {
-                    return None;
+    crate::boundary(f64::NAN, || {
+        access(h, |s| {
+            if s.rev == rev {
+                if s.orbit {
+                    let (i, t) = s.board.orbit(seconds).ok()?;
+                    let [status, x, y, ..] = s.board.value(i);
+                    if status != 0. {
+                        return None;
+                    }
+                    if s.trail.len() >= 512 {
+                        s.trail.pop_front();
+                    }
+                    s.trail.push_back([x, y]);
+                    Some(t)
+                } else {
+                    s.board.animate_slider(seconds).ok()
                 }
-                if s.trail.len() >= 512 {
-                    s.trail.pop_front();
-                }
-                s.trail.push_back([x, y]);
-                Some(t)
             } else {
-                s.board.animate_slider(seconds).ok()
+                None
             }
-        } else {
-            None
-        }
+        })
+        .unwrap_or(f64::NAN)
     })
-    .unwrap_or(f64::NAN)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sf_math_object_value(h: u64, index: u32, out: *mut f64) -> i32 {
-    if out.is_null() || !out.is_aligned() {
-        return 0;
-    }
-    access(h, |s| {
-        if index as usize >= s.board.document().nodes.len() {
+    crate::boundary(Default::default(), || {
+        if out.is_null() || !out.is_aligned() {
             return 0;
         }
-        let row = s.board.value(index as usize);
-        if row[0] != 0. {
-            return 0;
-        }
-        std::ptr::copy_nonoverlapping(row.as_ptr().add(1), out, 4);
-        1
+        access(h, |s| {
+            if index as usize >= s.board.document().nodes.len() {
+                return 0;
+            }
+            let row = s.board.value(index as usize);
+            if row[0] != 0. {
+                return 0;
+            }
+            std::ptr::copy_nonoverlapping(row.as_ptr().add(1), out, 4);
+            1
+        })
     })
 }
 
 #[no_mangle]
 pub extern "C" fn sf_math_eval(h: u64, index: u32, x: f64) -> f64 {
-    if !x.is_finite() {
-        return f64::NAN;
-    }
-    access(h, |s| Some(s.board.world().eval(index as usize, x))).unwrap_or(f64::NAN)
+    crate::boundary(f64::NAN, || {
+        if !x.is_finite() {
+            return f64::NAN;
+        }
+        access(h, |s| Some(s.board.world().eval(index as usize, x))).unwrap_or(f64::NAN)
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sf_math_apply(
+    h: u64,
+    rev: u64,
+    op: u32,
+    id: i32,
+    x: f64,
+    y: f64,
+    u: f64,
+    v: f64,
+    r: f64,
+    ptr: *const u8,
+    len: u32,
+) -> i32 {
+    crate::boundary(-3, || apply_impl(h, rev, op, id, x, y, u, v, r, ptr, len))
+}
+
+unsafe fn apply_impl(
     h: u64,
     rev: u64,
     op: u32,
@@ -1383,6 +1429,15 @@ fn error_label(code: f64) -> &'static str {
 
 #[no_mangle]
 pub unsafe extern "C" fn sf_math_exec(
+    h: u64,
+    rev: u64,
+    json_ptr: *const u8,
+    json_len: u32,
+) -> SFBytesResult {
+    crate::boundary(Default::default(), || exec_impl(h, rev, json_ptr, json_len))
+}
+
+unsafe fn exec_impl(
     h: u64,
     rev: u64,
     json_ptr: *const u8,
@@ -3643,6 +3698,16 @@ pub extern "C" fn sf_math_state(
     _right: f64,
     _bottom: f64,
 ) -> SFBytesResult {
+    crate::boundary(Default::default(), || state_impl(h, _left, _top, _right, _bottom))
+}
+
+fn state_impl(
+    h: u64,
+    _left: f64,
+    _top: f64,
+    _right: f64,
+    _bottom: f64,
+) -> SFBytesResult {
     owned_bytes(access(h, |s| {
         let doc = s.board.document();
         let w = s.board.world();
@@ -3958,12 +4023,14 @@ const _: () = assert!(std::mem::size_of::<FillVertex>() == 32);
 
 #[no_mangle]
 pub unsafe extern "C" fn sf_math_view(h: u64, p: *mut f64) -> i32 {
-    if p.is_null() || !p.is_aligned() {
-        return -1;
-    }
-    access(h, |s| {
-        std::ptr::copy_nonoverlapping(s.view.as_ptr(), p, 4);
-        1
+    crate::boundary(-1, || {
+        if p.is_null() || !p.is_aligned() {
+            return -1;
+        }
+        access(h, |s| {
+            std::ptr::copy_nonoverlapping(s.view.as_ptr(), p, 4);
+            1
+        })
     })
 }
 
@@ -4199,6 +4266,22 @@ pub unsafe extern "C" fn sf_math_frame(
     p: *mut Stroke,
     cap: u32,
 ) -> i32 {
+    crate::boundary(-1, || frame_impl(h, w, height, cx, cy, z, hx, hy, r, p, cap))
+}
+
+unsafe fn frame_impl(
+    h: u64,
+    w: f64,
+    height: f64,
+    cx: f64,
+    cy: f64,
+    z: f64,
+    hx: f64,
+    hy: f64,
+    r: f64,
+    p: *mut Stroke,
+    cap: u32,
+) -> i32 {
     if !(1.0..=16384.).contains(&w)
         || !(1.0..=16384.).contains(&height)
         || !(1.0..=1e6).contains(&z)
@@ -4223,6 +4306,9 @@ pub unsafe extern "C" fn sf_math_frame(
         );
         let bounds = [l, t, right, bot];
         let mut count = 0usize;
+        // SAFETY: the ABI requires cap writable aligned slots. The checks above
+        // bound the byte length. Only read entries after emit has initialized them.
+        let slots = std::slice::from_raw_parts_mut(p.cast::<std::mem::MaybeUninit<Stroke>>(), cap as usize);
         let revealing = s.director_mode=="present" && s.reveal<1.;
         let focused = std::cell::Cell::new(false);
         let mut focus_indices=Vec::new();
@@ -4265,12 +4351,12 @@ pub unsafe extern "C" fn sf_math_frame(
             }
             if count < cap as usize {
                 if revealing && focused.get() { focus_indices.push(count); }
-                p.add(count).write(Stroke {
+                slots[count].write(Stroke {
                     endpoints: end.map(|x| x as f32),
                     style: [color[0], color[1], color[2], radius],
                 });
             }
-            count += 1;
+            count = count.saturating_add(1);
         };
         let step = sf_math_grid_step(z);
         let grid = [0.91, 0.935, 0.968];
@@ -4646,18 +4732,18 @@ pub unsafe extern "C" fn sf_math_frame(
         if let Some((_, [x, y])) = preview {
             emit(x, y, x, y, 7., orange);
         }
-        if count > cap as usize {
-            return -(count as i32);
-        }
+        let result = frame_count(count, slots.len());
+        if result < 0 { return result; }
         if !focus_indices.is_empty() {
-            let strokes=std::slice::from_raw_parts_mut(p,count);
+            // Every index in this prefix was written once by emit.
+            let strokes = &mut slots[..count];
             let length=|line:&Stroke| {
                 let [x,y,u,v]=line.endpoints;
                 (u-x).hypot(v-y).max(1.) as f64
             };
-            let mut remaining=s.reveal*focus_indices.iter().map(|&i|length(&strokes[i])).sum::<f64>();
+            let mut remaining=s.reveal*focus_indices.iter().map(|&i|length(strokes[i].assume_init_ref())).sum::<f64>();
             for i in focus_indices {
-                let line=&mut strokes[i];
+                let line = strokes[i].assume_init_mut();
                 let n=length(line);
                 let f=(remaining/n).clamp(0.,1.) as f32;
                 if f==0. {line.style[3]=0.;}
@@ -4669,12 +4755,27 @@ pub unsafe extern "C" fn sf_math_frame(
         if !s.fixed_view {
             s.view = [l, t, right, bot];
         }
-        count as i32
+        result
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sf_math_deriv_frame(
+    h: u64,
+    curve_index: u32,
+    w: f64,
+    height: f64,
+    cx: f64,
+    cy: f64,
+    z: f64,
+    cursor_x: f64,
+    p: *mut Stroke,
+    cap: u32,
+) -> i32 {
+    crate::boundary(-1, || deriv_frame_impl(h, curve_index, w, height, cx, cy, z, cursor_x, p, cap))
+}
+
+unsafe fn deriv_frame_impl(
     h: u64,
     curve_index: u32,
     w: f64,
@@ -4753,7 +4854,7 @@ pub unsafe extern "C" fn sf_math_deriv_frame(
                     style: [color[0], color[1], color[2], radius],
                 });
             }
-            count += 1;
+            count = count.saturating_add(1);
         };
         let step = sf_math_grid_step(z);
         let grid = [0.92, 0.94, 0.97];
@@ -4830,11 +4931,7 @@ pub unsafe extern "C" fn sf_math_deriv_frame(
                 emit(cursor_x, dy, cursor_x, dy, 2.5, [1.; 3]);
             }
         }
-        if count > cap as usize {
-            -(count as i32)
-        } else {
-            count as i32
-        }
+        frame_count(count, cap as usize)
     })
 }
 
@@ -4884,7 +4981,7 @@ impl FillTarget {
                 });
             }
         }
-        self.count += 3;
+        self.count = self.count.saturating_add(3);
     }
 }
 
@@ -4981,6 +5078,19 @@ fn triangulate_poly(raw: &[[f64; 2]], mut emit_tri: impl FnMut([f64; 2], [f64; 2
 
 #[no_mangle]
 pub unsafe extern "C" fn sf_math_fills(
+    h: u64,
+    w: f64,
+    height: f64,
+    cx: f64,
+    cy: f64,
+    z: f64,
+    vertices: *mut FillVertex,
+    cap: u32,
+) -> i32 {
+    crate::boundary(-1, || fills_impl(h, w, height, cx, cy, z, vertices, cap))
+}
+
+unsafe fn fills_impl(
     h: u64,
     w: f64,
     height: f64,
@@ -5186,11 +5296,7 @@ pub unsafe extern "C" fn sf_math_fills(
                 _ => {}
             }
         }
-        if target.count > target.cap {
-            -(target.count as i32)
-        } else {
-            target.count as i32
-        }
+        frame_count(target.count, target.cap)
     })
 }
 
@@ -5203,23 +5309,27 @@ pub extern "C" fn sf_math_labels(
     cy: f64,
     z: f64,
 ) -> SFBytesResult {
-    let mut items=vec![];
-    visit_labels(h,w,height,cx,cy,z,|key,text,x,y,color,size|{
-        items.push(J::Object(BTreeMap::from([
-            ("key".into(),J::String(key)),("text".into(),J::String(text)),("x".into(),J::Number(x)),
-            ("y".into(),J::Number(y)),("color".into(),J::String(color)),("size".into(),J::Number(size)),
-        ])));
-    });
-    owned_bytes(json_vec(J::Array(items)))
+    crate::boundary(Default::default(), || {
+        let mut items=vec![];
+        visit_labels(h,w,height,cx,cy,z,|key,text,x,y,color,size|{
+            items.push(J::Object(BTreeMap::from([
+                ("key".into(),J::String(key)),("text".into(),J::String(text)),("x".into(),J::Number(x)),
+                ("y".into(),J::Number(y)),("color".into(),J::String(color)),("size".into(),J::Number(size)),
+            ])));
+        });
+        owned_bytes(json_vec(J::Array(items)))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn sf_math_visit_labels(h:u64,w:f64,height:f64,cx:f64,cy:f64,z:f64,ctx:*mut std::ffi::c_void,
     visit:extern "C" fn(*mut std::ffi::c_void,*const u8,usize,f64,f64,f64,u32)) {
-    visit_labels(h,w,height,cx,cy,z,|_,text,x,y,color,size| {
-        let rgb=u32::from_str_radix(color.trim_start_matches('#'),16).unwrap_or(0x142136);
-        visit(ctx,text.as_ptr(),text.len(),x,y,size,rgb);
-    });
+    crate::boundary(Default::default(), || {
+        visit_labels(h,w,height,cx,cy,z,|_,text,x,y,color,size| {
+            let rgb=u32::from_str_radix(color.trim_start_matches('#'),16).unwrap_or(0x142136);
+            visit(ctx,text.as_ptr(),text.len(),x,y,size,rgb);
+        });
+    })
 }
 
 fn visit_labels(h:u64,w:f64,height:f64,cx:f64,cy:f64,z:f64,mut sink:impl FnMut(String,String,f64,f64,String,f64)) {
@@ -5500,21 +5610,56 @@ fn visit_labels(h:u64,w:f64,height:f64,cx:f64,cy:f64,z:f64,mut sink:impl FnMut(S
 
 #[no_mangle]
 pub extern "C" fn sf_math_grid_step(z: f64) -> f64 {
-    if !(1.0..=1e6).contains(&z) {
-        return 0.;
-    }
-    let base = 10f64.powf((40. / z).log10().floor());
-    [1., 2., 5., 10.]
-        .into_iter()
-        .map(|x| x * base)
-        .find(|x| x * z >= 40.)
-        .unwrap_or(10. * base)
+    crate::boundary(Default::default(), || {
+        if !(1.0..=1e6).contains(&z) {
+            return 0.;
+        }
+        let base = 10f64.powf((40. / z).log10().floor());
+        [1., 2., 5., 10.]
+            .into_iter()
+            .map(|x| x * base)
+            .find(|x| x * z >= 40.)
+            .unwrap_or(10. * base)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use crate::sf_bytes_free;
     use super::*;
+
+    #[test]
+    fn exported_calls_contain_reentrant_borrow_panics() {
+        let h = sf_math_create();
+        LIVE.with(|map| {
+            let _busy = map.borrow_mut();
+            assert!(sf_math_eval(h, 0, 1.).is_nan());
+            let bytes = sf_math_save(h);
+            assert!(bytes.ptr.is_null() && bytes.len == 0);
+            assert_eq!(unsafe { sf_math_view(h, [0.;4].as_mut_ptr()) }, -1);
+        });
+        let saved = sf_math_save(h);
+        assert!(saved.len > 0);
+        unsafe { sf_bytes_free(saved); }
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn frame_bounds_and_saturated_size() {
+        assert_eq!(frame_count(usize::MAX, 8), -i32::MAX);
+        assert_eq!(frame_count(8, 8), 8);
+        let h = sf_math_create();
+        let frame = |p, cap| unsafe {
+            sf_math_frame(h, 800., 600., 0., 0., 50., 0., 0., 0., p, cap)
+        };
+        let mut slots = [Stroke::default(); 2];
+        slots[1].style[0] = 42.;
+        assert_eq!(frame(std::ptr::null_mut(), 1), -1);
+        assert_eq!(frame(slots.as_mut_ptr(), 2_000_001), -1);
+        assert!(frame(slots.as_mut_ptr(), 1) < -1);
+        assert_eq!(slots[1].style[0], 42.);
+        sf_math_destroy(h);
+    }
 
     fn exec_json(h: u64, payload: &str) -> J {
         unsafe {

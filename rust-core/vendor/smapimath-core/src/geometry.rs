@@ -3,7 +3,9 @@ use std::f64::consts::PI;
 
 impl P {
     fn unit(self) -> P {
-        self * (1. / self.len())
+        let n = self.0.hypot(self.1);
+        if n == 0. || !n.is_finite() { return P(0., 0.); }
+        P(self.0 / n, self.1 / n)
     }
     fn rot(self, a: f64) -> P {
         self * a.cos() + self.normal() * a.sin()
@@ -540,6 +542,7 @@ impl World {
             "angle" | "bisector" => {
                 let l = (u - v).unit();
                 let h = (w - v).unit();
+                if l.len() == 0. || h.len() == 0. { return DEGENERATE; }
                 let ang = l.angle(h);
                 if !ang.is_finite() {
                     return DEGENERATE;
@@ -688,8 +691,9 @@ impl World {
             "commonTangent" => {
                 let (Circle(o,r),Circle(q,s))=(self.value(a),self.value(b)) else {return NONE};
                 let d=q-o;
+                if d.len() < 1e-10 { return DEGENERATE; }
                 let c=(r-z*s)/d.len();
-                if c.abs()>1.+1e-10 || d.len()<1e-10 {return DEGENERATE}
+                if c.abs()>1.+1e-10 {return DEGENERATE}
                 let n=d.unit()*c+d.unit().normal()*(val(3)*(1.-c*c).max(0.).sqrt());
                 let p=o+n*r;
                 line(p,p+n.normal(),false)

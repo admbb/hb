@@ -1867,3 +1867,88 @@ fn audit_09_collinear_segment_and_ray_intersections() {
     wc.batch(&dc);
     assert_eq!(wc.value(6).row()[0], 2.);
 }
+
+#[test]
+fn real_domain_and_logical_comparisons() {
+    let eval = |s| Expr::parse(s).unwrap().eval(-1., [0.; 3]);
+    for s in ["cot(π)", "sec(π/2)", "csc(π)", "nroot(9,0)", "nroot(-8,2)", "(-8)^0.5"] {
+        assert!(eval(s).is_nan(), "{s}");
+    }
+    for (s, expected) in [
+        ("(-8)^(1/3)", -2.), ("pow(-8,2/3)", 4.), ("nroot(-8,-3)", -0.5),
+        ("round(-0.5)", -1.), ("If(sqrt(x)!=1,4,7)", 7.),
+    ] {
+        near(eval(s), expected);
+    }
+    let expr = Expr::parse("|x| = 1 || |x| = 2").unwrap();
+    let holds = |x| expr.ineq.as_ref().unwrap().holds(x, 0., &[], None, false);
+    assert!(holds(-1.) && holds(2.) && !holds(1.5));
+}
+
+#[test]
+fn symbolic_limits_and_new_rules() {
+    for (s, x, expected) in [
+        ("log(x,2)", 2., -1./(2.*2f64.ln())),
+        ("nroot(x,4)", 16., 1./32.),
+        ("nroot(x,2+1)", -8., 1./12.),
+        ("nroot(x,2.5)", 1., 0.4),
+    ] {
+        let expr = Expr::parse(s).unwrap();
+        let d = expr.symbolic_d1.as_ref().unwrap();
+        near(d.calc(x, 0., &[], None, false), expected);
+    }
+    let mut w = World::default();
+    assert!(w.compile(0, "f(x)=x^4") >= 0);
+    assert!(w.compile(1, "f''(x)") >= 0);
+    near(w.eval(1, 3.), 108.);
+    let poly = Expr::parse("x^24-1").unwrap();
+    assert_eq!(poly.tree().extract_poly(&[], None, false).unwrap().len(), 25);
+    let mut tree = expr::Tree::VarX;
+    for _ in 0..12 {
+        tree = expr::Tree::Op(b'*', Box::new(tree.clone()), Box::new(tree));
+    }
+    assert!(symbolic::differentiate(&tree, false).is_none());
+}
+
+#[test]
+fn tangent_crossing_off_grid() {
+    let mut w = World::default();
+    assert!(w.compile(0, "(x-0.2345)^2") >= 0);
+    assert!(w.compile(1, "0") >= 0);
+    let roots = w.crossings("cross", 0, 1, -2., 3.);
+    assert_eq!(roots.len(), 1);
+    near(roots[0], 0.2345);
+}
+
+#[test]
+fn coincident_vertices_recover_and_tangent_circles_have_one_hit() {
+    let mut w = World::default();
+    assert!(w.define(3, "bisector", &[0., 1., 2.], 3));
+    let mut inputs = [
+        1., 1., 0.,
+        1., 0., 0., 0.,
+        1., 0., 0., 0.,
+        1., 0., 1., 0.,
+        12., 0., 0., 0.,
+    ];
+    w.batch(&inputs);
+    assert!(matches!(w.value(3), Bad(_)));
+    inputs[4] = 1.;
+    w.batch(&inputs);
+    assert!(matches!(w.value(3), Line(_, d, _) if d.valid()));
+    let (a, b) = (Circle(P(0., 0.), 2.), Circle(P(3., 0.), 1.));
+    assert!(matches!(intersect(a, b, false), Pt(P(2., 0.))));
+    assert!(matches!(intersect(a, b, true), Bad(_)));
+}
+
+#[test]
+fn nested_reference_budget_stops_repeated_substitution() {
+    use expr::Tree;
+    use std::rc::Rc;
+    let mut product = Tree::VarX;
+    for _ in 0..6 {
+        product = Tree::Op(b'*', Box::new(product.clone()), Box::new(product));
+    }
+    let composed = Tree::Ref(Rc::new(product.clone()), Box::new(product), 0);
+    assert!(symbolic::differentiate(&composed, false).is_none());
+}

@@ -34,7 +34,14 @@ python3 scripts/sync-sampimath.py /path/to/sampimath <commit-sha>
 
 ```bash
 cargo test --manifest-path rust-core/Cargo.toml
+cargo test --release --manifest-path rust-core/Cargo.toml
 ```
+
+## 内核边界与数值范围
+
+- Release 保留 Rust 的 `panic = "unwind"`。C 接口在 Rust 内部捕获可展开的 panic，按接口返回错误码、空缓冲或 NaN。调用方必须保证指针、对齐、缓冲区容量和生命周期有效。捕获 panic 无法处理进程终止、栈溢出或内存耗尽，也不保证修改中的会话自动回滚。
+- 符号求导限制为 4096 个展开节点、96 层深度，并限制单次求导总工作量。超出预算时不生成对应的符号导数，仍可按原表达式数值求值。函数引用支持到二阶。
+- 负底数的非整数幂仅在指数可于浮点舍入误差内还原为小分母有理数（约分后奇分母不超过 1023）时取实值。多项式提取最高 32 次。数值扫描采用有限采样，密集振荡及极近的根仍可能漏检。
 
 ## 动态几何
 

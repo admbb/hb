@@ -165,25 +165,27 @@ impl Measurements {
 /// Layout: current parameter, signed 1-based snapped formula, metrics, formula values.
 #[no_mangle]
 pub unsafe extern "C" fn sf_math_measurements(h: u64, out: *mut f64, len: usize) -> i32 {
-    if out.is_null() {
-        return 0;
-    }
-    access(h, |s| {
-        let m = &mut s.measurements;
-        let w = s.board.world();
-        if len != 2 + m.formulas.nodes.len() + m.formulas.ast.len() {
+    crate::boundary(Default::default(), || {
+        if out.is_null() || !out.is_aligned() {
             return 0;
         }
-        let values = std::slice::from_raw_parts_mut(out, len);
-        values[0] = m.driver.and_then(|i| w.glider_t(i)).unwrap_or(f64::NAN);
-        values[1] = m.badge as f64;
-        m.formulas.read(w, &mut m.metrics);
-        let (metrics, formulas) = values[2..].split_at_mut(m.metrics.len());
-        metrics.copy_from_slice(&m.metrics);
-        for (index, value) in formulas.iter_mut().enumerate() {
-            *value = m.formulas.evaluate(index, metrics)
-        }
-        1
+        access(h, |s| {
+            let m = &mut s.measurements;
+            let w = s.board.world();
+            if len != 2 + m.formulas.nodes.len() + m.formulas.ast.len() {
+                return 0;
+            }
+            let values = std::slice::from_raw_parts_mut(out, len);
+            values[0] = m.driver.and_then(|i| w.glider_t(i)).unwrap_or(f64::NAN);
+            values[1] = m.badge as f64;
+            m.formulas.read(w, &mut m.metrics);
+            let (metrics, formulas) = values[2..].split_at_mut(m.metrics.len());
+            metrics.copy_from_slice(&m.metrics);
+            for (index, value) in formulas.iter_mut().enumerate() {
+                *value = m.formulas.evaluate(index, metrics)
+            }
+            1
+        })
     })
 }
 
