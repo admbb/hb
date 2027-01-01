@@ -144,6 +144,7 @@ import UniformTypeIdentifiers
       isDarkTheme ? UIColor(red: 0.655, green: 0.545, blue: 0.980, alpha: 0.22) : UIColor(red: 0.490, green: 0.230, blue: 0.930, alpha: 0.10)
     }
     private var glassBackdrops: [ObjectIdentifier: (UIVisualEffectView, UIView)] = [:]
+    private var glassInteractive: [ObjectIdentifier: Bool] = [:]
     private var actionFill: UIColor {
       isDarkTheme ? UIColor(red: 0.251, green: 0.612, blue: 1.0, alpha: 1) : UIColor(red: 0.114, green: 0.153, blue: 0.231, alpha: 1)
     }
@@ -300,6 +301,7 @@ import UniformTypeIdentifiers
     private let divider = UIView()
     private let laser = UIView()
     private let actions = UIStackView()
+    private let readingPill = SampiGlassPillView()
     private let reading = UILabel()
     private let editor = UIStackView()
     private let expression = UITextField()
@@ -461,7 +463,9 @@ import UniformTypeIdentifiers
     private let filter = UITextField()
     private let groups = UIStackView()
     private let keys = UIStackView()
-    private let keypad = UISegmentedControl(items: ["123", "f(x)", "ABC", "#&¬"])
+    private let keypadBar = UIStackView()
+    private var keypadIndex = 0
+    private let keypadTitles = ["123", "f(x)", "ABC", "#&¬"]
     private let foldKey = SFDesignTokens.button()
     private var keyHeight: NSLayoutConstraint!
 
@@ -520,10 +524,11 @@ import UniformTypeIdentifiers
       }
     }
 
-    private func attachGlassBackdrop(to host: UIView, cornerRadius: CGFloat) {
+    private func attachGlassBackdrop(to host: UIView, cornerRadius: CGFloat, interactive: Bool = true) {
       let key = ObjectIdentifier(host)
+      glassInteractive[key] = interactive
       guard glassBackdrops[key] == nil else { return }
-      let fx = UIVisualEffectView(effect: SFDesignTokens.makeGlassEffect())
+      let fx = UIVisualEffectView(effect: SFDesignTokens.makeGlassEffect(interactive: interactive))
       fx.frame = host.bounds
       fx.autoresizingMask = [.flexibleWidth, .flexibleHeight]
       fx.clipsToBounds = true
@@ -531,10 +536,10 @@ import UniformTypeIdentifiers
       fx.layer.cornerRadius = cornerRadius
       fx.layer.cornerCurve = .continuous
       let tint = UIView(frame: host.bounds)
-      tint.layer.borderColor = UIColor.white.withAlphaComponent(0.86).cgColor
+      tint.layer.borderColor = UIColor.white.withAlphaComponent(isDarkTheme ? 0.18 : 0.86).cgColor
       tint.layer.borderWidth = hairlineWidth
-      tint.layer.shadowColor = UIColor.black.cgColor
-      tint.layer.shadowOffset = CGSize(width:0,height:1)
+      tint.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
+      tint.layer.shadowOffset = CGSize(width: 0, height: 1)
       tint.layer.shadowOpacity = 0.045
       tint.layer.shadowRadius = 2
       tint.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -550,36 +555,41 @@ import UniformTypeIdentifiers
       let key = ObjectIdentifier(host)
       guard let (fx, tint) = glassBackdrops[key] else { return }
       let reduce = UIAccessibility.isReduceTransparencyEnabled
+      let interactive = glassInteractive[key] ?? true
       fx.layer.cornerRadius = host.layer.cornerRadius
       tint.layer.cornerRadius = host.layer.cornerRadius
+      tint.layer.borderColor = UIColor.white.withAlphaComponent(isDarkTheme ? 0.18 : 0.86).cgColor
+      tint.layer.borderWidth = hairlineWidth
       if reduce {
         fx.effect = nil
         fx.isHidden = true
         tint.backgroundColor = isDarkTheme ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 1) : .white
       } else {
-        let next = SFDesignTokens.makeGlassEffect()
+        let next = SFDesignTokens.makeGlassEffect(interactive: interactive)
         fx.effect = next
         fx.isHidden = (next == nil)
-        // Subtle single-layer tint over native glass / material blur — never opaque!
-        tint.backgroundColor = pillBg.withAlphaComponent(0.75)
+        // Unified Liquid Glass translucent tint (light 0.25, dark 0.18).
+        tint.backgroundColor = isDarkTheme
+          ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 0.18)
+          : UIColor.white.withAlphaComponent(0.25)
       }
       host.backgroundColor = .clear
+      host.layer.borderColor = hairline.cgColor
+      host.layer.borderWidth = hairlineWidth
+      host.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
+      host.layer.shadowOpacity = isDarkTheme ? 0.28 : 0.07
+      host.layer.shadowRadius = 16
+      host.layer.shadowOffset = CGSize(width: 0, height: 5)
     }
 
-    private func makePill(_ s: UIStackView) {
+    private func makePill(_ s: UIStackView, interactive: Bool = true) {
       s.backgroundColor = .clear
       s.spacing = 2
       s.isLayoutMarginsRelativeArrangement = true
-      s.layoutMargins = UIEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
+      s.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
       s.layer.cornerRadius = 22
       s.layer.cornerCurve = .continuous
-      s.layer.borderWidth = hairlineWidth
-      s.layer.borderColor = hairline.cgColor
-      s.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
-      s.layer.shadowOpacity = isDarkTheme ? 0.30 : 0.06
-      s.layer.shadowRadius = 14
-      s.layer.shadowOffset = CGSize(width: 0, height: 4)
-      attachGlassBackdrop(to: s, cornerRadius: 22)
+      attachGlassBackdrop(to: s, cornerRadius: 22, interactive: interactive)
       updateGlassBackdrop(for: s)
       view.addSubview(s)
     }
@@ -627,15 +637,10 @@ import UniformTypeIdentifiers
       view.tintColor = accent
       plot.paperTheme = paperTheme
 
-      for p in [topLeft, topRight, directorBar, actions, editor, presentBar] {
+      for p in [topLeft, topRight, directorBar, actions, editor, presentBar, dock, derivPanel, scan] {
         updateGlassBackdrop(for: p)
-        p.layer.borderColor = hairline.cgColor
-        p.layer.borderWidth = hairlineWidth
-        p.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
-        p.layer.shadowOpacity = isDarkTheme ? 0.30 : 0.06
       }
-      derivPanel.backgroundColor = dockBg
-      derivTopLine.backgroundColor = hairline
+      derivTopLine.isHidden = true
       derivGrabber.backgroundColor = ink3.withAlphaComponent(0.45)
       derivHeader.backgroundColor = .clear
       derivReadoutLabel.textColor = ink2
@@ -649,31 +654,29 @@ import UniformTypeIdentifiers
         derivCurveBtn.backgroundColor = violetSoft
       }
       updateGlassBackdrop(for: smartScroll)
-      smartScroll.layer.borderColor = hairline.cgColor
-      smartScroll.layer.borderWidth = hairlineWidth
-      smartScroll.layer.shadowOpacity = isDarkTheme ? 0.30 : 0.06
       updateGlassBackdrop(for: focusExitPill)
-      focusExitPill.layer.borderColor = hairline.cgColor
-      focusExitPill.layer.borderWidth = hairlineWidth
+      readingPill.applyMaterial(
+        solidColor: isDarkTheme ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 1) : .white,
+        borderColor: hairline, borderWidth: hairlineWidth, shadowOpacity: isDarkTheme ? 0.28 : 0.07,
+        interactive: true)
+      reading.textColor = ink
       focusExitPill.setTitleColor(ink, for: .normal)
       focusExitPill.tintColor = accent
 
       for v in sepViews { v.backgroundColor = hairline }
       for v in hairlineViews { v.backgroundColor = hairline }
 
-      dock.backgroundColor = .clear
-      dock.layer.borderColor = hairline.cgColor
-      tabContainer.backgroundColor = dockBg
-      pages.backgroundColor = subtleBg
-      pages.layer.cornerRadius = 12
+      tabContainer.backgroundColor = .clear
+      pages.backgroundColor = isDarkTheme ? UIColor.white.withAlphaComponent(0.08) : UIColor.black.withAlphaComponent(0.05)
+      pages.layer.cornerRadius = 18
       pages.layer.cornerCurve = .continuous
       tabUnderline.isHidden = true
-      objects.backgroundColor = dockBg
+      objects.backgroundColor = .clear
       objects.separatorColor = hairline
-      entryWrap.backgroundColor = dockBg
+      entryWrap.backgroundColor = .clear
       entryRow.backgroundColor = isDarkTheme ? UIColor.white.withAlphaComponent(0.08) : UIColor(red: 0.937, green: 0.945, blue: 0.953, alpha: 1)
       entryRow.layer.borderWidth = 0
-      layersScroll.backgroundColor = dockBg
+      layersScroll.backgroundColor = .clear
       input.textColor = ink
       selector.setTitleColor(ink2, for: .normal)
       probeBar.backgroundColor = subtleBg
@@ -692,11 +695,12 @@ import UniformTypeIdentifiers
       vtTable.layer.borderColor = hairline.cgColor
       filter.backgroundColor = cardBg
       filter.textColor = ink
-      keyStrip.backgroundColor = dockBg
-      keys.backgroundColor = dockBg
+      keyStrip.backgroundColor = .clear
+      keys.backgroundColor = .clear
       foldKey.setTitleColor(ink3, for: .normal)
-      keypad.setTitleTextAttributes([.foregroundColor: accent, .font: UIFont.systemFont(ofSize: 11.5, weight: .semibold)], for: .selected)
-      keypad.setTitleTextAttributes([.foregroundColor: ink3, .font: UIFont.systemFont(ofSize: 11.5, weight: .medium)], for: .normal)
+      keypadBar.backgroundColor = isDarkTheme ? UIColor.white.withAlphaComponent(0.08) : UIColor.black.withAlphaComponent(0.05)
+      styleKeypadTabs()
+      refreshKeys()
       brandLogoBtn.setImage(MathSVGIcon.brandLogo(accent: accent), for: .normal)
       brandLogoBtn.menu = buildBrandMenu()
 
@@ -928,14 +932,16 @@ import UniformTypeIdentifiers
       view.addSubview(plot)
 
       // m10: Keynote-Calm Director Mode Presenter Pill (two-line + progress dots!)
-      makePill(directorBar)
-      directorBar.spacing = 8
+      makePill(directorBar, interactive: true)
+      directorBar.spacing = 4
       directorBar.alignment = .center
       directorBar.isHidden = true
-      directorPrevBtn.setImage(UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)), for: .normal)
+      directorPrevBtn.setImage(UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)), for: .normal)
       directorPrevBtn.tintColor = ink
-      directorPrevBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
-      directorPrevBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+      directorPrevBtn.layer.cornerRadius = 18
+      directorPrevBtn.layer.cornerCurve = .continuous
+      directorPrevBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      directorPrevBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       directorPrevBtn.accessibilityLabel = "上一步"
       directorPrevBtn.addAction(UIAction { [weak self] _ in
         guard let self, self.exec(["action": "director_step", "delta": -1]) != nil else { return }
@@ -945,7 +951,7 @@ import UniformTypeIdentifiers
       directorTextStack.axis = .vertical
       directorTextStack.alignment = .center
       directorTextStack.spacing = 1
-      directorTitleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+      directorTitleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
       directorTitleLabel.textColor = ink
       directorTitleLabel.textAlignment = .center
       directorTitleLabel.numberOfLines = 1
@@ -959,25 +965,27 @@ import UniformTypeIdentifiers
       directorTextStack.addArrangedSubview(directorSubLabel)
 
       directorDotsStack.axis = .horizontal
-      directorDotsStack.spacing = 0
+      directorDotsStack.spacing = 2
       directorDotsStack.alignment = .center
 
-      directorNextBtn.setImage(UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)), for: .normal)
+      directorNextBtn.setImage(UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)), for: .normal)
       directorNextBtn.tintColor = ink
-      directorNextBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
-      directorNextBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+      directorNextBtn.layer.cornerRadius = 18
+      directorNextBtn.layer.cornerCurve = .continuous
+      directorNextBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      directorNextBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       directorNextBtn.accessibilityLabel = "下一步"
       directorNextBtn.addAction(UIAction { [weak self] _ in
         guard let self, self.exec(["action": "director_step", "delta": 1]) != nil else { return }
         self.updateMenu(); self.plot.refresh()
       }, for: .touchUpInside)
-      directorCloseBtn.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10.5, weight: .bold)), for: .normal)
+      directorCloseBtn.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)), for: .normal)
       directorCloseBtn.tintColor = ink2
       directorCloseBtn.backgroundColor = subtleBg
-      directorCloseBtn.layer.cornerRadius = 11
+      directorCloseBtn.layer.cornerRadius = 18
       directorCloseBtn.layer.cornerCurve = .continuous
-      directorCloseBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
-      directorCloseBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
+      directorCloseBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      directorCloseBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       directorCloseBtn.accessibilityLabel = "退出导演模式"
       directorCloseBtn.addAction(UIAction { [weak self] _ in
         guard let self, self.exec(["action": "director_set", "enabled": false]) != nil else { return }
@@ -987,12 +995,13 @@ import UniformTypeIdentifiers
       capCfg.title = "＋ 新镜"
       capCfg.baseForegroundColor = .white
       capCfg.background.backgroundColor = SFDesignTokens.primaryFill
-      capCfg.background.cornerRadius = 12
-      capCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 9, bottom: 5, trailing: 9)
+      capCfg.background.cornerRadius = 18
+      capCfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
       capCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
-        var o = $0; o.font = .systemFont(ofSize: 11, weight: .semibold); return o
+        var o = $0; o.font = .systemFont(ofSize: 12.5, weight: .semibold); return o
       }
       directorCaptureBtn.configuration = capCfg
+      directorCaptureBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       directorCaptureBtn.accessibilityIdentifier = "director.captureNext"
       directorCaptureBtn.addAction(UIAction { [weak self] _ in
         guard let self, self.exec(["action": "director_capture_next"]) != nil else { return }
@@ -1002,12 +1011,13 @@ import UniformTypeIdentifiers
 
       var toggleCfg = UIButton.Configuration.plain()
       toggleCfg.title = "▶ 演播"
-      toggleCfg.background.cornerRadius = 12
-      toggleCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 9, bottom: 5, trailing: 9)
+      toggleCfg.background.cornerRadius = 18
+      toggleCfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
       toggleCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
-        var o = $0; o.font = .systemFont(ofSize: 11, weight: .semibold); return o
+        var o = $0; o.font = .systemFont(ofSize: 12.5, weight: .semibold); return o
       }
       directorModeToggleBtn.configuration = toggleCfg
+      directorModeToggleBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       directorModeToggleBtn.accessibilityIdentifier = "director.toggleMode"
       directorModeToggleBtn.addAction(UIAction { [weak self] _ in
         guard let self else { return }
@@ -1044,17 +1054,21 @@ import UniformTypeIdentifiers
       view.addSubview(restoreBeatPill)
 
 
-      // m11: Flush Synchronized Derivative Dual Viewport (Sampi L1 split pane — no boxy card!)
-      derivPanel.backgroundColor = dockBg
-      derivPanel.layer.cornerRadius = 0
-      derivPanel.layer.borderWidth = 0
-      derivPanel.layer.shadowOpacity = 0
-      derivPanel.clipsToBounds = true
+      // m11: Floating Liquid Glass Dual Viewport Card
+      derivPanel.backgroundColor = .clear
+      derivPanel.layer.cornerRadius = 22
+      derivPanel.layer.cornerCurve = .continuous
+      derivPanel.clipsToBounds = false
       derivPanel.isHidden = true
 
-      derivTopLine.backgroundColor = hairline
+      derivSurface.layer.cornerRadius = 22
+      derivSurface.layer.cornerCurve = .continuous
+      derivSurface.clipsToBounds = true
+
+      derivTopLine.isHidden = true
       derivGrabber.backgroundColor = ink3.withAlphaComponent(0.45)
       derivGrabber.layer.cornerRadius = 2
+      derivGrabber.layer.cornerCurve = .continuous
 
       derivSurface.session = session
       derivSurface.onCursorChanged = { [weak self] wx in
@@ -1065,7 +1079,7 @@ import UniformTypeIdentifiers
       }
       derivPanel.addSubview(derivSurface)
       derivPanel.addSubview(derivTopLine)
-      derivPanel.addSubview(derivGrabber)
+      divider.addSubview(derivGrabber)
 
       // Minimal floating overlay badge & readout on top of derivative canvas
       derivHeader.axis = .horizontal
@@ -1146,14 +1160,17 @@ import UniformTypeIdentifiers
       derivPanel.addSubview(derivHeader)
       view.addSubview(derivPanel)
 
-      // 1. Top-Left Collapsible Brand Pill (expands / collapses to 48×48 glass circle)
-      makePill(topLeft)
+      // 1. Top-Left Adaptive Liquid Glass Brand Pill
+      makePill(topLeft, interactive: true)
       topLeft.alignment = .center
-      brandLogoBtn.titleLabel?.numberOfLines = 2
-      brandLogoBtn.titleLabel?.lineBreakMode = .byTruncatingTail
+      brandLogoBtn.titleLabel?.numberOfLines = 1
       brandLogoBtn.setImage(MathSVGIcon.brandLogo(accent: accent), for: .normal)
       brandLogoBtn.setTitle(" ▾", for: .normal)
       brandLogoBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+      brandLogoBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
+      brandLogoBtn.layer.cornerRadius = 18
+      brandLogoBtn.layer.cornerCurve = .continuous
+      brandLogoBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       brandLogoBtn.accessibilityLabel = "文件"
       brandLogoBtn.showsMenuAsPrimaryAction = true
       brandLogoBtn.menu = buildBrandMenu()
@@ -1161,30 +1178,36 @@ import UniformTypeIdentifiers
       topLeft.addArrangedSubview(brandLogoBtn)
 
 
-      // 2. Top-Right Liquid Glass Actions Pill (Undo / Redo / Focus / Export / 代数)
-      makePill(topRight)
+      // 2. Top-Right Adaptive Liquid Glass Actions Pill (Undo / Redo / = 算式 / ▶ 演播 / ▤)
+      makePill(topRight, interactive: true)
       undoTopBtn.setImage(
-        UIImage(systemName: "arrow.uturn.backward", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)),
+        UIImage(systemName: "arrow.uturn.backward", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)),
         for: .normal)
       undoTopBtn.accessibilityLabel = "撤销"
-      undoTopBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
-      undoTopBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      undoTopBtn.layer.cornerRadius = 18
+      undoTopBtn.layer.cornerCurve = .continuous
+      undoTopBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      undoTopBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       undoTopBtn.addAction(UIAction { [weak self] _ in self?.undoEdit() }, for: .touchUpInside)
 
       redoTopBtn.setImage(
-        UIImage(systemName: "arrow.uturn.forward", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)),
+        UIImage(systemName: "arrow.uturn.forward", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)),
         for: .normal)
       redoTopBtn.accessibilityLabel = "重做"
-      redoTopBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
-      redoTopBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      redoTopBtn.layer.cornerRadius = 18
+      redoTopBtn.layer.cornerCurve = .continuous
+      redoTopBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      redoTopBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       redoTopBtn.addAction(UIAction { [weak self] _ in self?.redoEdit() }, for: .touchUpInside)
 
       focusTopBtn.setImage(
-        UIImage(systemName: "arrow.up.left.and.arrow.down.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)),
+        UIImage(systemName: "arrow.up.left.and.arrow.down.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)),
         for: .normal)
       focusTopBtn.accessibilityLabel = "专注模式"
-      focusTopBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
-      focusTopBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      focusTopBtn.layer.cornerRadius = 18
+      focusTopBtn.layer.cornerCurve = .continuous
+      focusTopBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      focusTopBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       focusTopBtn.addAction(
         UIAction { [weak self] _ in
           guard let self else { return }
@@ -1194,10 +1217,10 @@ import UniformTypeIdentifiers
 
       toggleDockBtn.setTitle(nil, for: .normal)
       toggleDockBtn.setImage(UIImage(systemName: "sidebar.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)), for: .normal)
-      toggleDockBtn.layer.cornerRadius = 15
+      toggleDockBtn.layer.cornerRadius = 18
       toggleDockBtn.layer.cornerCurve = .continuous
-      toggleDockBtn.widthAnchor.constraint(equalToConstant: 32).isActive = true
-      toggleDockBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      toggleDockBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      toggleDockBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       toggleDockBtn.accessibilityLabel = "显示或隐藏侧栏"
       toggleDockBtn.addAction(
         UIAction { [weak self] _ in
@@ -1210,8 +1233,10 @@ import UniformTypeIdentifiers
       settingsTopBtn.setTitle(nil, for: .normal)
       settingsTopBtn.setImage(UIImage(systemName: "gearshape", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)), for: .normal)
       settingsTopBtn.tintColor = ink2
-      settingsTopBtn.widthAnchor.constraint(equalToConstant: 32).isActive = true
-      settingsTopBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      settingsTopBtn.layer.cornerRadius = 18
+      settingsTopBtn.layer.cornerCurve = .continuous
+      settingsTopBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      settingsTopBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
       settingsTopBtn.accessibilityLabel = "应用设置"
       settingsTopBtn.accessibilityIdentifier = "topbar.settings"
       settingsTopBtn.addAction(
@@ -1228,42 +1253,31 @@ import UniformTypeIdentifiers
 
       // 2b. Floating Focus Mode Exit Pill
       focusExitPill.setImage(
-        UIImage(systemName: "arrow.down.right.and.arrow.up.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)),
+        UIImage(systemName: "arrow.down.right.and.arrow.up.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)),
         for: .normal)
       focusExitPill.setTitle(" 退出专注", for: .normal)
-      focusExitPill.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+      focusExitPill.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
       focusExitPill.accessibilityLabel = "退出专注模式"
-      focusExitPill.layer.cornerRadius = 20
+      focusExitPill.layer.cornerRadius = 22
       focusExitPill.layer.cornerCurve = .continuous
-      focusExitPill.layer.borderWidth = hairlineWidth
-      attachGlassBackdrop(to: focusExitPill, cornerRadius: 20)
+      attachGlassBackdrop(to: focusExitPill, cornerRadius: 22, interactive: true)
       updateGlassBackdrop(for: focusExitPill)
-      focusExitPill.layer.shadowColor = UIColor.black.cgColor
-      focusExitPill.layer.shadowOpacity = 0.14
-      focusExitPill.layer.shadowRadius = 12
-      focusExitPill.layer.shadowOffset = CGSize(width: 0, height: 3)
       focusExitPill.isHidden = true
       focusExitPill.addAction(UIAction { [weak self] _ in self?.exitFocusMode() }, for: .touchUpInside)
       view.addSubview(focusExitPill)
 
       // 3. Top-Center Context Smart Action Capsule
       smartScroll.showsHorizontalScrollIndicator = false
-      smartScroll.backgroundColor = pillBg
-      smartScroll.layer.cornerRadius = 20
+      smartScroll.backgroundColor = .clear
+      smartScroll.layer.cornerRadius = 22
       smartScroll.layer.cornerCurve = .continuous
-      smartScroll.layer.borderWidth = hairlineWidth
-      attachGlassBackdrop(to: smartScroll, cornerRadius: 20)
+      attachGlassBackdrop(to: smartScroll, cornerRadius: 22, interactive: true)
       updateGlassBackdrop(for: smartScroll)
-      smartScroll.layer.borderColor = hairline.cgColor
-      smartScroll.layer.shadowColor = UIColor.black.cgColor
-      smartScroll.layer.shadowOpacity = isDarkTheme ? 0.36 : 0.09
-      smartScroll.layer.shadowRadius = 12
-      smartScroll.layer.shadowOffset = CGSize(width: 0, height: 3)
       smartScroll.isHidden = true
       smartBar.spacing = 4
       smartBar.alignment = .center
       smartBar.isLayoutMarginsRelativeArrangement = true
-      smartBar.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 8)
+      smartBar.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
       smartBar.translatesAutoresizingMaskIntoConstraints = false
       smartScroll.addSubview(smartBar)
       NSLayoutConstraint.activate([
@@ -1494,34 +1508,35 @@ import UniformTypeIdentifiers
       dock.layer.borderWidth = hairlineWidth
       view.addSubview(dock)
 
-      tabContainer.backgroundColor = dockBg
-      tabContainerHeight = tabContainer.heightAnchor.constraint(equalToConstant: 56)
+      tabContainer.backgroundColor = .clear
+      tabContainerHeight = tabContainer.heightAnchor.constraint(equalToConstant: 52)
       tabContainerHeight.isActive = true
       pages.translatesAutoresizingMaskIntoConstraints = false
-      pages.backgroundColor = subtleBg
-      pages.layer.cornerRadius = 12
+      pages.backgroundColor = isDarkTheme ? UIColor.white.withAlphaComponent(0.08) : UIColor.black.withAlphaComponent(0.05)
+      pages.layer.cornerRadius = 18
       pages.layer.cornerCurve = .continuous
       pages.isLayoutMarginsRelativeArrangement = true
-      pages.layoutMargins = UIEdgeInsets(top: 2.5, left: 2.5, bottom: 2.5, right: 2.5)
+      pages.layoutMargins = UIEdgeInsets(top: 3, left: 3, bottom: 3, right: 3)
       pages.distribution = .fillEqually
       tabContainer.addSubview(pages)
-      pagesTopConstraint = pages.topAnchor.constraint(equalTo: tabContainer.topAnchor, constant: 12)
+      pagesTopConstraint = pages.topAnchor.constraint(equalTo: tabContainer.topAnchor, constant: 10)
       NSLayoutConstraint.activate([
         pages.leadingAnchor.constraint(equalTo: tabContainer.leadingAnchor, constant: 12),
         pages.trailingAnchor.constraint(equalTo: tabContainer.trailingAnchor, constant: -12),
         pagesTopConstraint,
+        pages.heightAnchor.constraint(equalToConstant: 36),
         pages.bottomAnchor.constraint(equalTo: tabContainer.bottomAnchor, constant: -6),
       ])
       let makeTab: (String, Int) -> UIButton = { [weak self] title, idx in
         var cfg = UIButton.Configuration.plain()
         cfg.title = title
-        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
-        cfg.background.cornerRadius = 9.5
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
+        cfg.background.cornerRadius = 15
         let b = SFDesignTokens.button(configuration: cfg, primaryAction: UIAction { _ in
           self?.selectTab(idx)
         })
         b.accessibilityLabel = title
-        b.layer.cornerRadius = 9.5
+        b.layer.cornerRadius = 15
         b.layer.cornerCurve = .continuous
         return b
       }
@@ -1832,11 +1847,14 @@ import UniformTypeIdentifiers
       output.setImage(
         UIImage(
           systemName: "square.and.arrow.up",
-          withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)),
+          withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)),
         for: .normal)
       output.tintColor = ink2
       output.showsMenuAsPrimaryAction = true
-      output.widthAnchor.constraint(equalToConstant: 30).isActive = true
+      output.layer.cornerRadius = 18
+      output.layer.cornerCurve = .continuous
+      output.widthAnchor.constraint(equalToConstant: 36).isActive = true
+      output.heightAnchor.constraint(equalToConstant: 36).isActive = true
       var items = [
         UIAction(title: "导出工程、PNG 和 PDF") { [weak self] _ in self?.exportPlot(nil) },
         UIAction(title: "导出 LaTeX / TikZ") { [weak self] _ in self?.exportTikz() },
@@ -2059,14 +2077,39 @@ import UniformTypeIdentifiers
 
     private func buildKeys() {
       dock.addArrangedSubview(hairlineView())
-      keyStrip.addArrangedSubview(keypad)
+      keypadBar.axis = .horizontal
+      keypadBar.distribution = .fillEqually
+      keypadBar.spacing = 2
+      keypadBar.isLayoutMarginsRelativeArrangement = true
+      keypadBar.layoutMargins = UIEdgeInsets(top: 3, left: 3, bottom: 3, right: 3)
+      keypadBar.layer.cornerRadius = 16
+      keypadBar.layer.cornerCurve = .continuous
+      keypadBar.heightAnchor.constraint(equalToConstant: 32).isActive = true
+      keypadBar.backgroundColor = isDarkTheme ? UIColor.white.withAlphaComponent(0.08) : UIColor.black.withAlphaComponent(0.05)
+      for (idx, title) in keypadTitles.enumerated() {
+        let btn = SFDesignTokens.button(configuration: .plain(), primaryAction: UIAction { [weak self] _ in
+          guard let self else { return }
+          self.keypadIndex = idx
+          self.styleKeypadTabs()
+          self.refreshKeys()
+        })
+        btn.setTitle(title, for: .normal)
+        btn.layer.cornerRadius = 13
+        btn.layer.cornerCurve = .continuous
+        btn.accessibilityLabel = title
+        keypadBar.addArrangedSubview(btn)
+      }
+      styleKeypadTabs()
+      keyStrip.addArrangedSubview(keypadBar)
       keyStrip.addArrangedSubview(foldKey)
       keyStrip.spacing = 6
+      keyStrip.alignment = .center
       keyStrip.isLayoutMarginsRelativeArrangement = true
-      keyStrip.layoutMargins = UIEdgeInsets(top: 5, left: 8, bottom: 5, right: 6)
-      keyStrip.heightAnchor.constraint(equalToConstant: 38).isActive = true
-      keyStrip.backgroundColor = dockBg
+      keyStrip.layoutMargins = UIEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
+      keyStrip.heightAnchor.constraint(equalToConstant: 42).isActive = true
+      keyStrip.backgroundColor = .clear
       foldKey.widthAnchor.constraint(equalToConstant: 56).isActive = true
+      foldKey.heightAnchor.constraint(equalToConstant: 32).isActive = true
       foldKey.setTitleColor(ink3, for: .normal)
       foldKey.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .medium)
       foldKey.addAction(
@@ -2075,15 +2118,11 @@ import UniformTypeIdentifiers
           self.folded = !self.keys.isHidden
           self.view.setNeedsLayout()
         }, for: .touchUpInside)
-      keypad.addTarget(self, action: #selector(refreshKeys), for: .valueChanged)
-      keypad.selectedSegmentIndex = 0
-      keypad.setTitleTextAttributes([.foregroundColor: accent, .font: UIFont.systemFont(ofSize: 11.5, weight: .semibold)], for: .selected)
-      keypad.setTitleTextAttributes([.foregroundColor: ink3, .font: UIFont.systemFont(ofSize: 11.5, weight: .medium)], for: .normal)
       dock.addArrangedSubview(keyStrip)
       keys.axis = .vertical
       keys.distribution = .fillEqually
       keys.spacing = 5
-      keys.backgroundColor = dockBg
+      keys.backgroundColor = .clear
       keys.isLayoutMarginsRelativeArrangement = true
       keys.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 8, right: 8)
       keyHeight = keys.heightAnchor.constraint(equalToConstant: 214)
@@ -2093,9 +2132,47 @@ import UniformTypeIdentifiers
       refreshKeys()
     }
 
+    private func styleKeypadTabs() {
+      for (idx, view) in keypadBar.arrangedSubviews.enumerated() {
+        guard let btn = view as? UIButton else { continue }
+        let on = (idx == keypadIndex)
+        var cfg = btn.configuration ?? UIButton.Configuration.plain()
+        cfg.title = keypadTitles[idx]
+        cfg.contentInsets = .zero
+        cfg.baseForegroundColor = on ? (isDarkTheme ? ink : SFDesignTokens.ink) : ink3
+        cfg.background.backgroundColor = on ? (isDarkTheme ? cardBg : .white) : .clear
+        cfg.background.cornerRadius = 13
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+          var out = $0
+          out.font = .systemFont(ofSize: 11.5, weight: on ? .semibold : .medium)
+          return out
+        }
+        btn.configuration = cfg
+        btn.backgroundColor = .clear
+        btn.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
+        btn.layer.shadowOpacity = on ? (isDarkTheme ? 0.25 : 0.08) : 0
+        btn.layer.shadowRadius = 4
+        btn.layer.shadowOffset = CGSize(width: 0, height: 1)
+      }
+    }
+
+    @objc private func keyPressDown(_ sender: UIButton) {
+      let dur: TimeInterval = UIAccessibility.isReduceMotionEnabled ? 0 : 0.08
+      UIView.animate(withDuration: dur, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+        sender.transform = CGAffineTransform(scaleX: 0.95, y: 0.95)
+      }
+    }
+
+    @objc private func keyPressUp(_ sender: UIButton) {
+      let dur: TimeInterval = UIAccessibility.isReduceMotionEnabled ? 0 : 0.12
+      UIView.animate(withDuration: dur, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+        sender.transform = .identity
+      }
+    }
+
     @objc private func refreshKeys() {
       keys.arrangedSubviews.forEach { $0.removeFromSuperview() }
-      let items = MathCatalog.keypadTabs[keypad.selectedSegmentIndex]
+      let items = MathCatalog.keypadTabs[keypadIndex]
       var cursor = 0
       while cursor < items.count {
         let row = UIStackView()
@@ -2133,13 +2210,16 @@ import UniformTypeIdentifiers
             b.setTitleColor(ink, for: .normal)
             b.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
           }
-          b.layer.borderWidth = 0
+          b.layer.borderWidth = 0.5
+          b.layer.borderColor = (isDarkTheme ? UIColor.white.withAlphaComponent(0.10) : UIColor.black.withAlphaComponent(0.06)).cgColor
           b.layer.cornerRadius = 10
           b.layer.cornerCurve = .continuous
-          b.layer.shadowColor = UIColor.black.cgColor
+          b.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
           b.layer.shadowOpacity = isDarkTheme ? 0.25 : 0.06
           b.layer.shadowRadius = 2
           b.layer.shadowOffset = CGSize(width: 0, height: 1)
+          b.addTarget(self, action: #selector(keyPressDown(_:)), for: [.touchDown, .touchDragEnter])
+          b.addTarget(self, action: #selector(keyPressUp(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
           row.addArrangedSubview(b)
           rowButtons.append((b, item.wide))
         }
@@ -2195,11 +2275,11 @@ import UniformTypeIdentifiers
       guard bounds.width > 0, bounds.height > 0 else { return }
       let safe = view.safeAreaInsets
       let topPad: CGFloat = max(12, safe.top + 8)
-      let bottomPad: CGFloat = 14
+      let bottomPad: CGFloat = 12
       let tabTop: CGFloat = 10
-      if pagesTopConstraint.constant != tabTop {
+      if pagesTopConstraint.constant != tabTop || tabContainerHeight.constant != tabTop + 42 {
         pagesTopConstraint.constant = tabTop
-        tabContainerHeight.constant = tabTop + 40
+        tabContainerHeight.constant = tabTop + 42
       }
       let keyBottomPad: CGFloat = max(10, safe.bottom * 0.5)
       if abs(keys.layoutMargins.bottom - keyBottomPad) > 0.5 {
@@ -2264,19 +2344,19 @@ import UniformTypeIdentifiers
         guard let btn = pages.arrangedSubviews[i] as? UIButton else { continue }
         let on = (i == (index == 2 ? 0 : index))
         var cfg = btn.configuration ?? UIButton.Configuration.plain()
-        cfg.baseForegroundColor = on ? ink : ink2
-        cfg.background.backgroundColor = on ? cardBg : .clear
-        cfg.background.cornerRadius = 9.5
+        cfg.baseForegroundColor = on ? (isDarkTheme ? ink : SFDesignTokens.ink) : ink2
+        cfg.background.backgroundColor = on ? (isDarkTheme ? cardBg : .white) : .clear
+        cfg.background.cornerRadius = 15
         cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
           var out = incoming
-          out.font = .systemFont(ofSize: 12, weight: on ? .semibold : .medium)
+          out.font = .systemFont(ofSize: 12.5, weight: on ? .semibold : .medium)
           return out
         }
         btn.configuration = cfg
         btn.backgroundColor = .clear
-        btn.layer.shadowColor = shadowInk.cgColor
+        btn.layer.shadowColor = SFDesignTokens.shadowColor.cgColor
         btn.layer.shadowOpacity = on ? (isDarkTheme ? 0.25 : 0.08) : 0
-        btn.layer.shadowRadius = 2
+        btn.layer.shadowRadius = 4
         btn.layer.shadowOffset = CGSize(width: 0, height: 1)
       }
       view.setNeedsLayout()
@@ -3015,11 +3095,12 @@ import UniformTypeIdentifiers
         }, for: .touchUpInside)
         target.setTitle("镜 \(i + 1)", for: .normal)
         target.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        target.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
         target.setTitleColor(i == idx ? .white : ink2, for: .normal)
         target.backgroundColor = i == idx ? accent : .clear
-        target.layer.cornerRadius = 15
-        target.widthAnchor.constraint(equalToConstant: 50).isActive = true
-        target.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        target.layer.cornerRadius = 18
+        target.layer.cornerCurve = .continuous
+        target.heightAnchor.constraint(equalToConstant: 36).isActive = true
         directorDotsStack.addArrangedSubview(target)
       }
       directorPrevBtn.isEnabled = idx > 0
@@ -4393,7 +4474,7 @@ import UniformTypeIdentifiers
         stopReveal()
         if (g as? PlotPress)?.shift == true { addingMetric = true }
         lastTap = loc
-        reading.isHidden = true
+        readingPill.isHidden = true
         if !editor.isHidden {
           if let k = hitTest(filter:"any",at:p,radius:radius)?["key"] as? String,
              let token = hud.token(k) { expression.insertText(token); checkExpression() }
@@ -4638,7 +4719,11 @@ import UniformTypeIdentifiers
       }
       let sx = (p.x / step).rounded() * step
       let sy = (p.y / step).rounded() * step
-      return CGPoint(x: abs(sx) < 1e-12 ? 0 : sx, y: abs(sy) < 1e-12 ? 0 : sy)
+      let gx = abs(sx) < 1e-12 ? 0 : sx
+      let gy = abs(sy) < 1e-12 ? 0 : sy
+      let distPt = hypot((p.x - gx) * plot.zoom, (p.y - gy) * plot.zoom)
+      guard distPt <= min(10.0, step * plot.zoom * 0.25) else { return p }
+      return CGPoint(x: gx, y: gy)
     }
 
     private func hitTest(filter: String, at p: CGPoint, radius: Double) -> [String: Any]? {
@@ -4755,35 +4840,48 @@ extension NativeMathBoard {
 
   private func installStage() {
     stage.install(in: view)
-    makePill(actions)
-    makePill(editor)
-    makePill(presentBar)
+    makePill(actions, interactive: true)
+    makePill(editor, interactive: true)
+    makePill(presentBar, interactive: true)
     presentBar.spacing = 4
     presentBar.alignment = .center
     presentBar.isHidden = true
-    let replayButton = UIButton(type: .system)
+    let replayButton = SFDesignTokens.button()
     replayButton.setTitle("↻ 重播", for: .normal)
-    replayButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+    replayButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+    replayButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+    replayButton.layer.cornerRadius = 18
+    replayButton.layer.cornerCurve = .continuous
+    replayButton.heightAnchor.constraint(equalToConstant: 36).isActive = true
     replayButton.accessibilityLabel = "重播当前分镜"
-    replayButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 72).isActive = true
     replayButton.addTarget(self, action: #selector(replayCurrentBeat), for: .touchUpInside)
-    let exitPresentButton = UIButton(type: .system)
+    let exitPresentButton = SFDesignTokens.button()
     exitPresentButton.setTitle("退出", for: .normal)
-    exitPresentButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+    exitPresentButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+    exitPresentButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+    exitPresentButton.layer.cornerRadius = 18
+    exitPresentButton.layer.cornerCurve = .continuous
+    exitPresentButton.heightAnchor.constraint(equalToConstant: 36).isActive = true
     exitPresentButton.accessibilityLabel = "退出演播"
-    exitPresentButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 60).isActive = true
     exitPresentButton.addTarget(self, action: #selector(toggleShow), for: .touchUpInside)
     presentBar.addArrangedSubview(replayButton)
     presentBar.addArrangedSubview(hudSep())
     presentBar.addArrangedSubview(exitPresentButton)
     actions.isHidden = true
     editor.isHidden = true
-    reading.isHidden = true
-    reading.font = .monospacedDigitSystemFont(ofSize: 14, weight: .medium)
-    reading.backgroundColor = .white.withAlphaComponent(0.9)
-    reading.textColor = .black
-    reading.layer.cornerRadius = 14
-    reading.clipsToBounds = true
+    readingPill.isHidden = true
+    readingPill.isUserInteractionEnabled = false
+    readingPill.applyCornerRadius(18)
+    readingPill.applyMaterial(
+      solidColor: isDarkTheme ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 1) : .white,
+      borderColor: hairline, borderWidth: hairlineWidth, shadowOpacity: isDarkTheme ? 0.28 : 0.07,
+      interactive: true)
+    readingPill.stack.layoutMargins = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+    readingPill.stack.isLayoutMarginsRelativeArrangement = true
+    readingPill.stack.alignment = .center
+    reading.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
+    reading.textColor = ink
+    readingPill.stack.addArrangedSubview(reading)
     edge.backgroundColor = MathSVGIcon.colorFromHex("#1D4ED8")
     edge.isUserInteractionEnabled = false
     laser.backgroundColor = edge.backgroundColor?.withAlphaComponent(0.55)
@@ -4792,7 +4890,7 @@ extension NativeMathBoard {
     for v in [plot, derivPanel, scan, divider] { stage.canvas.addSubview(v) }
     stage.laser.addSubview(laser)
     stage.content.addSubview(formulas)
-    for v in [actions, reading, statusBar] { stage.micro.addSubview(v) }
+    for v in [actions, readingPill, statusBar] { stage.micro.addSubview(v) }
     for v in [
       edge, topLeft, smartScroll, topRight, directorBar, restoreBeatPill, focusExitPill,
       presentBar,
@@ -4805,15 +4903,16 @@ extension NativeMathBoard {
     for item in [dock, derivPanel, scan] {
       item.layer.cornerRadius = 22
       item.layer.cornerCurve = .continuous
-      item.layer.borderWidth = hairlineWidth
-      item.layer.borderColor = hairline.cgColor
-      item.clipsToBounds = true
-      attachGlassBackdrop(to: item, cornerRadius: 22)
+      item.clipsToBounds = false
+      attachGlassBackdrop(to: item, cornerRadius: 22, interactive: false)
       updateGlassBackdrop(for: item)
     }
     for b in [sketchButton, visibilityButton, formulaButton] {
-      b.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
-      b.widthAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+      b.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+      b.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+      b.layer.cornerRadius = 18
+      b.layer.cornerCurve = .continuous
+      b.heightAnchor.constraint(equalToConstant: 36).isActive = true
     }
     topLeft.addArrangedSubview(hudSep())
     topLeft.addArrangedSubview(sketchButton)
@@ -4827,9 +4926,9 @@ extension NativeMathBoard {
     directorModeToggleBtn.configuration?.baseForegroundColor = .white
     directorModeToggleBtn.configuration?.background.backgroundColor = MathSVGIcon.colorFromHex(
       "#1F2937")
-    directorModeToggleBtn.configuration?.background.cornerRadius = 16
+    directorModeToggleBtn.configuration?.background.cornerRadius = 18
     directorModeToggleBtn.configuration?.contentInsets = NSDirectionalEdgeInsets(
-      top: 9, leading: 13, bottom: 9, trailing: 13)
+      top: 0, leading: 12, bottom: 0, trailing: 12)
     installHUD()
   }
 
@@ -4875,7 +4974,7 @@ extension NativeMathBoard {
     plot.isHidden = !board
     if board { fitDocument() }
     let card = CGRect(
-      x: left + 4, y: y, width: max(1, free - left - 16), height: max(1, h - y - bottom))
+      x: left + 10, y: y, width: max(1, free - left - 22), height: max(1, h - y - bottom))
     let opening = derivPanel.isHidden && scan.isHidden
     derivPanel.isHidden = !dual || scan.open
     scan.isHidden = !dual || !scan.open
@@ -4883,11 +4982,12 @@ extension NativeMathBoard {
     if dual {
       let panel: UIView = scan.open ? scan : derivPanel
       panel.frame = card
-      divider.frame = CGRect(x: left - 10, y: card.minY, width: 24, height: card.height)
-      derivGrabber.frame = CGRect(x: 4, y: card.height / 2 - 20, width: 4, height: 40)
+      divider.frame = CGRect(x: left - 6, y: card.minY, width: 22, height: card.height)
+      derivGrabber.frame = CGRect(
+        x: (divider.bounds.width - 4) / 2, y: (divider.bounds.height - 44) / 2, width: 4, height: 44)
       if !scan.open {
         derivSurface.frame = derivPanel.bounds
-        derivHeader.frame = CGRect(x: 10, y: 10, width: card.width - 20, height: 30)
+        derivHeader.frame = CGRect(x: 12, y: 10, width: max(1, card.width - 24), height: 30)
         derivReadoutLabel.isHidden = card.width < 260
         syncDerivSurface()
       }
@@ -4900,12 +5000,19 @@ extension NativeMathBoard {
     }
     topLeft.isHidden = hide || workspaceMode == "geometry"
     topRight.isHidden = hide || !board
-    topLeft.frame = CGRect(x: 12, y: top, width: board ? 172 : 66, height: 44)
     sketchButton.isHidden = !board
     visibilityButton.isHidden = !board
-    topRight.frame = CGRect(x: w - 256, y: rightY, width: 244, height: 44)
+    let topLeftW = min(
+      max(44, w - 24),
+      ceil(topLeft.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width))
+    topLeft.frame = CGRect(x: 12, y: top, width: topLeftW, height: 44)
+    let topRightW = min(
+      max(44, w - 24),
+      ceil(topRight.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width))
+    topRight.frame = CGRect(x: w - 12 - topRightW, y: rightY, width: topRightW, height: 44)
     focusExitPill.isHidden = !focusMode
-    focusExitPill.frame = CGRect(x: w - 130, y: top, width: 116, height: 44)
+    let focusExitW = max(108, ceil(focusExitPill.sizeThatFits(CGSize(width: 240, height: 44)).width) + 24)
+    focusExitPill.frame = CGRect(x: w - 12 - focusExitW, y: top, width: focusExitW, height: 44)
     edge.isHidden = hide || !board || drawLayer != "construction"
     edge.frame = CGRect(x: 0, y: 0, width: w, height: 2)
     let selected = board && !hide && selectedKey != nil && !(narrow && !dock.isHidden)
@@ -4916,7 +5023,7 @@ extension NativeMathBoard {
       let sw = gap >= 220 ? gap : min(free - 24, 520)
       smartScroll.frame = CGRect(
         x: gap >= 220 ? topLeft.frame.maxX + 10 : (free - sw) / 2,
-        y: gap >= 220 ? top + 2 : y, width: max(1, sw), height: 40)
+        y: gap >= 220 ? top : y, width: max(1, sw), height: 44)
       if appear { spring(smartScroll, offset: 0) }
     }
     let single = !directorEnabled || directorBeats.count < 2
@@ -4932,16 +5039,16 @@ extension NativeMathBoard {
     if directorCaptureBtn.configuration?.title != captureTitle {
       directorCaptureBtn.configuration?.title = captureTitle
     }
-    let dotsW = CGFloat(min(6, directorBeats.count)) * 50
-    let dw = min(
-      max(1, left - 24),
-      show ? (single ? 104 : 108 + dotsW) : (single ? 106 : 140 + dotsW)
-    )
+    directorBar.layoutIfNeeded()
+    let intrinsicDirectorW = ceil(
+      directorBar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
+    let dw = min(max(44, left - 24), max(44, intrinsicDirectorW))
     directorBar.frame = CGRect(
       x: single && !show ? left - dw - 12 : (left - dw) / 2, y: h - bottom - 44, width: dw,
       height: 44)
     presentBar.isHidden = !show
-    presentBar.frame = CGRect(x: w / 2 - 84, y: top, width: 168, height: 44)
+    let presentW = ceil(presentBar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
+    presentBar.frame = CGRect(x: (w - presentW) / 2, y: top, width: max(44, presentW), height: 44)
     restoreBeatPill.isHidden = !show || !directorDirty
     restoreBeatPill.frame = CGRect(x: left / 2 - 60, y: h - bottom - 90, width: 120, height: 36)
     statusBar.isHidden = !board || hide || !shouldShowStatusBar()
@@ -5189,18 +5296,20 @@ extension NativeMathBoard {
   }
 
   private func showReading(_ g: UIHoverGestureRecognizer, point: CGPoint) {
-    reading.isHidden = true
+    readingPill.isHidden = true
     guard !presentingBeat, selectedKey == nil, g.state == .changed,
       let key = hitTest(filter: "any", at: point, radius: 10 / plot.zoom)?["key"] as? String,
       let name = hud.token(key)
     else { return }
-    reading.text = "  " + hud.read(name) + "  "
-    reading.sizeToFit()
+    reading.text = hud.read(name)
+    reading.textColor = ink
+    let size = reading.sizeThatFits(CGSize(width: 280, height: 36))
+    let pillW = size.width + 24
     let p = g.location(in: plot)
-    reading.frame = CGRect(
-      x: max(8, min(plot.bounds.width - reading.bounds.width - 8, p.x + 12)), y: max(82, p.y - 40),
-      width: reading.bounds.width, height: 30)
-    reading.isHidden = false
+    readingPill.frame = CGRect(
+      x: max(8, min(plot.bounds.width - pillW - 8, p.x + 12)), y: max(82, p.y - 44),
+      width: pillW, height: 36)
+    readingPill.isHidden = false
   }
 
   private func pickMetric(_ key: String?) {

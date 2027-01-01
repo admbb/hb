@@ -74,17 +74,17 @@ enum SFDesignTokens {
 
   // MARK: - 3-Tier Single-Layer Glass Material (§3.1 / §3.2)
   /// Creates a single-layer blur/glass effect view respecting Reduce Transparency.
-  /// Tier 1: iOS 26+ UIGlassEffect(.regular, isInteractive: false)
+  /// Tier 1: iOS 26+ UIGlassEffect(.regular, isInteractive: interactive)
   /// Tier 2: UIBlurEffect(.systemUltraThinMaterialLight)
   /// Tier 3: Reduce Transparency -> nil effect (caller shows solid fallback color).
-  static func makeGlassEffect() -> UIVisualEffect? {
+  static func makeGlassEffect(interactive: Bool = false) -> UIVisualEffect? {
     if UIAccessibility.isReduceTransparencyEnabled {
       return nil
     }
     #if compiler(>=6.2)
     if #available(iOS 26.0, *) {
       let glass = UIGlassEffect(style: .regular)
-      glass.isInteractive = false
+      glass.isInteractive = interactive
       return glass
     }
     #endif
@@ -221,19 +221,25 @@ final class SampiGlassPillView: UIView {
     effectView.layer.cornerRadius = r
   }
 
-  func applyMaterial(solidColor: UIColor, borderColor: UIColor, borderWidth: CGFloat, shadowOpacity: Float) {
+  func applyMaterial(
+    solidColor: UIColor, borderColor: UIColor, borderWidth: CGFloat, shadowOpacity: Float = 0.07,
+    interactive: Bool = true
+  ) {
     let reduce = UIAccessibility.isReduceTransparencyEnabled
+    let isDark = traitCollection.userInterfaceStyle == .dark
     if reduce {
       effectView.effect = nil
       effectView.isHidden = true
       fallbackFill.backgroundColor = solidColor.withAlphaComponent(1.0)
       fallbackFill.isHidden = false
     } else {
-      let fx = SFDesignTokens.makeGlassEffect()
+      let fx = SFDesignTokens.makeGlassEffect(interactive: interactive)
       effectView.effect = fx
       effectView.isHidden = (fx == nil)
-      // Subtle translucent tint over single-layer glass, never opaque!
-      fallbackFill.backgroundColor = solidColor.withAlphaComponent(0.28)
+      // Unified subtle translucent tint over single-layer glass.
+      fallbackFill.backgroundColor = isDark
+        ? UIColor(red: 0.137, green: 0.149, blue: 0.173, alpha: 0.18)
+        : UIColor.white.withAlphaComponent(0.25)
       fallbackFill.isHidden = false
     }
     backgroundColor = .clear
@@ -241,8 +247,8 @@ final class SampiGlassPillView: UIView {
     layer.borderWidth = borderWidth
     layer.shadowColor = SFDesignTokens.shadowColor.cgColor
     layer.shadowOpacity = shadowOpacity
-    layer.shadowRadius = 14
-    layer.shadowOffset = CGSize(width: 0, height: 4)
+    layer.shadowRadius = 16
+    layer.shadowOffset = CGSize(width: 0, height: 5)
   }
 }
 

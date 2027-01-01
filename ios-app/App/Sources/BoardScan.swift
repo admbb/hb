@@ -19,9 +19,11 @@ final class BoardScan: UIView {
   private var extrema = [Double]()
   private var busy = false
   private var dragExtrema = [Double]()
-  private let compareButton = UIButton(type: .system)
-  private let xButton = UIButton(type: .system)
-  private let mode = UIButton(type: .system)
+  private let titleLabel = UILabel()
+  private let compareButton = SFDesignTokens.button()
+  private let xButton = SFDesignTokens.button()
+  private let mode = SFDesignTokens.button()
+  private let closeButton = SFDesignTokens.button()
   private let bar = UIStackView()
   private let chart = Chart()
   private var series = [BoardFields]()
@@ -36,45 +38,98 @@ final class BoardScan: UIView {
     }
   }
 
+  private func styleHeaderPill(_ b: UIButton, circular: Bool = false) {
+    b.backgroundColor = UIColor.secondarySystemFill
+    b.tintColor = .label
+    b.setTitleColor(.label, for: .normal)
+    b.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+    b.layer.cornerRadius = 14
+    b.layer.cornerCurve = .continuous
+    b.heightAnchor.constraint(equalToConstant: 28).isActive = true
+    if circular {
+      b.widthAnchor.constraint(equalToConstant: 28).isActive = true
+    } else {
+      var cfg = UIButton.Configuration.plain()
+      cfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10)
+      cfg.baseForegroundColor = .label
+      cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+        var out = $0
+        out.font = .systemFont(ofSize: 12, weight: .medium)
+        return out
+      }
+      b.configuration = cfg
+    }
+    b.setContentHuggingPriority(.required, for: .horizontal)
+    b.setContentCompressionResistancePriority(.required, for: .horizontal)
+  }
+
   override init(frame: CGRect) {
     super.init(frame: frame)
     isHidden = true
     chart.backgroundColor = .clear
     chart.contentMode = .redraw
+    chart.layer.cornerRadius = 22
+    chart.layer.cornerCurve = .continuous
+    chart.clipsToBounds = true
     chart.paint = { [weak self] ctx in self?.drawGraph(ctx) }
     addSubview(chart)
-    let close = UIButton(type: .system)
-    close.setTitle("关闭", for: .normal)
-    close.addAction(UIAction { [weak self] _ in self?.exit?() }, for: .touchUpInside)
-    mode.setTitle("探究描迹", for: .normal)
+
+    titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+    titleLabel.textColor = .label
+    titleLabel.lineBreakMode = .byTruncatingTail
+    titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    styleHeaderPill(compareButton)
+    styleHeaderPill(xButton)
+    styleHeaderPill(mode)
+    styleHeaderPill(closeButton, circular: true)
+
+    compareButton.showsMenuAsPrimaryAction = true
+    xButton.showsMenuAsPrimaryAction = true
+    xButton.isHidden = true
+
+    mode.configuration?.title = "探究描迹"
     mode.addAction(
       UIAction { [weak self] _ in
         guard let self else { return }
         self.trace.toggle()
-        self.mode.setTitle(self.trace ? "幽灵全图" : "探究描迹", for: .normal)
+        self.mode.configuration?.title = self.trace ? "幽灵全图" : "探究描迹"
         self.seen.removeAll()
         self.chart.setNeedsDisplay()
       }, for: .touchUpInside)
-    for b in [compareButton, xButton, mode, close] {
-      b.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-      b.titleLabel?.adjustsFontSizeToFitWidth = true
-      bar.addArrangedSubview(b)
-    }
-    compareButton.showsMenuAsPrimaryAction = true
-    xButton.showsMenuAsPrimaryAction = true
-    bar.distribution = .fillEqually
+
+    closeButton.setImage(
+      UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)),
+      for: .normal)
+    closeButton.accessibilityLabel = "关闭"
+    closeButton.addAction(UIAction { [weak self] _ in self?.exit?() }, for: .touchUpInside)
+
+    bar.axis = .horizontal
+    bar.alignment = .center
+    bar.spacing = 6
+    bar.distribution = .fill
+    bar.isLayoutMarginsRelativeArrangement = true
+    bar.layoutMargins = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+    bar.addArrangedSubview(titleLabel)
+    bar.addArrangedSubview(xButton)
+    bar.addArrangedSubview(compareButton)
+    bar.addArrangedSubview(mode)
+    bar.addArrangedSubview(closeButton)
     addSubview(bar)
+    menus()
     chart.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(scrub)))
     chart.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(scrub)))
   }
   required init?(coder: NSCoder) { fatalError() }
   override func layoutSubviews() {
     super.layoutSubviews()
-    bar.frame = CGRect(x: 8, y: 4, width: bounds.width - 16, height: 40)
-    chart.frame = CGRect(x: 0, y: 46, width: bounds.width, height: max(1, bounds.height - 50))
+    bar.frame = CGRect(x: 0, y: 8, width: bounds.width, height: 34)
+    chart.frame = CGRect(x: 0, y: 44, width: bounds.width, height: max(1, bounds.height - 48))
   }
   func close() {
     main = ""
+    titleLabel.text = ""
     reset()
     isHidden = true
   }
@@ -86,22 +141,36 @@ final class BoardScan: UIView {
   }
 
   private func menus() {
-    compareButton.setTitle(compare.isEmpty ? "＋ 对比" : "对比 ▾", for: .normal)
-    xButton.setTitle("横轴 ▾", for: .normal)
-    for (i, b) in [compareButton, xButton].enumerated() {
-      b.menu = UIMenu(
-        children: ([""] + choices).map { v in
-          UIAction(
-            title: v.isEmpty ? (i == 0 ? "取消对比" : "参数 t") : v,
-            state: (i == 0 ? compare : horizontal) == v ? .on : .off
-          ) { [weak self] _ in
-            guard let self else { return }
-            if i == 0 { self.compare = v } else { self.horizontal = v }
-            self.seen.removeAll()
-            self.resample?()
-          }
-        })
+    titleLabel.text = main
+    compareButton.configuration?.title = compare.isEmpty ? "＋ 对比" : "对比 ▾"
+    xButton.isHidden = horizontal.isEmpty
+    xButton.configuration?.title = horizontal.isEmpty ? "横轴 ▾" : "x: \(horizontal) ▾"
+    let xMenu = UIMenu(
+      title: "横轴",
+      children: ([""] + choices).map { v in
+        UIAction(
+          title: v.isEmpty ? "参数 t" : v,
+          state: horizontal == v ? .on : .off
+        ) { [weak self] _ in
+          guard let self else { return }
+          self.horizontal = v
+          self.seen.removeAll()
+          self.resample?()
+        }
+      })
+    xButton.menu = xMenu
+    let compareItems: [UIMenuElement] = ([""] + choices).map { v in
+      UIAction(
+        title: v.isEmpty ? "取消对比" : v,
+        state: compare == v ? .on : .off
+      ) { [weak self] _ in
+        guard let self else { return }
+        self.compare = v
+        self.seen.removeAll()
+        self.resample?()
+      }
     }
+    compareButton.menu = UIMenu(children: compareItems + [xMenu])
   }
 
   func display(_ result: BoardFields, dimensions: [String]) {
@@ -141,25 +210,25 @@ final class BoardScan: UIView {
     let mins = series.compactMap { $0["yMin"] as? Double }
     let maxs = series.compactMap { $0["yMax"] as? Double }
     let height = chart.bounds.height / (split ? 2 : 1)
+    let legendFont = UIFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+    var legendItems = [(Int, CGRect, String, UIColor)]()
     for (i, row) in series.enumerated() {
       let color = i == 0 ? blue : red
       let top = split ? CGFloat(i) * height : 0
       let rect = CGRect(
-        x: 44, y: top + 54, width: max(1, bounds.width - 60), height: max(1, height - 94))
+        x: 46, y: top + 14, width: max(1, bounds.width - 62), height: max(1, height - 42))
       let lo = (split ? row["yMin"] as? Double : mins.min()) ?? -1
       let hi = (split ? row["yMax"] as? Double : maxs.max()) ?? 1
       let ys = (row["ys"] as? [Any] ?? []).map { $0 as? Double }
       guard ys.count == ts.count, xs.count == ts.count else { continue }
       let value = ys[k].map { String(format: "%.4g", $0) } ?? "未定义"
-      text(
-        String((i == 0 ? main : compare).prefix(22)) + " = " + value, 16,
-        top + CGFloat(split ? 0 : i) * 20 + 5, color)
+      legendItems.append((i, rect, String((i == 0 ? main : compare).prefix(20)) + " = " + value, color))
       if i == 0 || split {
-        text(String(format: "%.3g", hi), 4, rect.minY, .secondaryLabel)
-        text(String(format: "%.3g", lo), 4, rect.maxY - 14, .secondaryLabel)
-        text(horizontal.isEmpty ? "t" : horizontal, rect.midX, rect.maxY + 8, .label)
-        ctx.setStrokeColor(UIColor.systemGray4.cgColor)
-        ctx.setLineWidth(0.6)
+        text(String(format: "%.3g", hi), 6, rect.minY, .secondaryLabel)
+        text(String(format: "%.3g", lo), 6, rect.maxY - 14, .secondaryLabel)
+        text(horizontal.isEmpty ? "t" : horizontal, rect.midX, rect.maxY + 6, .secondaryLabel)
+        ctx.setStrokeColor(UIColor.label.withAlphaComponent(0.06).cgColor)
+        ctx.setLineWidth(0.5)
         for j in 0...4 {
           let y = rect.minY + CGFloat(j) * rect.height / 4
           ctx.move(to: CGPoint(x: rect.minX, y: y))
@@ -211,6 +280,56 @@ final class BoardScan: UIView {
         ctx.fillEllipse(in: CGRect(x: p.x - 4, y: p.y - 4, width: 8, height: 8))
       }
       ctx.restoreGState()
+    }
+    // Draw compact translucent legend pill at top-right of each plot rect.
+    if split {
+      for (_, rect, label, color) in legendItems {
+        let size = (label as NSString).size(withAttributes: [.font: legendFont])
+        let pw = min(rect.width - 12, size.width + 18)
+        let pill = CGRect(x: rect.maxX - pw - 6, y: rect.minY + 6, width: max(1, pw), height: 22)
+        let path = UIBezierPath(roundedRect: pill, cornerRadius: 11)
+        ctx.setFillColor(UIColor.systemBackground.withAlphaComponent(0.76).cgColor)
+        ctx.addPath(path.cgPath)
+        ctx.fillPath()
+        ctx.setStrokeColor(UIColor.label.withAlphaComponent(0.08).cgColor)
+        ctx.setLineWidth(0.5)
+        ctx.addPath(path.cgPath)
+        ctx.strokePath()
+        (label as NSString).draw(
+          at: CGPoint(x: pill.minX + 9, y: pill.midY - size.height / 2),
+          withAttributes: [.font: legendFont, .foregroundColor: color])
+      }
+    } else if let firstRect = legendItems.first?.1 {
+      let sep = "  ·  "
+      let sepSize = (sep as NSString).size(withAttributes: [.font: legendFont])
+      var totalW: CGFloat = 18
+      let sizes = legendItems.map { ($0.2 as NSString).size(withAttributes: [.font: legendFont]) }
+      for (idx, s) in sizes.enumerated() {
+        totalW += s.width + (idx > 0 ? sepSize.width : 0)
+      }
+      let pw = min(firstRect.width - 12, totalW)
+      let pill = CGRect(x: firstRect.maxX - pw - 6, y: firstRect.minY + 6, width: max(1, pw), height: 22)
+      let path = UIBezierPath(roundedRect: pill, cornerRadius: 11)
+      ctx.setFillColor(UIColor.systemBackground.withAlphaComponent(0.76).cgColor)
+      ctx.addPath(path.cgPath)
+      ctx.fillPath()
+      ctx.setStrokeColor(UIColor.label.withAlphaComponent(0.08).cgColor)
+      ctx.setLineWidth(0.5)
+      ctx.addPath(path.cgPath)
+      ctx.strokePath()
+      var cx = pill.minX + 9
+      for (idx, item) in legendItems.enumerated() {
+        if idx > 0 {
+          (sep as NSString).draw(
+            at: CGPoint(x: cx, y: pill.midY - sepSize.height / 2),
+            withAttributes: [.font: legendFont, .foregroundColor: UIColor.tertiaryLabel])
+          cx += sepSize.width
+        }
+        (item.2 as NSString).draw(
+          at: CGPoint(x: cx, y: pill.midY - sizes[idx].height / 2),
+          withAttributes: [.font: legendFont, .foregroundColor: item.3])
+        cx += sizes[idx].width
+      }
     }
   }
 
