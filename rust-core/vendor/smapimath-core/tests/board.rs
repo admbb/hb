@@ -462,3 +462,59 @@ fn board_forwards_continuity_tracking_to_world() {
     board.set_continuity_tracking(true);
     assert!(board.world().continuity_tracking());
 }
+
+#[test]
+fn teaching_pairs_follow_their_parents() {
+    let mut b=Board::default();
+    let nodes=vec![
+        Node::basic(1,0.,0.,0.),Node::basic(1,4.,0.,0.),Node::basic(1,1.,2.,0.),
+        Node::new("segment",vec![0.,1.]),Node::new("line",vec![0.,2.]),
+        Node::new("poly3",vec![0.,1.,2.]),Node::new("circleRadius",vec![0.,1.]),
+        Node::new("circleRadius",vec![1.,1.])
+    ];
+    b.replace(Document{ids:(0..nodes.len()).map(|i|format!("id{i}")).collect(),nodes,..Default::default()}).unwrap();
+    for (tool,a,c) in [("pointDistance",2,3),("diameter",0,1),("centerJoin",2,6),("centerPair",6,7),
+        ("lineBisector",3,4),("lineAngle",3,4),("tangents",6,7),("fold",5,3)]{
+        let before=b.document().nodes.len();
+        b.construct_tool(tool,&[Pick::Node(a),Pick::Node(c)],0.,"",&[],0.1,[-6.,4.,6.,-4.]).unwrap();
+        let last=b.document().nodes.len()-1;
+        for i in before..=last { assert_eq!(b.value(i)[0],0.,"{tool} {i}"); }
+        match tool {
+            "pointDistance"=>assert_eq!(b.world().metric(last),2.),
+            "diameter"=>assert_eq!(b.value(last)[3],2.),
+            "lineAngle"=>assert!((b.world().metric(last)-2f64.atan().to_degrees()).abs()<1e-9),
+            "tangents"=>assert_eq!(last+1-before,4),
+            "fold"=>{
+                check(&b,last-1,1.,2.);
+                assert!(b.set_fold(last,90.));
+                assert!(b.value(last-1)[2].abs()>0.01);
+                assert!(b.set_fold(last,180.));
+                check(&b,last-1,1.,-2.);
+                b.move_point(2,2.,3.,0.1,false).unwrap();
+                check(&b,last-1,2.,-3.);
+                assert!(!b.set_fold(last,181.));
+            }
+            _=>()
+        }
+    }
+}
+
+#[test]
+fn marks_scale_and_compass_visibility(){
+    let mut b=Board::default();
+    b.construct(2,[0.,0.,4.,0.],0.1).unwrap();
+    b.construct_tool("normalBisector",&[Pick::Node(0),Pick::Node(1)],0.,"",&[],0.1,[-6.,4.,6.,-4.]).unwrap();
+    for z in [20.,100.] {
+        let marks=b.construction_marks(3,z);
+        assert!(marks.iter().any(|m|m.auxiliary));
+        for m in marks.iter().filter(|m|!m.auxiliary) {
+            let [x,y,u,v]=m.ends;
+            assert!(((u-x).hypot(v-y)*z-11.).abs()<1e-8);
+        }
+    }
+    let mut d=b.document().clone();
+    d.auto_mark=false;
+    d.compass_mode=2;
+    b.replace(d).unwrap();
+    assert!(b.construction_marks(3,62.).is_empty());
+}

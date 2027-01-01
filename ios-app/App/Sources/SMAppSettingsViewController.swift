@@ -8,6 +8,13 @@ extension Notification.Name {
 /// Shared display preferences for SampiMath.
 enum SMDisplayPreferences {
   static let precisionKey = "sm.board.decimals"
+  static let twoTap = "sm.board.twoFingerTap"
+  static let threeTap = "sm.board.threeFingerTap"
+  static let actions = ["关闭", "移动", "显隐界面", "撤销", "重做"]
+  static func shortcut(_ key: String, _ defaults: UserDefaults = .standard) -> Int {
+    if let action = defaults.object(forKey: key) as? Int, actions.indices.contains(action) { return action }
+    return key == twoTap ? 2 : 1
+  }
   static let pencilKey = "sm.board.pencil"
   static let hapticKey = "sm.board.haptic"
   static var pencil: Int { UserDefaults.standard.integer(forKey: pencilKey) }
@@ -296,7 +303,8 @@ final class SMAppSettingsViewController: UIViewController {
       caption.font = .systemFont(ofSize: 15, weight: .medium)
       let picker = UISegmentedControl(items: options)
       picker.accessibilityIdentifier = key
-      let index = defaults.integer(forKey: key) - offset
+      let index = [BoardPrefs.twoTap, BoardPrefs.threeTap].contains(key)
+        ? BoardPrefs.shortcut(key, defaults) : defaults.integer(forKey: key) - offset
       picker.selectedSegmentIndex = options.indices.contains(index) ? index : 1
       picker.addAction(UIAction { [weak self, weak picker] _ in
         guard let self, let picker else { return }
@@ -316,6 +324,11 @@ final class SMAppSettingsViewController: UIViewController {
       choice("数值小数精度", ["1 位", "2 位", "3 位"], key: BoardPrefs.precisionKey, offset: 1),
       choice("Apple Pencil 双击", ["切草图", "撤销", "清屏"], key: BoardPrefs.pencilKey),
       feedback.row
+    ]))
+    content.addArrangedSubview(makeSectionHeader("多指快捷手势"))
+    content.addArrangedSubview(makeCard([
+      choice("双指轻点", BoardPrefs.actions, key: BoardPrefs.twoTap),
+      choice("三指轻点", BoardPrefs.actions, key: BoardPrefs.threeTap)
     ]))
     content.addArrangedSubview(makeSectionHeader("外接键盘快捷键"))
     let keys = UILabel()

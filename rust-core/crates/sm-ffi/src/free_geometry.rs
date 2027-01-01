@@ -292,7 +292,12 @@ fn degrees(node: &mut Node) {
 }
 
 pub fn frame(req: &J) -> Result<Map, String> {
-    let s = Scene::load(req);
+    let mut s = Scene::load(req);
+    if let Some(targets)=req.get("targets").and_then(J::as_array) {
+        if let Some(t)=targets.iter().filter_map(J::as_f64)
+            .filter(|t|(*t-s.t).abs()<0.015 && *t>=s.edge && *t<=1.-s.edge)
+            .min_by(|a,b| (a-s.t).abs().total_cmp(&(b-s.t).abs())) { s.t=t; }
+    }
     let names: &[&str] = if s.tri { &TRI } else { &CIRCLE };
     let labels: &[&str] = if s.tri {
         &["A", "B", "C", "P", "E", "F"]
@@ -427,16 +432,11 @@ pub fn frame(req: &J) -> Result<Map, String> {
         } else {
             crate::classroom::bounds(&mut ys.iter().copied().filter(|v|v.is_finite()).collect::<Vec<_>>())
         };
-        let mut critical = vec![];
-        if !constant {
-            for (i, w) in ys.windows(3).enumerate() {
-                if w.iter().all(|y| y.is_finite() && *y >= lo && *y <= hi)
-                    && ((w[1] > w[0] && w[1] >= w[2]) || (w[1] < w[0] && w[1] <= w[2]))
-                {
-                    critical.push(number(s.sample(i + 1, grid)));
-                }
-            }
-        }
+        let extrema = if !constant && grid>=3 {
+            smapimath_core::extrema(s.edge,1.-s.edge,|t|eval(&s.at(t).1))
+        } else { vec![] };
+        let critical = extrema.iter().map(|e|number(e[0])).collect();
+        let extrema = extrema.into_iter().map(|e|J::Array(e.into_iter().map(number).collect())).collect();
         let line = if n == grid {
             ys.into_iter().map(number).collect()
         } else {
@@ -456,6 +456,7 @@ pub fn frame(req: &J) -> Result<Map, String> {
             ("lo".into(), number(lo)),
             ("hi".into(), number(hi)),
             ("clipped".into(), J::Bool(clipped)),
+            ("extrema".into(),J::Array(extrema)),
             ("critical".into(), J::Array(critical)),
             ("constant".into(), J::Bool(constant)),
         ])));

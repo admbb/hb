@@ -5,6 +5,8 @@ struct SelectionBarState: Equatable {
   let index: Int
   let title, name, color, type: String
   let function, conic, point, driver, construction, hidden: Bool
+  let autoMark: Bool
+  let compassMode: Int
   let dash, width, labelMode: Int
   let beat: Int
   let beatCount: Int
@@ -36,6 +38,8 @@ struct SelectionBarState: Equatable {
     driver = item["isDriver"] as? Bool == true
     construction = item["layer"] as? String == "construction"
     hidden = item["hidden"] as? Bool == true
+    autoMark = item["autoMark"] as? Bool ?? true
+    compassMode = item["compassMode"] as? Int ?? 0
     dash = item["dash"] as? Int ?? 0
     width = item["width"] as? Int ?? 2
     labelMode = item["labelMode"] as? Int ?? 0
@@ -56,6 +60,7 @@ struct SelectionBarState: Equatable {
 enum SelectionBarAction {
   case close, coordinates, attach, detach, animate, pause, tangent, interval
   case analyze(UInt32, String), derivative, table, conic(String)
+  case autoMark, compassMode(Int)
   case moveBeat(Int), onlyCurrent
   case layer, color(String), dash(Int), width(Int), label(Int), rename, visibility, delete
   case edit(String), pin(String), plot(String), multi
@@ -311,6 +316,17 @@ final class SMSelectionMathBar: SMSelectionBar {
 final class SMSelectionStyleBar: SMSelectionBar {
   override func populate(_ m: SelectionBarState, changedObject: Bool) {
     add(button(m.construction ? "转正式" : "转草图", .layer))
+    if ["perpendicular","normalBisector","bisector","lineBisector","compass"].contains(m.type) {
+      let modes = ["短交弧","完整圆","隐藏痕迹"]
+      let next = (m.compassMode+1)%3
+      let control = button(modes[m.compassMode], .compassMode(next))
+      control.accessibilityHint = "切换为" + modes[next]
+      add(control)
+    }
+    if ["midpoint","perpendicular","normalBisector","footPoint","parallel","reflect","bisector",
+        "lineBisector","compass","polygon","poly3","foldPoint"].contains(m.type) {
+      add(button("记号", .autoMark, active:m.autoMark))
+    }
     let palette = UIStackView()
     for hex in MathCatalog.quickSwatches {
       let swatch = button("", .color(hex), width: 26)

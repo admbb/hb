@@ -181,7 +181,7 @@ pub fn export_tikz(
     // Geometry objects
     for i in 0..world.values.len() {
         let kind = kinds.get(i).map(String::as_str).unwrap_or("");
-        if kind == "exprScalar" || kind == "conicEccentricity" || kind == "noteText" {
+        if kind == "omit" || kind == "exprScalar" || kind == "conicEccentricity" || kind == "noteText" {
             continue;
         }
         let shape = world.value(i);

@@ -518,6 +518,25 @@ final class GeometryFormulas: UIView, UIGestureRecognizerDelegate {
       y: max(safeInsets.top, min(bounds.height - size.height - safeInsets.bottom, p.y)))
   }
 
+  func showExtremum(_ index: Int, minimum: Bool) {
+    guard let panel = panels[index] else { return }
+    panel.viewWithTag(5501)?.removeFromSuperview()
+    let badge = UILabel()
+    badge.tag = 5501
+    badge.text = minimum ? "min" : "max"
+    badge.font = .boldSystemFont(ofSize: 12)
+    badge.textColor = .white
+    badge.textAlignment = .center
+    badge.backgroundColor = minimum ? .systemTeal : .systemOrange
+    badge.layer.cornerRadius = 10
+    badge.clipsToBounds = true
+    panel.addSubview(badge)
+    badge.frame = CGRect(x: panel.bounds.width - 32, y: -6, width: 38, height: 20)
+    UIView.animate(withDuration: 0.25, delay: 0.85, options: [], animations: {
+      badge.alpha = 0
+    }, completion: { _ in badge.removeFromSuperview() })
+  }
+
   private func build(_ card: GeometryCard, _ i: Int) -> UIView {
     let root = stack(.vertical, spacing: 4)
     root.alignment = .leading

@@ -17,11 +17,17 @@ typedef struct SFBytesResult {
 } SFBytesResult;
 
 /* Main-thread sessions. Frame writes at most capacity 32-byte records. */
+/* Borrowed UTF-8 is valid only during the synchronous visitor. Do not reenter this session. */
+typedef void (*SFLabelVisitor)(void *,const uint8_t *,size_t,double,double,double,uint32_t);
+void sf_math_visit_labels(uint64_t,double,double,double,double,double,void *,SFLabelVisitor);
+int32_t sf_math_measurements(uint64_t,double *,size_t);
 double sf_math_grid_step(double zoom);
 uint32_t sf_math_abi_version(void);
 uint64_t sf_math_create(void);
 uint64_t sf_math_revision(uint64_t handle);
 void sf_math_destroy(uint64_t handle);
+/* During drag (16), use 43 with polygon slot to enable scale preview (42),
+   44 for 15 degree circle steps, or 17 for normal preview. Finish with 18/19. */
 int32_t sf_math_apply(uint64_t handle, uint64_t revision, uint32_t op, int32_t slot,
     double x, double y, double u, double v, double radius, const uint8_t *data, uint32_t length);
 SFBytesResult sf_math_save(uint64_t handle);

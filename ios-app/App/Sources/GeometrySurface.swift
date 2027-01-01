@@ -442,13 +442,7 @@ final class GeometrySurface: UIView {
   private func sendDrag(_ q: CGPoint, _ ended: Bool) {
     switch driver {
     case "graph":
-      var x = min(1, max(0, (q.x - plotLeft) / plotWidth))
-      let targets = [model.main, model.compare].flatMap { frameData.results[$0]?.critical ?? [] }
-      if let t = targets.min(by: { abs(plotX($0) - q.x) < abs(plotX($1) - q.x) }),
-        abs(plotX(t) - q.x) <= 6
-      {
-        x = min(1, max(0, (t - margin) / (1 - 2 * margin)))
-      }
+      let x = min(1, max(0, (q.x - plotLeft) / plotWidth))
       onDrag?(driver, [x, 0], ended)
     case "split": onDrag?(driver, [min(0.60, max(0.28, 1 - q.x / max(1, bounds.width))), 0], ended)
     default: onDrag?(driver, [(q.x - origin.x) / unit, (origin.y - q.y) / unit], ended)

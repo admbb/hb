@@ -1,4 +1,5 @@
 import UIKit
+import CSampiMathCore
 
 typealias BoardFields = [String: Any]
 
@@ -12,6 +13,9 @@ typealias BoardFields = [String: Any]
   private var values = [Double]()
   private var originals = [BoardFields]()
   private var visibility = "visible"
+  private var binding = MetricBinding([])
+  private var live = [Double]()
+  private var badge = 0
   private var driver: Int?
   private var parsed = [String: BoardFields]()
   private var ranges = [String: (Double, Double, Double, Double)]()
@@ -56,25 +60,12 @@ typealias BoardFields = [String: Any]
     values = []
     parsed.removeAll(keepingCapacity: true)
     driver = nil
-    for (i, n) in nodes.enumerated() {
-      let kind = n["type"] as? String ?? ""
-      if driver == nil && ["glider", "curvePoint"].contains(kind) { driver = i }
-      guard let v = n["metric"] as? Double else { continue }
-      var name = n["name"] as? String ?? ""
-      if name.isEmpty || tokens.contains(name)
-        || ["k", "a", "b", "c", "m", "n", "sin", "cos", "sqrt", "abs", "tan"].contains(name)
-        || !name.allSatisfy({ $0.isLetter || $0.isNumber })
-      {
-        name = "L\(i+1)"
-      }
-      while tokens.contains(name) { name += "_" }
-      ids.append(i)
-      tokens.append(name)
-      values.append(v)
-      let area = n["isPoly"] as? Bool == true || kind.lowercased().contains("area")
-      dims.append(
-        area ? "area" : kind == "angle" ? "angle" : kind == "slopeMark" ? "scalar" : "length")
-    }
+    binding = MetricBinding(nodes)
+    ids = binding.ids
+    tokens = binding.tokens
+    dims = binding.dims
+    values = binding.values
+    driver = binding.driver
     doc.params = GeometryDocument().params.merging(parameters) { _, v in v }
     doc.cards = cards.compactMap { row in
       guard let id = row["id"] as? String, let expr = row["expr"] as? String,
@@ -92,6 +83,10 @@ typealias BoardFields = [String: Any]
     if driver == nil { scan?.close() }
     doc.main = scan?.main ?? ""
     doc.compare = scan?.compare ?? ""
+    if let session {
+      live = binding.bind(session, expressions: doc.cards.map(\.expr), params: doc.params, snap: true)
+      badge = 0
+    }
     scan?.choices = Array(Set(tokens + doc.cards.map(\.expr))).sorted()
     refresh(fast: false)
   }
@@ -108,47 +103,7 @@ typealias BoardFields = [String: Any]
     return name + " = " + SMDisplayPreferences.number(values[i])
   }
 
-  // Superscript digits are also Unicode identifier characters. Normalize before tokenization.
-  private func source(_ text: String) -> String {
-    let normalized = text
-      .replacingOccurrences(of: "²", with: "^2")
-      .replacingOccurrences(of: "³", with: "^3")
-    let reserved: Set<String> = ["sqrt", "abs", "sin", "cos", "tan", "pi", "PI", "e"]
-    let tokenSet = Set(tokens)
-    let paramChars: Set<Character> = ["k", "a", "b", "c", "m", "n"]
-    var out = ""
-    out.reserveCapacity(normalized.count + 4)
-    let chars = Array(normalized)
-    var i = 0
-    while i < chars.count {
-      let ch = chars[i]
-      if ch.isLetter || ch == "_" {
-        let start = i
-        i += 1
-        while i < chars.count && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_" || chars[i] == "'" || chars[i] == "′" || ("₀"..."₉").contains(chars[i])) {
-          i += 1
-        }
-        let word = String(chars[start..<i])
-        if word.count >= 2,
-          let first = word.first, paramChars.contains(first),
-          !reserved.contains(word), !tokenSet.contains(word)
-        {
-          let rest = String(word.dropFirst())
-          if tokenSet.contains(rest) {
-            out.append(first)
-            out.append("*")
-            out.append(rest)
-            continue
-          }
-        }
-        out.append(word)
-      } else {
-        out.append(ch)
-        i += 1
-      }
-    }
-    return out
-  }
+  private func source(_ text: String) -> String { binding.source(text) }
 
   func metadata(_ expr: String) -> BoardFields {
     if let cached = parsed[expr] { return cached }
@@ -191,6 +146,9 @@ typealias BoardFields = [String: Any]
     if next.main != old.main { graph?(next.main) }
     doc = next
     if !end {
+      if old.params != next.params, let session {
+        live = binding.bind(session, expressions: doc.cards.map(\.expr), params: doc.params, snap: false)
+      }
       refresh(fast: true)
       return
     }
@@ -227,18 +185,17 @@ typealias BoardFields = [String: Any]
       if !fast { overlay?.render(doc, GeometryFrame(), visibility: visibility) }
       return
     }
-    if fast, let live = session?.exec(["action": "live_metrics"])?["values"] as? [Any] {
-      for (k, i) in ids.enumerated() where live.indices.contains(i) {
-        values[k] = live[i] as? Double ?? .nan
-      }
+    let sampled = fast && session.map { binding.read($0, into: &live) } == true
+    if sampled {
+      for k in values.indices { values[k] = live[2+k] }
     }
     var data = GeometryFrame()
     data.metrics = Dictionary(uniqueKeysWithValues: zip(tokens, values))
     var active = [String]()
     for expr in [scan.main, scan.compare] where !expr.isEmpty { active.append(expr) }
     for card in doc.cards where !active.contains(card.expr) { active.append(card.expr) }
-    var t: Double?
-    if let driver, !active.isEmpty, values.allSatisfy(\.isFinite) {
+    var t: Double? = sampled && live[0].isFinite ? live[0] : nil
+    if let driver, scan.open, !active.isEmpty, values.allSatisfy(\.isFinite) {
       var req = base
       req["action"] = "sweep_dyn_exprs"
       req["driverIdx"] = driver
@@ -257,9 +214,15 @@ typealias BoardFields = [String: Any]
           sweep, dimensions: active.prefix(2).map { metadata($0)["dim"] as? String ?? "" })
       }
     }
-    for card in doc.cards {
+    for (i,card) in doc.cards.enumerated() {
       let expr = card.expr
-      var result = GeometryResult(values.allSatisfy(\.isFinite) ? evaluate(expr) : [:])
+      var result = GeometryResult()
+      if sampled && !card.symbolic {
+        let value = live[2 + values.count + i]
+        result.value = value.isFinite ? value : nil
+      } else if values.allSatisfy(\.isFinite) {
+        result = GeometryResult(evaluate(expr))
+      }
       result.params = metadata(expr)["params"] as? [String] ?? []
       if let t, let value = result.value {
         let r = ranges[expr] ?? (t, t, value, value)
@@ -272,5 +235,102 @@ typealias BoardFields = [String: Any]
       data.results[expr] = result
     }
     overlay?.render(doc, data, visibility: visibility)
+    let next = sampled ? Int(live[1]) : 0
+    if next != 0 && next != badge {
+      if SMDisplayPreferences.haptics() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+      overlay?.showExtremum(abs(next)-1, minimum: next < 0)
+    }
+    badge = next
   }
+}
+
+struct MetricBinding {
+  var ids = [Int]()
+  var tokens = [String]()
+  var dims = [String]()
+  var values = [Double]()
+  var driver: Int?
+
+  init(_ nodes: [BoardFields]) {
+    for (i, n) in nodes.enumerated() {
+      let kind = n["type"] as? String ?? ""
+      if driver == nil && ["glider", "curvePoint"].contains(kind) { driver = i }
+      guard let v = n["metric"] as? Double else { continue }
+      var name = n["name"] as? String ?? ""
+      if name.isEmpty || tokens.contains(name)
+        || ["k", "a", "b", "c", "m", "n", "sin", "cos", "sqrt", "abs", "tan"].contains(name)
+        || !name.allSatisfy({ $0.isLetter || $0.isNumber })
+      {
+        name = "L\(i+1)"
+      }
+      while tokens.contains(name) { name += "_" }
+      ids.append(i)
+      tokens.append(name)
+      values.append(v)
+      let area = n["isPoly"] as? Bool == true || kind.lowercased().contains("area")
+      dims.append(
+        area ? "area" : ["angle","lineAngle"].contains(kind) ? "angle" : kind == "slopeMark" ? "scalar" : "length")
+    }
+  }
+
+  func bind(_ session: MathSession, expressions: [String], params: [String:Double], snap: Bool) -> [Double] {
+    let keys = params.keys.sorted()
+    let payload: BoardFields = [
+      "action":"bind_measurements", "tokenNamesCsv":tokens.joined(separator:","),
+      "tokenNodeIds":ids, "driverIdx":snap ? (driver ?? -1) : -1,
+      "expressions":expressions.map(source), "paramNamesCsv":keys.joined(separator:","),
+      "paramVals":keys.map { params[$0] ?? 1 }
+    ]
+    session.exec(payload)
+    return Array(repeating: .nan, count: 2 + ids.count + expressions.count)
+  }
+
+  func read(_ session: MathSession, into buffer: inout [Double]) -> Bool {
+    buffer.withUnsafeMutableBufferPointer {
+      sf_math_measurements(session.id, $0.baseAddress, $0.count) == 1
+    }
+  }
+
+  // Superscript digits are also Unicode identifier characters. Normalize before tokenization.
+  func source(_ text: String) -> String {
+    let normalized = text
+      .replacingOccurrences(of: "²", with: "^2")
+      .replacingOccurrences(of: "³", with: "^3")
+    let reserved: Set<String> = ["sqrt", "abs", "sin", "cos", "tan", "pi", "PI", "e"]
+    let tokenSet = Set(tokens)
+    let paramChars: Set<Character> = ["k", "a", "b", "c", "m", "n"]
+    var out = ""
+    out.reserveCapacity(normalized.count + 4)
+    let chars = Array(normalized)
+    var i = 0
+    while i < chars.count {
+      let ch = chars[i]
+      if ch.isLetter || ch == "_" {
+        let start = i
+        i += 1
+        while i < chars.count && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_" || chars[i] == "'" || chars[i] == "′" || ("₀"..."₉").contains(chars[i])) {
+          i += 1
+        }
+        let word = String(chars[start..<i])
+        if word.count >= 2,
+          let first = word.first, paramChars.contains(first),
+          !reserved.contains(word), !tokenSet.contains(word)
+        {
+          let rest = String(word.dropFirst())
+          if tokenSet.contains(rest) {
+            out.append(first)
+            out.append("*")
+            out.append(rest)
+            continue
+          }
+        }
+        out.append(word)
+      } else {
+        out.append(ch)
+        i += 1
+      }
+    }
+    return out
+  }
+
 }

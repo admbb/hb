@@ -685,6 +685,45 @@ impl World {
                     NONE
                 }
             }
+            "commonTangent" => {
+                let (Circle(o,r),Circle(q,s))=(self.value(a),self.value(b)) else {return NONE};
+                let d=q-o;
+                let c=(r-z*s)/d.len();
+                if c.abs()>1.+1e-10 || d.len()<1e-10 {return DEGENERATE}
+                let n=d.unit()*c+d.unit().normal()*(val(3)*(1.-c*c).max(0.).sqrt());
+                let p=o+n*r;
+                line(p,p+n.normal(),false)
+            }
+            "lineAngle" | "lineBisector" => {
+                let (Line(o,d,_),Line(q,e,_))=(self.value(a),self.value(b)) else {return NONE};
+                let l=d.unit();
+                let h=e.unit()*if d.dot(e)<0. {-1.} else {1.};
+                let cross=l.normal().dot(h);
+                if cross.abs()<1e-10 {
+                    if k=="lineAngle" {metric=0.;point(o)} else {return DEGENERATE}
+                } else {
+                    let c=o+l*((q-o).normal().dot(h)/cross);
+                    if k=="lineAngle" {
+                        metric=cross.abs().atan2(l.dot(h)).to_degrees();
+                        point(c)
+                    } else { line(c,c+l+h,false) }
+                }
+            }
+            "foldPoint" | "footPoint" => {
+                let Line(c,d,_)=self.value(b) else {return NONE};
+                let h=c+d*((u-c).dot(d)/d.dot(d));
+                let r=u-h;
+                if r.len()<1e-12 || z==0. && k=="foldPoint" {point(u)}
+                else if k=="footPoint" {point(h)}
+                else if z==180. {point(h*2.-u)}
+                else {
+                    let theta=z.to_radians();
+                    let lift=r.len()*theta.sin();
+                    let scale=1./(1.-lift/(40.+4.*r.len()));
+                    // Oblique view keeps a vertical crease legible at 90 degrees.
+                    point(h+(r*theta.cos()+(P(0.,0.16)+r.unit()*0.09)*lift)*scale)
+                }
+            }
             "reflect" => {
                 if let Line(c, d, _) = self.value(b) {
                     point((c + d * ((u - c).dot(d) / d.dot(d))) * 2. - u)

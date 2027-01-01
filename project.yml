@@ -47,6 +47,8 @@ targets:
       - framework: ios-app/Libs/SampiMathCore.xcframework
         embed: false
       - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: AVFoundation.framework
       - sdk: UIKit.framework
       - sdk: UniformTypeIdentifiers.framework
     scheme:

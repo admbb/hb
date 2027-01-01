@@ -89,6 +89,13 @@ import UniformTypeIdentifiers
   final class NativeMathBoard: UIViewController, UITextFieldDelegate, UIGestureRecognizerDelegate,
     UITableViewDelegate, UITableViewDataSource, UIDocumentPickerDelegate, UIPencilInteractionDelegate
   {
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+      if gestureRecognizer is UIPinchGestureRecognizer || gestureRecognizer is UIPanGestureRecognizer {
+        return pencilPress == nil
+      }
+      return true
+    }
+
     func gestureRecognizer(
       _ gestureRecognizer: UIGestureRecognizer,
       shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
@@ -237,7 +244,7 @@ import UniformTypeIdentifiers
     }
 
     // MARK: - Core State
-    private let plot = PlotSurface()
+    private let plot = PlotSurface(frame: .zero, device: nil)
     private var session: MathSession { plot.session }
     private let storage = DispatchQueue(label: "dev.sampimath.files")
     private var url: URL {
@@ -257,14 +264,19 @@ import UniformTypeIdentifiers
     private var sliding = false
     private var driver = 0
     private var orbiting = false
-    private var clock: CADisplayLink?
+    private var clock: CADisplayLink? { didSet { plot.animate(.track, active: clock != nil) } }
     private var started: CFTimeInterval?
 
     private var selectedTool = "move"
-    private var picks: [[String: Any]] = []
+    private var cachedAnchor: CGPoint?
+    private var picks: [[String: Any]] = [] { didSet { cachedAnchor = nil } }
     private var penPoints: [[Double]] = []
     private var attachingNode: Int?
     private var showExtraTools = false
+    private var pencilPick: BoardFields?
+    private let constructionPalette = ConstructionPalette()
+    private var autoMark = true
+    private var compassMode = 0
     private var selectedKey: String?
     private var slot: Int32 = -1
 
@@ -275,6 +287,16 @@ import UniformTypeIdentifiers
     private var snapGrid = false
     private var autoSnapEnabled = true
     private var draggingFreePoint = false
+    private var canScalePolygon = false
+    private var circleDriver = false
+    private var pencilPress: PlotPress?
+    private var pendingThumb: CGPoint?
+    private var fingerDrawing = false
+    private var thumbConsumed = false
+    private var thumbDown = false
+    private var pencilHoverLocation: CGPoint?
+    private let shiftBadge = UILabel()
+    private var shiftHeld: Bool { thumbDown && pencilPress != nil }
     private var angleDeg = false
     private var canUndo = false
     private var canRedo = false
@@ -311,7 +333,7 @@ import UniformTypeIdentifiers
     private var split: CGFloat = 0.62
     private var peek: String?
     private var lastBeat: String?
-    private var revealLink: CADisplayLink?
+    private var revealLink: CADisplayLink? { didSet { plot.animate(.reveal, active: revealLink != nil) } }
     private var revealStart = 0.0
     private var presentingBeat: Bool { directorEnabled && directorMode == "present" }
     private var hud = BoardHUD()
@@ -774,21 +796,51 @@ import UniformTypeIdentifiers
       applyThemeColors()
       plot.failure = { [weak self] in self?.setHint($0) }
       do { try plot.configure() } catch { setHint(error.localizedDescription) }
-      let touch = PlotPress(target: self, action: #selector(interact))
-      touch.minimumPressDuration = 0
-      touch.allowableMovement = 10000
-      touch.delegate = self
+      plot.isMultipleTouchEnabled = true
+      let fingers = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+      for type in [UITouch.TouchType.pencil, .direct, .indirectPointer] {
+        let press = PlotPress(target: self, action: #selector(routePress(_:)))
+        press.allowedTouchTypes = [NSNumber(value: type.rawValue)]
+        press.minimumPressDuration = 0
+        press.allowableMovement = 10000
+        press.delegate = self
+        plot.addGestureRecognizer(press)
+      }
       let pan = UIPanGestureRecognizer(target: self, action: #selector(pan))
       pan.minimumNumberOfTouches = 2
-      plot.isMultipleTouchEnabled = true
-      plot.addGestureRecognizer(touch)
+      pan.allowedTouchTypes = fingers
       plot.addGestureRecognizer(pan)
-      plot.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch)))
-      plot.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover)))
-      let twoFingerHide = UITapGestureRecognizer(target: self, action: #selector(toggleAllOverlays))
-      twoFingerHide.numberOfTouchesRequired = 2
-      twoFingerHide.cancelsTouchesInView = false
-      plot.addGestureRecognizer(twoFingerHide)
+      pan.delegate = self
+      let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinch))
+      pinch.delegate = self
+      pinch.allowedTouchTypes = fingers
+      plot.addGestureRecognizer(pinch)
+      shiftBadge.isUserInteractionEnabled = false
+      shiftBadge.backgroundColor = .systemBlue
+      shiftBadge.textColor = .white
+      shiftBadge.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+      shiftBadge.textAlignment = .center
+      shiftBadge.layer.cornerRadius = 14
+      shiftBadge.clipsToBounds = true
+      shiftBadge.isHidden = true
+      stage.micro.addSubview(shiftBadge)
+      let pointer = UIHoverGestureRecognizer(target: self, action: #selector(hover))
+      pointer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+      plot.addGestureRecognizer(pointer)
+      let pencil = UIHoverGestureRecognizer(target: self, action: #selector(pencilHover(_:)))
+      pencil.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+      plot.addGestureRecognizer(pencil)
+      constructionPalette.preview = { [weak self] in self?.previewConstruction($0, $1) }
+      let threeFingerTap = UITapGestureRecognizer(target: self, action: #selector(multiTap(_:)))
+      threeFingerTap.numberOfTouchesRequired = 3
+      threeFingerTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+      plot.addGestureRecognizer(threeFingerTap)
+      let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(multiTap(_:)))
+      twoFingerTap.allowedTouchTypes = threeFingerTap.allowedTouchTypes
+      twoFingerTap.numberOfTouchesRequired = 2
+      twoFingerTap.cancelsTouchesInView = false
+      plot.addGestureRecognizer(twoFingerTap)
+      twoFingerTap.require(toFail: threeFingerTap)
       let blankTap = UITapGestureRecognizer(target: self, action: #selector(doubleTapBlank(_:)))
       blankTap.numberOfTapsRequired = 2
       blankTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -806,6 +858,7 @@ import UniformTypeIdentifiers
 
     override func viewWillDisappear(_ animated: Bool) {
       super.viewWillDisappear(animated)
+      stopReveal()
 
       invalidateExport()
       resetDraft()
@@ -883,6 +936,7 @@ import UniformTypeIdentifiers
       plot.isAccessibilityElement = true
       plot.accessibilityIdentifier = "plot"
       plot.accessibilityLabel = "数学画板"
+      constructionPalette.playing = { [weak self] active in self?.plot.animate(.fold, active: active) }
       plot.onRenderSync = { [weak self] in
         guard let self else { return }
         if self.plot.dragging || self.orbiting || self.sliding { self.hud.refresh(fast:true) }
@@ -1101,13 +1155,13 @@ import UniformTypeIdentifiers
         self, selector: #selector(refreshBrandLogo), name: .smAppIconDidChange, object: nil)
       refreshBrandLogo()
       brandLogoBtn.titleLabel?.numberOfLines = 1
-      brandLogoBtn.setTitle(" SampiMath ▾", for: .normal)
+      brandLogoBtn.setTitle(" ▾", for: .normal)
       brandLogoBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
       brandLogoBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
       brandLogoBtn.layer.cornerRadius = 18
       brandLogoBtn.layer.cornerCurve = .continuous
       brandLogoBtn.heightAnchor.constraint(equalToConstant: 36).isActive = true
-      brandLogoBtn.accessibilityLabel = "SampiMath"
+      brandLogoBtn.accessibilityLabel = "主菜单"
       brandLogoBtn.addTarget(self, action: #selector(openBrandPanel), for: .touchUpInside)
       topLeft.addArrangedSubview(brandLogoBtn)
 
@@ -2181,8 +2235,23 @@ import UniformTypeIdentifiers
     }
 
     // MARK: - Tool Selection & Construction Flow
+    @objc private func multiTap(_ gesture: UITapGestureRecognizer) {
+      guard pencilPress == nil else { return }
+      let key = gesture.numberOfTouchesRequired == 2 ? SMDisplayPreferences.twoTap : SMDisplayPreferences.threeTap
+      switch SMDisplayPreferences.shortcut(key) {
+      case 1: plot.preview = nil; chooseTool("move")
+      case 2: toggleAllOverlays()
+      case 3: undoEdit()
+      case 4: redoEdit()
+      default: break
+      }
+    }
+
     private func chooseTool(_ id: String) {
+      plot.assist.clear()
+      pencilPick = nil
       pause()
+      constructionPalette.dismiss()
       if id != "noteText" {
         view.endEditing(true)
       }
@@ -2242,7 +2311,11 @@ import UniformTypeIdentifiers
         penPoints.removeAll()
         updateMenu()
         plot.refresh()
-        setHint("已完成\(MathCatalog.toolByID[selectedTool]?.title ?? "") · 可撤销")
+        if selectedTool == "fold" {
+          showNewFold(at: plot.convert(dragStartScreen, to: stage.micro))
+        } else {
+          setHint("已完成\(MathCatalog.toolByID[selectedTool]?.title ?? "") · 可撤销")
+        }
       } else {
         picks.removeAll()
         penPoints.removeAll()
@@ -2252,7 +2325,7 @@ import UniformTypeIdentifiers
       }
     }
 
-    private func pushDraft(cursor: CGPoint?) {
+    private func pushDraft(cursor: CGPoint?, stroke: [[Double]]? = nil) {
       if picks.isEmpty && penPoints.isEmpty {
         _ = exec(["action": "clear_draft"])
         return
@@ -2261,7 +2334,7 @@ import UniformTypeIdentifiers
         "action": "draft",
         "tool": selectedTool,
         "picks": picks,
-        "stroke": penPoints,
+        "stroke": stroke ?? penPoints,
       ]
       if let cursor { payload["cursor"] = [cursor.x, cursor.y] }
       _ = exec(payload)
@@ -2426,7 +2499,7 @@ import UniformTypeIdentifiers
       let target = ClockTarget()
       target.owner = self
       let link = CADisplayLink(target: target, selector: #selector(ClockTarget.step))
-      link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+      link.preferredFramesPerSecond = view.window?.screen.maximumFramesPerSecond ?? 60
       clock = link
       started = nil
       for item in parameterBar.arrangedSubviews where item !== playback {
@@ -2815,6 +2888,8 @@ import UniformTypeIdentifiers
       for (index, item) in (curvesState + nodesState).enumerated() {
         algebraSections[item["layer"] as? String == "construction" ? 1 : 0].append(index)
       }
+      autoMark = st["autoMark"] as? Bool ?? true
+      compassMode = st["compassMode"] as? Int ?? 0
       showGrid = st["grid"] as? Bool ?? true
       showAxes = st["axes"] as? Bool ?? true
       snapGrid = st["snapGrid"] as? Bool ?? false
@@ -3423,6 +3498,9 @@ import UniformTypeIdentifiers
     }
 
     @objc private func resetDraft() {
+      plot.assist.clear()
+      pencilPick = nil
+      constructionPalette.dismiss()
       pause()
       cancelSlide()
       _ = plot.finishDrag(nil)
@@ -3436,8 +3514,8 @@ import UniformTypeIdentifiers
       plot.refresh()
     }
 
-    @objc private func undoEdit() { pause(); changed(session.apply(8)) }
-    @objc private func redoEdit() { pause(); changed(session.apply(9)) }
+    @objc private func undoEdit() { constructionPalette.dismiss(); pause(); changed(session.apply(8)) }
+    @objc private func redoEdit() { constructionPalette.dismiss(); pause(); changed(session.apply(9)) }
 
     private func fitAll() {
       resetDraft()
@@ -3794,7 +3872,7 @@ import UniformTypeIdentifiers
     }
 
     private func exportTikz() {
-      guard let res = exec(["action": "export_tikz", "view": plot.viewBox()]),
+      guard let res = exec(["action": "export_tikz", "zoom": plot.zoom, "view": plot.viewBox()]),
         let tikz = res["tikz"] as? String
       else { return }
       let url = FileManager.default.temporaryDirectory.appendingPathComponent("SampiMath.tex")
@@ -3834,6 +3912,72 @@ import UniformTypeIdentifiers
     }
 
     // MARK: - Gestures (all 51 tools + hover + drag + select + attach + pen + pan/pinch)
+    private func previewConstruction(_ tool: String?, _ indices: [Int]) {
+      var paths: [[Double]] = []
+      if let tool {
+        let pair: [BoardFields] = indices.map { ["kind": "node", "index": $0] }
+        let result = session.exec(["action": "preview_tool", "tool": tool,
+          "picks": pair, "view": plot.viewBox(), "radius": 9 / plot.zoom])
+        paths = result?["paths"] as? [[Double]] ?? []
+        if tool == "reflect", let id = indices.first, nodesState.indices.contains(id),
+          let x = nodesState[id]["x"] as? Double, let y = nodesState[id]["y"] as? Double,
+          let q = paths.first, q.count == 3 {
+          paths.append([1,x,y,q[1],q[2]])
+        }
+      }
+      plot.assist.preview(paths, plot: plot)
+    }
+
+    private func probePencil(_ p: CGPoint) -> BoardFields {
+      var mode = "density"
+      if selectedTool == "point" { mode = "point" }
+      else if selectedTool == "intersection" && picks.isEmpty { mode = "intersection" }
+      else if ["move","select"].contains(selectedTool) { mode = "existing" }
+      else if let def = MathCatalog.toolByID[selectedTool],
+        def.isMulti || def.pattern.dropFirst(picks.count).first == "p" { mode = "point" }
+      var request: BoardFields = ["action":"hover","x":p.x,"y":p.y,
+        "radius":14/plot.zoom,"mode":mode]
+      if let last = picks.last {
+        request["source"] = last["index"]
+        request["sx"] = last["x"]
+        request["sy"] = last["y"]
+      } else if let key = selectedKey, let item = nodesState.first(where: { $0["id"] as? String == key }),
+        item["isPoint"] as? Bool == true {
+        request["source"] = item["index"]
+      }
+      var result = session.exec(request) ?? [:]
+      if mode == "density" { result["target"] = nil }
+      return result
+    }
+
+    @objc private func pencilHover(_ g: UIHoverGestureRecognizer) {
+      guard pencilPress == nil else { return }
+      guard (g.state == .began || g.state == .changed), !plot.dragging,
+        !presentingBeat, editor.isHidden else {
+        pencilHoverLocation = nil
+        shiftBadge.isHidden = true
+        plot.assist.clear(keepPick: g.state == .ended || g.state == .cancelled)
+        plot.preview = nil
+        if !picks.isEmpty { pushDraft(cursor: nil) }
+        readingPill.isHidden = true
+        plot.refresh()
+        return
+      }
+      let loc = g.location(in: plot)
+      let p = plot.world(loc)
+      pencilHoverLocation = loc
+      if updateHoverLock(loc) { return }
+      let result = probePencil(p)
+      plot.assist.track(loc, result: result, plot: plot)
+      let target = result["target"] as? BoardFields
+      if target == nil { showReading(g,point:p) } else { readingPill.isHidden = true }
+      let q = CGPoint(x:target?["x"] as? Double ?? p.x, y:target?["y"] as? Double ?? p.y)
+      plot.radius = 9
+      plot.preview = target == nil ? p : nil
+      if !picks.isEmpty { pushDraft(cursor:q) }
+      plot.refresh()
+    }
+
     @objc private func hover(_ g: UIHoverGestureRecognizer) {
       plot.radius = 9
       let p = plot.world(g.location(in: plot))
@@ -3845,22 +3989,179 @@ import UniformTypeIdentifiers
       plot.refresh()
     }
 
-    @objc private func interact(_ g: UILongPressGestureRecognizer) {
+    // A stationary blank finger may precede the Pencil. Defer its tap until lift
+    // so it never inserts a stray vertex or cancels the Pencil's transaction.
+    @objc private func routePress(_ g: PlotPress) {
+      let loc = g.location(in: plot)
+      let ended = g.state == .ended || g.state == .cancelled || g.state == .failed
+      if g.pencil {
+        guard !fingerDrawing else { return }
+        if g.state == .began {
+          pencilPress = g
+          pencilHoverLocation = nil
+          thumbConsumed = pendingThumb != nil
+          thumbDown = thumbConsumed
+        }
+        guard pencilPress === g else { return }
+        interact(g, phase: g.state, loc: loc)
+        if ended {
+          pencilPress = nil
+          thumbDown = false
+          shiftBadge.isHidden = true
+          plot.assist.clear()
+        }
+        return
+      }
+      if g.state == .began {
+        let direct = g.allowedTouchTypes.first?.intValue == UITouch.TouchType.direct.rawValue
+        let candidate = direct && editor.isHidden && !presentingBeat && attachingNode == nil
+          && (loc.x <= 44 || hitTest(filter: "any", at: plot.world(loc), radius: 12 / plot.zoom) == nil)
+        if candidate || pencilPress != nil {
+          pendingThumb = candidate ? loc : nil
+          thumbConsumed = pencilPress != nil
+          if candidate, let pen = pencilPress {
+            thumbDown = true
+            interact(pen, phase: .changed, loc: pen.location(in: plot))
+          } else if candidate, let tip = pencilHoverLocation { updateHoverLock(tip) }
+          return
+        }
+        fingerDrawing = true
+      }
+      defer {
+        if ended {
+          fingerDrawing = false
+          pendingThumb = nil
+          thumbConsumed = false
+          thumbDown = false
+        }
+      }
+      if ended && pendingThumb != nil && pencilHoverLocation != nil {
+        shiftBadge.isHidden = true
+        plot.assist.clear()
+        plot.preview = pencilHoverLocation.map { plot.world($0) }
+        if !picks.isEmpty { pushDraft(cursor: plot.preview) }
+        plot.refresh()
+        return
+      }
+      if thumbConsumed {
+        if ended && thumbDown {
+          thumbDown = false
+          shiftBadge.isHidden = true
+          plot.assist.clear()
+          if let pen = pencilPress { interact(pen, phase: .changed, loc: pen.location(in: plot)) }
+        }
+        return
+      }
+      if let start = pendingThumb {
+        if ended { shiftBadge.isHidden = true }
+        if g.state == .cancelled || g.state == .failed { return }
+        if g.state == .changed && (pencilHoverLocation != nil || hypot(loc.x-start.x,loc.y-start.y) < 7) { return }
+        pendingThumb = nil
+        fingerDrawing = true
+        interact(g, phase: .began, loc: start)
+      }
+      if fingerDrawing { interact(g, phase: g.state, loc: loc) }
+    }
+
+    private func showShift(_ text: String, at loc: CGPoint) {
+      shiftBadge.text = "⇧  " + text
+      let width = ceil(shiftBadge.intrinsicContentSize.width) + 24
+      let pt = plot.convert(loc, to: stage.micro)
+      shiftBadge.frame = CGRect(x: max(6, min(stage.micro.bounds.width-width-6, pt.x-width/2)),
+        y: pt.y > 78 ? pt.y-68 : pt.y+38, width: width, height: 28)
+      stage.micro.bringSubviewToFront(shiftBadge)
+      shiftBadge.isHidden = false
+    }
+
+    private func lastAnchor() -> CGPoint? {
+      if let cachedAnchor { return cachedAnchor }
+      guard var pick = picks.last else { return nil }
+      if pick["kind"] as? String == "world" {
+        pick["action"] = "anchor"
+        pick["radius"] = plot.radius / plot.zoom
+        pick = session.exec(pick) ?? pick
+      }
+      if let idx = pick["index"] as? Int, nodesState.indices.contains(idx) { pick = nodesState[idx] }
+      guard let x = pick["x"] as? Double, let y = pick["y"] as? Double else { return nil }
+      cachedAnchor = CGPoint(x:x,y:y)
+      return cachedAnchor
+    }
+
+    private func lockPoint(_ p: CGPoint, at loc: CGPoint) -> CGPoint? {
+      guard attachingNode == nil, !presentingBeat else { return nil }
+      if plot.dragging {
+        if circleDriver { showShift("圆周 15°", at:loc); return p }
+        guard draggingFreePoint else { return nil }
+        if canScalePolygon { showShift("等比缩放", at: loc); return p }
+      } else if selectedTool == "pen" {
+        guard let start = penPoints.first else { return nil }
+        return anglePoint(p, from: CGPoint(x:start[0],y:start[1]), at:loc)
+      } else {
+        guard selectedTool == "point" || ["segment","ray","line","arrow","polygon","many","chain"].contains(selectedTool)
+          else { return nil }
+        if let origin = lastAnchor() { return anglePoint(p, from:origin, at:loc) }
+      }
+      let q = CGPoint(x:p.x.rounded(),y:p.y.rounded())
+      showShift(String(format:"整数 (%.0f, %.0f)", Double(q.x), Double(q.y)), at:loc)
+      return q
+    }
+
+    private func anglePoint(_ p: CGPoint, from a: CGPoint, at loc: CGPoint) -> CGPoint {
+      let dx = p.x-a.x, dy = p.y-a.y
+      let step = CGFloat.pi/12
+      let n = (atan2(dy,dx)/step).rounded()
+      let length = hypot(dx,dy)
+      showShift("\((Int(n)*15+360)%360)°", at:loc)
+      return CGPoint(x:a.x+length*cos(n*step), y:a.y+length*sin(n*step))
+    }
+
+    @discardableResult private func updateHoverLock(_ loc: CGPoint) -> Bool {
+      guard pendingThumb != nil, let q = lockPoint(plot.world(loc), at:loc) else { return false }
+      plot.assist.clear()
+      readingPill.isHidden = true
+      plot.preview = nil
+      plot.assist.markLockedPoint(q, plot:plot)
+      if !picks.isEmpty { pushDraft(cursor:q) }
+      plot.refresh()
+      return true
+    }
+
+    private func interact(_ g: PlotPress, phase: UIGestureRecognizer.State, loc: CGPoint) {
       guard !overlaysHidden || presentingBeat || ["move", "select"].contains(selectedTool) else { return }
       pause()
-      if ignoringPress && g.state != .began {
-        if g.state != .changed { ignoringPress = false }
+      if ignoringPress && phase != .began {
+        if phase != .changed { ignoringPress = false }
         return
       }
       ignoringPress = false
-      let loc = g.location(in: plot)
-      let p = plot.world(loc)
+      if phase == .began {
+        pencilPick = g.pencil ? plot.assist.take(loc, revision: session.revision) : nil
+        plot.assist.clear()
+      } else if hypot(loc.x-dragStartScreen.x,loc.y-dragStartScreen.y) > 10 {
+        pencilPick = nil
+      }
+      defer { if phase == .ended || phase == .cancelled { pencilPick = nil } }
+      var p = plot.world(loc)
+      let locked = shiftHeld && phase != .cancelled && !(phase == .began && selectedTool == "point")
+        ? lockPoint(p, at:loc) : nil
+      if let locked {
+        p = locked
+        pencilPick = ["kind":"exact","x":Double(p.x),"y":Double(p.y)]
+      } else if pencilPick?["kind"] as? String == "exact" || shiftHeld {
+        pencilPick = nil
+      }
+      let mode: PlotSurface.DragMode = locked == nil ? .normal :
+        (canScalePolygon ? .scale : circleDriver ? .circleStep : .normal)
+      if let x = pencilPick?["x"] as? Double, let y = pencilPick?["y"] as? Double {
+        p = CGPoint(x:x,y:y)
+      }
       let radius = plot.radius / plot.zoom
 
-      switch g.state {
+      switch phase {
       case .began:
+        constructionPalette.dismiss()
         stopReveal()
-        if (g as? PlotPress)?.shift == true { addingMetric = true }
+        if g.shift { addingMetric = true }
         readingPill.isHidden = true
         if !editor.isHidden {
           if let k = hitTest(filter:"any",at:p,radius:radius)?["key"] as? String,
@@ -3869,7 +4170,7 @@ import UniformTypeIdentifiers
           ignoringPress = true
           return
         }
-        if presentingBeat && (g as? PlotPress)?.pencil != true && (loc.x < 48 || loc.x > plot.bounds.width - 48) {
+        if presentingBeat && !g.pencil && (loc.x < 48 || loc.x > plot.bounds.width - 48) {
           ignoringPress = true
           step(loc.x < 48 ? -1 : 1)
           return
@@ -3877,48 +4178,61 @@ import UniformTypeIdentifiers
         dragStartScreen = loc
         dragMoved = false
         draggingFreePoint = false
-        plot.radius = (g as? PlotPress)?.pencil == true ? 9 : 16
+        canScalePolygon = false
+        circleDriver = false
+        plot.radius = g.pencil ? 9 : 16
         if presentingBeat {
           plot.dragging = session.apply(16,p,radius:plot.radius/plot.zoom)
         } else if selectedTool == "pen" {
           penPoints = [[p.x, p.y]]
           pushDraft(cursor: nil)
+        } else if selectedTool == "point" && pencilPick != nil {
+          plot.preview = nil
         } else if ["move", "select", "point"].contains(selectedTool) && attachingNode == nil {
           plot.preview = nil
           if let hit = hitTest(filter: "p", at: p, radius: plot.radius / plot.zoom),
             let idx = (hit["index"] as? NSNumber)?.intValue,
-            nodesState.indices.contains(idx),
-            (nodesState[idx]["type"] as? String) == "point"
-          {
-            draggingFreePoint = true
+            nodesState.indices.contains(idx) {
+            draggingFreePoint = nodesState[idx]["type"] as? String == "point"
+            circleDriver = nodesState[idx]["isDriver"] as? Bool == true
           }
           plot.dragging = session.apply(16, p, radius: plot.radius / plot.zoom)
+          if g.pencil && plot.dragging && draggingFreePoint, let key = selectedKey,
+            let shape = nodesState.first(where: { $0["id"] as? String == key }),
+            shape["isPoly"] as? Bool == true, let id = shape["index"] as? Int {
+            canScalePolygon = session.apply(43, slot:Int32(id))
+          }
+          if shiftHeld && !plot.dragging && selectedTool == "point" {
+            interact(g, phase:.changed, loc:loc)
+          }
         } else {
-          let previewPt = snapPreviewPoint(p)
-          plot.preview = previewPt
+          let previewPt = locked ?? snapPreviewPoint(p)
+          plot.preview = locked == nil ? previewPt : nil
+          if locked != nil { plot.assist.markLockedPoint(p, plot:plot) }
           if !picks.isEmpty { pushDraft(cursor: previewPt) }
         }
 
       case .changed:
         if hypot(loc.x - dragStartScreen.x, loc.y - dragStartScreen.y) > 3 { dragMoved = true }
         if selectedTool == "pen" {
-          if let last = penPoints.last,
-            hypot((last[0] - p.x) * plot.zoom, (last[1] - p.y) * plot.zoom) >= 2.5,
-            penPoints.count < 600
-          {
-            penPoints.append([p.x, p.y])
-            pushDraft(cursor: nil)
-            plot.refresh()
+          let raw = plot.world(loc)
+          if let last = penPoints.last, penPoints.count < 600,
+            hypot(last[0]-raw.x,last[1]-raw.y) * plot.zoom >= 2.5 {
+            penPoints.append([raw.x,raw.y])
           }
+          let straight = shiftHeld && dragMoved ? penPoints.first.map { [$0,[Double(p.x),Double(p.y)]] } : nil
+          pushDraft(cursor:nil, stroke:straight)
+          plot.refresh()
         } else if plot.dragging {
           if dragMoved {
-            let dragPt = draggingFreePoint ? snapToGridIfNeeded(p, checkExisting: false) : p
-            plot.previewDrag(to: dragPt)
+            let dragPt = locked ?? (draggingFreePoint ? snapToGridIfNeeded(p, checkExisting: false) : p)
+            plot.previewDrag(to: dragPt, mode: mode)
             restoreBeatPill.isHidden = !presentingBeat
           }
         } else if selectedTool != "move" {
-          let previewPt = snapPreviewPoint(p)
-          plot.preview = previewPt
+          let previewPt = locked ?? snapPreviewPoint(p)
+          plot.preview = locked == nil ? previewPt : nil
+          if locked != nil { plot.assist.markLockedPoint(p, plot:plot) }
           if !picks.isEmpty { pushDraft(cursor: previewPt) }
           plot.refresh()
         }
@@ -3943,6 +4257,7 @@ import UniformTypeIdentifiers
           return
         }
         if selectedTool == "pen" {
+          if shiftHeld, let start = penPoints.first, dragMoved { penPoints = [start,[p.x,p.y]] }
           if penPoints.count >= 2 {
             commitTool(picks: [])
           } else {
@@ -3953,10 +4268,10 @@ import UniformTypeIdentifiers
           return
         }
         if plot.dragging {
-          let endPt = (dragMoved && draggingFreePoint) ? snapToGridIfNeeded(p, checkExisting: false) : p
+          let endPt = locked ?? ((dragMoved && draggingFreePoint) ? snapToGridIfNeeded(p, checkExisting: false) : p)
           draggingFreePoint = false
           lastSnappedGrid = nil
-          let moved = plot.finishDrag(dragMoved ? endPt : nil)
+          let moved = plot.finishDrag(dragMoved ? endPt : nil, mode: mode)
           plot.refresh()
           if dragMoved {
             setHint(moved ? "已移动 · 可撤销" : "移动失败，已还原")
@@ -3981,6 +4296,11 @@ import UniformTypeIdentifiers
           return
         }
         if selectedTool == "point" {
+          if let pick = pencilPick {
+            if pick["kind"] as? String == "node" { selectObject(at:p,radius:radius) }
+            else { commitTool(picks:[pick]) }
+            return
+          }
           let pt = snapToGridIfNeeded(p, checkExisting: true)
           commitTool(picks: [["kind": "world", "x": pt.x, "y": pt.y]])
           return
@@ -4004,6 +4324,10 @@ import UniformTypeIdentifiers
         }
         if selectedTool == "intersection" {
           if picks.isEmpty {
+            if let pick = pencilPick, pick["kind"] as? String == "intersection" {
+              commitTool(picks:[pick])
+              return
+            }
             // Try direct single-tap crossing snap first
             if let res = session.exec([
               "action": "tool", "tool": "intersection",
@@ -4041,7 +4365,8 @@ import UniformTypeIdentifiers
             return
           }
           let ptPick: [String: Any]
-          if let hit = hitTest(filter: "p", at: p, radius: radius) {
+          if let pick = pencilPick { ptPick = pick }
+          else if let hit = hitTest(filter: "p", at: p, radius: radius) {
             ptPick = hit
           } else {
             let pt = snapToGridIfNeeded(p, checkExisting: false)
@@ -4058,7 +4383,8 @@ import UniformTypeIdentifiers
         let expected = String(pat[picks.count])
         let chosen: [String: Any]?
         if expected == "p" {
-          if let hit = hitTest(filter: "p", at: p, radius: radius) {
+          if let pick = pencilPick { chosen = pick }
+          else if let hit = hitTest(filter: "p", at: p, radius: radius) {
             chosen = hit
           } else {
             let pt = snapToGridIfNeeded(p, checkExisting: false)
@@ -4068,7 +4394,7 @@ import UniformTypeIdentifiers
           chosen = hitTest(filter: expected, at: p, radius: radius)
         }
         guard let pick = chosen else {
-          let labelMap = ["l": "直线或线段", "c": "圆或圆锥曲线", "v": "向量", "m": "圆或多边形", "s": "图形"]
+          let labelMap = ["g": "多边形内部", "l": "直线或线段", "c": "圆或圆锥曲线", "v": "向量", "m": "圆或多边形", "s": "图形"]
           setHint("请点选\(labelMap[expected] ?? "有效对象")")
           plot.refresh()
           return
@@ -4078,7 +4404,7 @@ import UniformTypeIdentifiers
           commitTool(picks: picks)
         } else {
           pushDraft(cursor: p)
-          setHint("已选第 \(picks.count) 步，请继续（\(def.help)）")
+          setHint(selectedTool == "fold" ? "已选多边形，请点直线或线段作为折痕" : "已选第 \(picks.count) 步，请继续（\(def.help)）")
           syncStatusBar()
         }
         plot.refresh()
@@ -4140,13 +4466,56 @@ import UniformTypeIdentifiers
 
     private func selectObject(at p: CGPoint, radius: Double) {
       guard !presentingBeat else { return }
-      let key = hitTest(filter: "any", at: p, radius: radius)?["key"] as? String
+      let previous = selectedKey
+      let key = (pencilPick?["index"] as? Int).map { "n\($0)" }
+        ?? hitTest(filter: "any", at: p, radius: radius)?["key"] as? String
       var payload: [String: Any] = ["action": "select"]
       if let key { payload["key"] = key }
       _ = exec(payload)
       selectedKey = key
       pickMetric(key)
       updateMenu()
+      guard let key, let item = nodesState.first(where: { $0["id"] as? String == key }) else { return }
+      let anchor = plot.convert(dragStartScreen, to: stage.micro)
+      if let angle = item["foldAngle"] as? Double, let index = item["index"] as? Int {
+        showFold(index, angle, anchor)
+      } else if let previous, let first = nodesState.first(where: { $0["id"] as? String == previous }),
+        constructionPalette.offer(first, item, perform: { [weak self] tool, indices in
+          self?.constructPair(tool, indices, anchor)
+        }) {
+        constructionPalette.place(in: stage.micro, at: anchor)
+      } else if item["isPoly"] as? Bool == true, let vertices = item["nums"] as? [Int], vertices.count == 3 {
+        constructionPalette.triangle(vertices) { [weak self] tool, ids in
+          self?.constructPair(tool, ids, anchor)
+        }
+        constructionPalette.place(in: stage.micro, at: anchor)
+      }
+    }
+
+    private func constructPair(_ tool: String, _ indices: [Int], _ anchor: CGPoint) {
+      constructionPalette.dismiss()
+      let pair: [BoardFields] = indices.map { ["kind": "node", "index": $0] }
+      guard exec(["action":"tool","tool":tool,"picks":pair,"view":plot.viewBox()]) != nil else { return }
+      runBoard(["action":"select"])
+      if tool == "fold" { showNewFold(at: anchor) }
+    }
+
+    private func showNewFold(at anchor: CGPoint) {
+      guard let node = nodesState.last, let index = node["index"] as? Int,
+        let angle = node["foldAngle"] as? Double else { return }
+      chooseTool("move")
+      showFold(index, angle, anchor)
+      setHint("拖动滑块或点播放演示翻折 · 选中翻折后的多边形可再次调整")
+    }
+
+    private func showFold(_ index: Int, _ angle: Double, _ anchor: CGPoint) {
+      pause()
+      constructionPalette.fold(angle: angle) { [weak self] value, end in
+        guard let self, self.session.apply(end ? 37 : 36, CGPoint(x:value,y:0), slot:Int32(index)) else { return }
+        self.plot.refresh()
+        if end { self.updateMenu() } else { self.hud.refresh(fast: true) }
+      }
+      constructionPalette.place(in: stage.micro, at: anchor)
     }
 
     private func commitViewport() {
@@ -4157,6 +4526,7 @@ import UniformTypeIdentifiers
 
     @objc private func pan(_ g: UIPanGestureRecognizer) {
       if g.state == .began {
+        constructionPalette.dismiss()
         resetDraft()
         savedCenter = plot.centerWorld
       }
@@ -4170,6 +4540,7 @@ import UniformTypeIdentifiers
 
     @objc private func pinch(_ g: UIPinchGestureRecognizer) {
       if g.state == .began {
+        constructionPalette.dismiss()
         resetDraft()
         anchor = plot.world(g.location(in: plot))
         zoomStart = plot.zoom
@@ -4191,7 +4562,7 @@ extension NativeMathBoard {
   }
 
   private var brandState: SMBrandPopoverView.State {
-    .init(workspace: workspaceMode, grid: showGrid, snap: isGridSnapActive,
+    .init(workspace: workspaceMode, autoMark: autoMark, compassMode: compassMode, grid: showGrid, snap: isGridSnapActive,
           axes: showAxes, degrees: angleDeg, exact: exactLabels, dual: dualView, paper: paperTheme,
           sketch: drawLayer == "construction", visibility: constructionVis, onlyBeat: onlyThisBeat,
           hasBeats: !directorBeats.isEmpty, directing: directorEnabled, sandbox: useDebugSandboxFile,
@@ -4199,6 +4570,7 @@ extension NativeMathBoard {
   }
 
   @objc private func openBrandPanel() {
+    constructionPalette.dismiss()
     view.endEditing(true)
     if !editor.isHidden { closeExpression() }
     let panel = SMBrandPopoverView(in: stage.modal, anchor: topLeft, model: brandState) { [weak self] action in
@@ -4251,6 +4623,8 @@ extension NativeMathBoard {
       overrideUserInterfaceStyle = theme.isDark ? .dark : .light
       applyThemeColors()
       plot.refresh()
+    case .marks: runBoard(["action":"teaching", "autoMark":!autoMark])
+    case .compass(let mode): runBoard(["action":"teaching", "compassMode":mode])
     case .sketch: sketchToggle()
     case .visibility(let mode): runBoard(["action": "set_construction_vis", "vis": mode])
     case .onlyBeat: runBoard(["action": "director_set_only_this_beat", "enabled": !onlyThisBeat])
@@ -4262,6 +4636,7 @@ extension NativeMathBoard {
     case .save: save()
     case .open: reopen()
     case .export(let update): exportPlot(update)
+    case .movie: chooseMovie()
     case .tikz: exportTikz()
     case .handouts: handouts()
     case .readCard:
@@ -4550,6 +4925,7 @@ extension NativeMathBoard {
     revealStart = CACurrentMediaTime()
     session.exec(["action": "reveal", "progress": 0])
     revealLink = CADisplayLink(target: self, selector: #selector(revealFrame))
+    revealLink?.preferredFramesPerSecond = view.window?.screen.maximumFramesPerSecond ?? 60
     revealLink?.add(to: .main, forMode: .common)
   }
   @objc private func replayCurrentBeat() {
@@ -4570,7 +4946,7 @@ extension NativeMathBoard {
       stopReveal()
       return
     }
-    session.exec(["action": "reveal", "progress": progress])
+    _ = session.apply(38, CGPoint(x: progress, y: 0))
     plot.refresh()
   }
   @objc private func stepBack() { step(-1) }
@@ -4784,6 +5160,7 @@ extension NativeMathBoard {
   }
 
   @objc private func doubleTapBlank(_ tap: UITapGestureRecognizer) {
+      guard pencilPress == nil else { return }
     let point = plot.world(tap.location(in: plot))
     guard hitTest(filter: "any", at: point, radius: 16 / plot.zoom) == nil else { return }
     toggleAllOverlays()
@@ -4923,6 +5300,7 @@ extension NativeMathBoard: SelectionBarDelegate {
 
   func selectionBar(_ state: SelectionBarState, didChoose action: SelectionBarAction) {
     guard state.key == selectedKey else { return }
+    constructionPalette.dismiss()
     let key = state.key, idx = state.index
     func style(_ field: String, _ value: Any) {
       // A first partial style edit would otherwise replace the engine's default color and dash.
@@ -4960,6 +5338,8 @@ extension NativeMathBoard: SelectionBarDelegate {
       selectTab(0)
       openValueTable(curveIndex: idx, colorHex: state.color)
     case .conic(let command): runBoard(["action": "command", "text": "\(command)(\(state.name))"])
+    case .autoMark: runBoard(["action":"teaching","index":idx,"autoMark":!state.autoMark])
+    case .compassMode(let mode): runBoard(["action":"teaching","index":idx,"compassMode":mode])
     case .moveBeat(let target):
       guard directorBeats.indices.contains(target) else { return }
       runBoard(["action": "director_shift_item_beat", "key": key, "targetBeat": target])
@@ -4984,6 +5364,56 @@ extension NativeMathBoard: SelectionBarDelegate {
     case .multi:
       addingMetric.toggle()
       syncHUD()
+    }
+  }
+}
+
+extension NativeMathBoard {
+  private func chooseMovie() {
+    pause()
+    let sheet = UIAlertController(title: "导出动画 · MP4", message: "60 fps · 保留当前纸张与网格设置", preferredStyle: .actionSheet)
+    func add(_ title: String, _ range: BoardMovie.Range?) {
+      let action = UIAlertAction(title: title, style: .default) { [weak self] _ in
+        if let range { self?.exportMovie(range) }
+      }
+      action.isEnabled = range != nil
+      sheet.addAction(action)
+    }
+    add("动点循环 1 圈", nodesState.indices.contains(driver) && nodesState[driver]["isDriver"] as? Bool == true ? .orbit(driver) : nil)
+    let folds = nodesState.indices.filter { nodesState[$0]["foldAngle"] is Double }
+    let index = folds.first { nodesState[$0]["id"] as? String == selectedKey } ?? folds.last
+    add("当前折纸动画 · 0° → 180°", index.map(BoardMovie.Range.fold))
+    add("导演分镜完整演播", directorBeats.isEmpty ? nil : .director(directorBeats.count))
+    sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+    sheet.popoverPresentationController?.sourceView = brandLogoBtn
+    sheet.popoverPresentationController?.sourceRect = brandLogoBtn.bounds
+    present(sheet, animated: true)
+  }
+
+  private func exportMovie(_ range: BoardMovie.Range) {
+    guard let graph = session.snapshot(), let pipelines = plot.pipelines else { setHint("无法读取画板"); return }
+    let job = BoardMovie(graph: graph, size: plot.bounds.size, center: plot.centerWorld,
+      zoom: plot.zoom, theme: paperTheme, pipelines: pipelines, range: range)
+    let id = UUID()
+    exportID = id
+    setHint("正在导出动画…")
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let result = Result { try job.write() }
+      DispatchQueue.main.async {
+        guard let self, self.exportID == id, self.view.window != nil else {
+          if case .success(let url) = result { try? FileManager.default.removeItem(at: url) }
+          return
+        }
+        switch result {
+        case .failure(let error): self.setHint("动画导出失败 · " + error.localizedDescription)
+        case .success(let url):
+          let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+          sheet.popoverPresentationController?.sourceView = self.brandLogoBtn
+          sheet.popoverPresentationController?.sourceRect = self.brandLogoBtn.bounds
+          sheet.completionWithItemsHandler = { _,_,_,_ in try? FileManager.default.removeItem(at: url) }
+          self.present(sheet, animated: true)
+        }
+      }
     }
   }
 }

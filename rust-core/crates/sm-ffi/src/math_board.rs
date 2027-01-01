@@ -1,4 +1,5 @@
 use super::SFBytesResult;
+mod hover;
 use crate::json::{parse, JsonValue as J};
 use smapimath_core::{
     board::{
@@ -79,7 +80,10 @@ struct DirectorBeat {
 
 #[path = "history.rs"]
 mod history;
+#[path = "measurements.rs"]
+mod measurements;
 struct Session {
+    measurements: measurements::Measurements,
     history: history::History,
     reveal: f64,
     peeking: bool,
@@ -197,7 +201,7 @@ pub extern "C" fn sf_math_create() -> u64 {
                 continuity_tracking: true,
                 pinned_formulas: Vec::new(),
                 director_dirty: false,
-                history: Default::default(), reveal:1., peeking:false, ink: Default::default(), highlight: Default::default(),
+                measurements: Default::default(), history: Default::default(), reveal:1., peeking:false, ink: Default::default(), highlight: Default::default(),
             },
         )
     });
@@ -382,6 +386,7 @@ fn decode(text: &str) -> Option<(Document, [f64; 4])> {
                 | "axes"
                 | "nodes"
                 | "smIds"
+                | "autoMark" | "compassMode" | "markOverrides" | "compassOverrides"
                 | "smParallel"
                 | "box"
                 | "version"
@@ -430,6 +435,8 @@ fn decode(text: &str) -> Option<(Document, [f64; 4])> {
         return None;
     }
     let mut d = Document {
+        auto_mark:j.get("autoMark").and_then(J::as_bool).unwrap_or(true),
+        compass_mode:j.get("compassMode").and_then(J::as_i64).unwrap_or(0).clamp(0,2) as u8,
         mode: mode.into(),
         curves: strings(j.get("curves")?)?,
         hide_axes: !j.get("axes")?.as_bool()?,
@@ -492,6 +499,16 @@ fn decode(text: &str) -> Option<(Document, [f64; 4])> {
             };
             d.ranges
                 .insert(key.clone(), [a.as_f64()?, b.as_f64()?, c.as_f64()?]);
+        }
+    }
+    for (name,is_mark) in [("markOverrides",true),("compassOverrides",false)] {
+        if let Some(entries)=j.get(name) {
+            for (key,v) in entries.as_object()? {
+                let i=key.strip_prefix('n')?.parse::<usize>().ok()?;
+                if i>=d.nodes.len(){return None}
+                if is_mark {d.mark_overrides.insert(key.clone(),v.as_bool()?);}
+                else {d.compass_overrides.insert(key.clone(),v.as_i64()?.clamp(0,2) as u8);}
+            }
         }
     }
     if let Some(styles) = j.get("styles") {
@@ -561,6 +578,14 @@ fn encode(s: &Session) -> Option<Vec<u8>> {
         return None;
     };
     let d = s.board.document();
+    if !d.mark_overrides.is_empty() {
+        map.insert("markOverrides".into(),J::Object(d.mark_overrides.iter().map(|(k,v)|(k.clone(),J::Bool(*v))).collect()));
+    }
+    if !d.compass_overrides.is_empty() {
+        map.insert("compassOverrides".into(),J::Object(d.compass_overrides.iter().map(|(k,v)|(k.clone(),J::Number(*v as f64))).collect()));
+    }
+    if !d.auto_mark {map.insert("autoMark".into(),J::Bool(false));}
+    if d.compass_mode!=0 {map.insert("compassMode".into(),J::Number(d.compass_mode as f64));}
     map.insert("mode".into(), J::String(d.mode.clone()));
     map.insert("axes".into(), J::Bool(!d.hide_axes));
     if let Some(on) = d.grid {
@@ -946,7 +971,36 @@ pub unsafe extern "C" fn sf_math_apply(
         if matches!(op, 8 | 9) {
             return if s.restore_history(op == 9) { 1 } else { -3 };
         }
+        if op==38 {s.reveal=x.clamp(0.,1.);return 1}
+        // Fold motion is one undoable edit, even across many display-link ticks.
+        if matches!(op,36|37) && id>=0 && !s.orbit {
+            let first = s.history.pending.is_none().then(||s.checkpoint());
+            if !s.board.set_fold(id as usize,x) {return -3}
+            if let Some(old)=first {s.history.pending=Some(old)}
+            if op==37 {
+                if let Some(old)=s.history.pending.take(){s.history.push(old)}
+            }
+            s.rev+=1;
+            return 1;
+        }
+        if op == 43 && id >= 0 {
+            let i = id as usize;
+            let Some(shape) = s.board.document().nodes.get(i) else { return -3 };
+            if !is_poly_kind(&shape.kind) || !interactive(s, "n", i, false)
+                || shape.nums.iter().any(|&j| !interactive(s, "n", j as usize, false)) { return -3; }
+            return if s.board.prepare_scale(i).is_ok() { 1 } else { -3 };
+        }
+        if op == 44 {
+            let b = &mut s.board;
+            if !b.dragged_node().is_some_and(|i| b.circle_driver(i)) { return -3; }
+            s.measurements.badge = 0;
+            return if b.preview_drag_with(x,y,r,|_,t| (t*24.).round()/24.).is_ok() { 1 } else { -3 };
+        }
+        if op == 42 {
+            return if s.board.preview_scale(x,y).is_ok() { 1 } else { -3 };
+        }
         if op == 16 {
+            s.measurements.badge=0;
             if let Some(i) = s.board.point_at(x,y,r) {
                 if !interactive(s, "n", i, false) { return -3; }
             }
@@ -991,7 +1045,7 @@ pub unsafe extern "C" fn sf_math_apply(
             }
             16 => return if b.begin_drag(x, y, r).is_ok() { s.history.pending = checkpoint; 1 } else { -3 },
             17 => {
-                return if b.preview_drag(x, y, r).is_ok() {
+                return if b.preview_drag_with(x, y, r, |i,t|s.measurements.snap(i,t)).is_ok() {
                     1
                 } else {
                     -3
@@ -1004,7 +1058,7 @@ pub unsafe extern "C" fn sf_math_apply(
                 }
                 res
             }
-            19 => return if b.end_drag(false).is_ok() { 1 } else { -3 },
+            19 => return if b.end_drag(false).is_ok() { s.history.pending=None; 1 } else { -3 },
             20..=23 if id >= 0 => b.analyze(id as usize, op as usize - 4, x, y),
             24 => {
                 return if b.begin_slider(id as usize).is_ok() { s.history.pending = checkpoint;
@@ -1089,7 +1143,13 @@ fn parse_target_key(key: &str) -> Option<Target> {
 
 fn parse_pick(v: &J) -> Option<Pick> {
     let kind = v.get("kind")?.as_str()?;
+    let index = |key| usize::try_from(v.get(key)?.as_i64()?).ok();
     match kind {
+        "midpoint" => Some(Pick::Midpoint(index("a")?, index("b")?)),
+        "footPoint" => Some(Pick::Foot(index("a"), index("b")?)),
+        "contactPoint" => Some(Pick::Contact(index("a"), index("b")?, v.get("sign")?.as_i64()?.try_into().ok()?)),
+        "intersection" => Some(Pick::Crossing(index("a")?, index("b")?, index("branch")?)),
+        "exact" => Some(Pick::Exact(v.get("x")?.as_f64()?, v.get("y")?.as_f64()?)),
         "world" => Some(Pick::World(v.get("x")?.as_f64()?, v.get("y")?.as_f64()?)),
         "node" => Some(Pick::Node(usize::try_from(v.get("index")?.as_i64()?).ok()?)),
         "curve" => Some(Pick::Curve(
@@ -1165,6 +1225,11 @@ fn node_type_label(k: &str) -> &'static str {
     }
     match k {
         "point" => "点",
+        "foldPoint" => "翻折像点",
+        "footPoint" => "垂足",
+        "commonTangent" => "公切线",
+        "lineBisector" => "两线角平分线",
+        "lineAngle" => "两线夹角",
         "glider" => "对象上的点",
         "curvePoint" => "曲线动点",
         "segment" => "线段",
@@ -1339,8 +1404,8 @@ pub unsafe extern "C" fn sf_math_exec(
     owned_bytes(access(h, |s| {
         let read_only = matches!(
             action,
-            "hit"
-                | "reveal" | "peek" | "ink_state" | "highlight" | "live_metrics"
+            "hit" | "anchor" | "hover" | "preview_tool"
+                | "reveal" | "peek" | "ink_state" | "highlight" | "live_metrics" | "bind_measurements"
                 | "draft"
                 | "clear_draft"
                 | "select"
@@ -1375,12 +1440,32 @@ pub unsafe extern "C" fn sf_math_exec(
         let prev_curves_len = s.board.document().curves.len();
         let mut mutated = false;
         let res: Result<BTreeMap<String, J>, String> = match action {
+            "teaching" => {
+                let mut d=s.board.document().clone();
+                let enabled=req.get("autoMark").and_then(J::as_bool);
+                let mode=req.get("compassMode").and_then(J::as_i64).map(|v|v.clamp(0,2) as u8);
+                if let Some(i)=req.get("index").and_then(J::as_i64) {
+                    if i as usize>=d.nodes.len(){return err_vec("对象不存在")}
+                    if let Some(v)=enabled {d.mark_overrides.insert(format!("n{i}"),v);}
+                    if let Some(v)=mode {d.compass_overrides.insert(format!("n{i}"),v);}
+                } else {
+                    if let Some(v)=enabled {d.auto_mark=v;d.mark_overrides.clear();}
+                    if let Some(v)=mode {d.compass_mode=v;d.compass_overrides.clear();}
+                }
+                if s.board.replace(d).is_err(){return err_vec("请先结束拖动")}
+                mutated=true;
+                Ok(BTreeMap::new())
+            }
             "reveal" => {
                 s.reveal = req.get("progress").and_then(J::as_f64).unwrap_or(1.).clamp(0.,1.);
                 Ok(BTreeMap::new())
             }
             "peek" => {
                 s.peeking = req.get("enabled").and_then(J::as_bool).unwrap_or(false);
+                Ok(BTreeMap::new())
+            }
+            "bind_measurements" => {
+                s.measurements.bind(&req,&s.board);
                 Ok(BTreeMap::new())
             }
             "live_metrics" => Ok(BTreeMap::from([("values".into(),J::Array((0..prev_nodes_len).map(|i| {
@@ -1657,6 +1742,7 @@ pub unsafe extern "C" fn sf_math_exec(
                         BTreeMap::new()
                     })
                     .map_err(|e| match e {
+                        "parallel" => "平行线没有唯一交点".into(),
                         "inside_circle" => "圆内的点没有实切线".into(),
                         "locus" => "请先选从动点，再选先于它创建的路径动点".into(),
                         "sides" => "边数应为 3 到 32 的整数".into(),
@@ -1668,6 +1754,14 @@ pub unsafe extern "C" fn sf_math_exec(
                         _ => "构造无效，请按提示选择对象".into(),
                     })
             }
+            "hover" => Ok(hover::probe(s, &req, radius)),
+            "preview_tool" => hover::preview(s, &req, radius, view),
+            "anchor" => {
+                let x = req.get("x").and_then(J::as_f64).unwrap_or(0.);
+                let y = req.get("y").and_then(J::as_f64).unwrap_or(0.);
+                let (_, [u,v]) = s.board.snap(x,y,radius);
+                Ok(BTreeMap::from([("x".into(), J::Number(u)), ("y".into(), J::Number(v))]))
+            }
             "hit" => {
                 let filter = req.get("filter").and_then(J::as_str).unwrap_or("any");
                 let x = req.get("x").and_then(J::as_f64).unwrap_or(0.);
@@ -1678,7 +1772,7 @@ pub unsafe extern "C" fn sf_math_exec(
                     _=>true,
                 });
                 let val = match pick {
-                    None => J::Null,
+                    None | Some(Pick::Exact(..) | Pick::Midpoint(..) | Pick::Foot(..) | Pick::Contact(..) | Pick::Crossing(..)) => J::Null,
                     Some(Pick::Node(i)) => J::Object(BTreeMap::from([
                         ("kind".into(), J::String("node".into())),
                         ("index".into(), J::Number(i as f64)),
@@ -1707,9 +1801,15 @@ pub unsafe extern "C" fn sf_math_exec(
                 let tool = req.get("tool").and_then(J::as_str).unwrap_or("").to_owned();
                 let mut anchors = Vec::new();
                 if let Some(arr) = req.get("picks").and_then(J::as_array) {
-                    for p in arr.iter().filter_map(parse_pick) {
+                    for item in arr {
+                        let Some(p) = parse_pick(item) else { continue };
                         match p {
-                            Pick::World(x, y) => anchors.push([x, y]),
+                            Pick::World(x, y) | Pick::Exact(x, y) => anchors.push([x, y]),
+                            Pick::Midpoint(..) | Pick::Foot(..) | Pick::Crossing(..) | Pick::Contact(..) => {
+                                if let (Some(x), Some(y)) = (item.get("x").and_then(J::as_f64), item.get("y").and_then(J::as_f64)) {
+                                    anchors.push([x,y]);
+                                }
+                            }
                             Pick::Node(i) => {
                                 let row = s.board.value(i);
                                 if row[0] == 0. && is_point_kind(&s.board.document().nodes[i].kind)
@@ -2662,7 +2762,9 @@ pub unsafe extern "C" fn sf_math_exec(
                 let names: Vec<String> = (0..doc.nodes.len())
                     .map(|i| node_display_name(doc, i))
                     .collect();
-                let kinds: Vec<String> = doc.nodes.iter().map(|n| n.kind.clone()).collect();
+                let kinds: Vec<String> = doc.nodes.iter().enumerate().map(|(i,n)| {
+                    if doc.is_hidden_node(i) || n.kind=="compass" { "omit".into() } else { n.kind.clone() }
+                }).collect();
                 let tikz = s.board.world().export_tikz(
                     &view,
                     &names,
@@ -2670,6 +2772,17 @@ pub unsafe extern "C" fn sf_math_exec(
                     !doc.hide_axes,
                     doc.grid != Some(false),
                 );
+                let zoom=req.get("zoom").and_then(J::as_f64).unwrap_or(62.).clamp(1.,1e6);
+                let mut marks=String::new();
+                for i in 0..doc.nodes.len() {
+                    if doc.is_hidden_node(i) || s.board.value(i)[0]!=0. {continue}
+                    for mark in s.board.construction_marks(i,zoom) {
+                        let [a,b,c,d]=mark.ends;
+                        let style=if mark.auxiliary {"gray!45,thin"} else {"semithick"};
+                        marks.push_str(&format!("  \\draw[{style}] ({a:.7},{b:.7}) -- ({c:.7},{d:.7});\n"));
+                    }
+                }
+                let tikz=tikz.replace("\\end{tikzpicture}",&(marks+"\\end{tikzpicture}"));
                 Ok(BTreeMap::from([("tikz".into(), J::String(tikz))]))
             }
             _ => Err(format!("未知操作: {action}")),
@@ -3683,6 +3796,10 @@ pub extern "C" fn sf_math_state(
                         "eqForm".into(),
                         J::Number(doc.eq_forms.get(&format!("n{i}")).copied().unwrap_or(0) as f64),
                     ),
+                    ("autoMark".into(),J::Bool(*doc.mark_overrides.get(&key).unwrap_or(&doc.auto_mark))),
+                    ("compassMode".into(),J::Number(*doc.compass_overrides.get(&key).unwrap_or(&doc.compass_mode) as f64)),
+                    ("foldAngle".into(), s.board.fold_angle(i).map_or(J::Null,J::Number)),
+                    ("isLine".into(), J::Bool(is_line_kind(&nd.kind))),
                     ("isPoint".into(), J::Bool(is_point_kind(&nd.kind))),
                     ("isConic".into(), J::Bool(is_conic_kind(&nd.kind))),
                     ("isCircle".into(), J::Bool(is_circle_kind(&nd.kind))),
@@ -3787,6 +3904,8 @@ pub extern "C" fn sf_math_state(
                 "constructionVis".into(),
                 J::String(s.construction_vis.clone()),
             ),
+            ("autoMark".into(), J::Bool(doc.auto_mark)),
+            ("compassMode".into(), J::Number(doc.compass_mode as f64)),
             ("exactLabels".into(), J::Bool(s.exact_labels)),
             ("dualView".into(), J::Bool(s.dual_view)),
             ("dualViewCurve".into(), J::Number(s.dual_view_curve as f64)),
@@ -4266,7 +4385,7 @@ pub unsafe extern "C" fn sf_math_frame(
                         | "area"
                         | "dynArea"
                         | "areaBetween"
-                        | "distance"
+                        | "distance" | "lineAngle"
                         | "measureArea"
                         | "slopeMark"
                 ) {
@@ -4320,6 +4439,11 @@ pub unsafe extern "C" fn sf_math_frame(
                     };
                 } else if s.director_enabled && dstate == 2 {
                     color = [0.580,0.639,0.722];
+                }
+                for mark in b.construction_marks(i,z) {
+                    let [a,b,c,d]=mark.ends;
+                    if mark.auxiliary {emit(a,b,c,d,0.55,[0.726,0.755,0.795])}
+                    else {emit(a,b,c,d,0.85,color)}
                 }
                 if is_pt {
                     let is_draggable = matches!(k, "point" | "glider" | "curvePoint");
@@ -4452,6 +4576,7 @@ pub unsafe extern "C" fn sf_math_frame(
                             emit(a, b, c, d, width_rad, color)
                         });
                     }
+                    "compass" => continue,
                     _ if is_circle_kind(k) => {
                         let steps = ((u * z).sqrt() * 7.).ceil().clamp(32., 4096.) as usize;
                         let mut poly = Vec::with_capacity((steps + 1) * 2);
@@ -5015,6 +5140,8 @@ pub unsafe extern "C" fn sf_math_fills(
                     }
                 }
                 _ if is_poly_kind(k) => {
+                    let back=b.fold_angle(i).is_some_and(|a|a>90.);
+                    let rgb=if back {[0.42,0.54,0.68]} else {rgb};
                     let op = st.and_then(|x| x.fill_opacity).unwrap_or(0.18) as f32;
                     if op <= 0. {
                         continue;
@@ -5076,12 +5203,32 @@ pub extern "C" fn sf_math_labels(
     cy: f64,
     z: f64,
 ) -> SFBytesResult {
-    owned_bytes(access(h, |s| {
+    let mut items=vec![];
+    visit_labels(h,w,height,cx,cy,z,|key,text,x,y,color,size|{
+        items.push(J::Object(BTreeMap::from([
+            ("key".into(),J::String(key)),("text".into(),J::String(text)),("x".into(),J::Number(x)),
+            ("y".into(),J::Number(y)),("color".into(),J::String(color)),("size".into(),J::Number(size)),
+        ])));
+    });
+    owned_bytes(json_vec(J::Array(items)))
+}
+
+#[no_mangle]
+pub extern "C" fn sf_math_visit_labels(h:u64,w:f64,height:f64,cx:f64,cy:f64,z:f64,ctx:*mut std::ffi::c_void,
+    visit:extern "C" fn(*mut std::ffi::c_void,*const u8,usize,f64,f64,f64,u32)) {
+    visit_labels(h,w,height,cx,cy,z,|_,text,x,y,color,size| {
+        let rgb=u32::from_str_radix(color.trim_start_matches('#'),16).unwrap_or(0x142136);
+        visit(ctx,text.as_ptr(),text.len(),x,y,size,rgb);
+    });
+}
+
+fn visit_labels(h:u64,w:f64,height:f64,cx:f64,cy:f64,z:f64,mut sink:impl FnMut(String,String,f64,f64,String,f64)) {
+    access(h,|s| {
         if !(1.0..=16384.).contains(&w)
             || !(1.0..=16384.).contains(&height)
             || !(1.0..=1e6).contains(&z)
         {
-            return json_vec(J::Array(vec![]));
+            return;
         }
         let b = &s.board;
         let doc = b.document();
@@ -5094,7 +5241,7 @@ pub extern "C" fn sf_math_labels(
         );
         let bounds = [l, t, right, bot];
         let to_scr = |wx: f64, wy: f64| ((wx - cx) * z + w * 0.5, (cy - wy) * z + height * 0.5);
-        let mut items = Vec::new();
+
         let mut push_label =
             |key: String, text: String, sx: f64, sy: f64, color: String, size: f64| {
                 if text.is_empty()
@@ -5107,14 +5254,7 @@ pub extern "C" fn sf_math_labels(
                 {
                     return;
                 }
-                items.push(J::Object(BTreeMap::from([
-                    ("key".into(), J::String(key)),
-                    ("text".into(), J::String(text)),
-                    ("x".into(), J::Number(sx)),
-                    ("y".into(), J::Number(sy)),
-                    ("color".into(), J::String(color)),
-                    ("size".into(), J::Number(size)),
-                ])));
+                sink(key,text,sx,sy,color,size);
             };
 
         let sketch = sketch_nodes(s);
@@ -5181,15 +5321,20 @@ pub extern "C" fn sf_math_labels(
             let key = format!("n{i}");
             let st = doc.styles.get(&key);
             let k = nd.kind.as_str();
+            if k=="foldPoint" {
+                let [_,a,b,..]=b.value(nd.nums[0] as usize);
+                if (x-a).hypot(y-b)*z<12. {continue}
+            }
             let metric = world.metric(i);
             let (ox, oy) = doc
                 .label_offsets
                 .get(&key)
                 .map_or((0., 0.), |o| (o[0], o[1]));
             let (px, py) = to_scr(x, y);
-            if matches!(k, "noteText" | "distance" | "measureArea" | "slopeMark") {
+            if matches!(k, "noteText" | "distance" | "lineAngle" | "measureArea" | "slopeMark") {
                 let text = match k {
                     "noteText" => nd.exprs.first().cloned().unwrap_or_default(),
+                    "lineAngle"=>format!("{}°",fmt_num(metric)),
                     "distance" => fmt_num(metric),
                     "slopeMark" => format!("k = {}", fmt_num(metric)),
                     _ => format!("S = {}", fmt_num(metric)),
@@ -5350,8 +5495,7 @@ pub extern "C" fn sf_math_labels(
                 }
             }
         }
-        json_vec(J::Array(items))
-    }))
+    })
 }
 
 #[no_mangle]
@@ -5385,6 +5529,128 @@ mod tests {
             super::super::sf_bytes_free(res);
             out
         }
+    }
+
+    #[test]
+    fn pencil_shift_exact_and_reversible_group_drag() {
+        let h = sf_math_create();
+        let graph = br#"{"format":"sfgraph","version":1,"mode":"geometry","axes":false,"box":[-6,4,6,-4],"curves":[],"params":{},"nodes":[["point",0,0],["point",3,0],["point",0,3],["polygon",0,1,2],["segment",0,1],["circleRadius",0,2],["glider",5,-1,0]]}"#;
+        assert_eq!(unsafe {sf_math_apply(h,sf_math_revision(h),11,-1,0.,0.,0.,0.,0.1,graph.as_ptr(),graph.len() as u32)},1);
+        let op = |code,slot,x,y| unsafe {
+            sf_math_apply(h,sf_math_revision(h),code,slot,x,y,0.,0.,0.1,std::ptr::null(),0)
+        };
+        let point = |i,x,y| {
+            access(h, |s| {
+                let row = s.board.value(i);
+                assert_eq!([row[1], row[2]], [x,y]);
+            });
+        };
+        for finish in [19,18] {
+            assert_eq!(op(16,-1,0.,0.),1);
+            assert_eq!(op(43,3,0.,0.),1);
+            assert_eq!(op(42,-1,-1.,-1.),1);
+            point(1,5.,-1.);
+            assert_eq!(op(17,-1,1.,2.),1);
+            point(1,3.,0.);
+            point(0,1.,2.);
+            assert_eq!(op(42,-1,-1.,-1.),1);
+            assert_eq!(op(finish,-1,0.,0.),1);
+            if finish == 18 {
+                point(2,-1.,5.);
+                assert_eq!(op(8,-1,0.,0.),1);
+            }
+            point(0,0.,0.);
+            point(2,0.,3.);
+        }
+        exec_json(h,r#"{"action":"tool","tool":"segment","radius":0.2,"picks":[{"kind":"node","index":0},{"kind":"exact","x":2,"y":0.05}]}"#);
+        point(7,2.,0.05);
+        assert_eq!(op(16,-1,2.,0.),1);
+        assert_eq!(op(44,-1,1.9,0.55),1);
+        access(h, |s| {
+            let v = s.board.value(6);
+            assert!((v[2].atan2(v[1]).to_degrees() - 15.).abs() < 1e-8);
+        });
+        assert_eq!(op(19,-1,0.,0.),1);
+        point(6,2.,0.);
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn pencil_targets_and_non_mutating_previews() {
+        let h = sf_math_create();
+        let graph = br#"{"format":"sfgraph","version":1,"mode":"geometry","axes":false,"box":[-6,4,6,-4],"curves":[],"params":{},"nodes":[["point",0,0],["point",4,0],["point",1,2],["segment",0,1],["line",0,2],["circleRadius",0,1],["line",1,2],["line",0,1]]}"#;
+        assert_eq!(unsafe {sf_math_apply(h,sf_math_revision(h),11,-1,0.,0.,0.,0.,0.1,graph.as_ptr(),graph.len() as u32)},1);
+        let rev=sf_math_revision(h);
+        let check=|x:f64,y:f64,src:usize,kind:&str| {
+            let res=exec_json(h,&format!(r#"{{"action":"hover","x":{x},"y":{y},"source":{src},"radius":0.05}}"#));
+            let p=res.get("target").unwrap();
+            assert_eq!(p.get("kind").and_then(J::as_str),Some(kind),"{res:?}");
+        };
+        check(2.,0.,2,"midpoint");
+        check(1.,0.,2,"footPoint");
+        check(0.25,0.968246,1,"contactPoint");
+        check(0.447214,0.894427,1,"intersection");
+        let dense=exec_json(h,r#"{"action":"hover","x":0,"y":0,"radius":0.05}"#);
+        assert_eq!(dense.get("crowded"), Some(&J::Bool(true)));
+        for (tool,ids) in [("normalBisector",vec![0,1]),("circumcircle",vec![0,1,2]),("reflect",vec![2,3])] {
+            let picks=ids.iter().map(|i|format!(r#"{{"kind":"node","index":{i}}}"#)).collect::<Vec<_>>().join(",");
+            let res=exec_json(h,&format!(r#"{{"action":"preview_tool","tool":"{tool}","picks":[{picks}]}}"#));
+            assert!(!res.get("paths").and_then(J::as_array).unwrap().is_empty(),"{tool}");
+        }
+        assert_eq!(sf_math_revision(h),rev);
+        assert_eq!(access(h,|s|s.board.document().nodes.len()),8);
+        for pick in [r#"{"kind":"midpoint","a":0,"b":1}"#,r#"{"kind":"footPoint","a":2,"b":3}"#,r#"{"kind":"contactPoint","a":1,"b":5,"sign":1}"#,r#"{"kind":"intersection","a":4,"b":5,"branch":0}"#] {
+            let res=exec_json(h,&format!(r#"{{"action":"tool","tool":"point","picks":[{pick}]}}"#));
+            assert_eq!(res.get("ok"),Some(&J::Bool(true)),"{res:?}");
+        }
+        access(h, |s| {
+            for i in 8..12 { assert_eq!(s.board.value(i)[0],0.); }
+            assert!((s.board.value(10)[2]-0.96824583655).abs()<1e-7);
+        });
+        check(2.,0.,2,"node");
+        let segment=exec_json(h,r#"{"action":"tool","tool":"segment","picks":[{"kind":"world","x":3,"y":2},{"kind":"footPoint","b":3}],"radius":0.01}"#);
+        assert_eq!(segment.get("ok"),Some(&J::Bool(true)));
+        access(h,|s|{
+            let foot=s.board.value(13);
+            assert_eq!(&foot[..3],&[0.,3.,0.]);
+            assert_eq!(s.board.document().nodes[13].nums,vec![12.,3.]);
+        });
+        assert_eq!(unsafe {sf_math_apply(h,sf_math_revision(h),8,-1,0.,0.,0.,0.,0.1,std::ptr::null(),0)},1);
+        assert_eq!(access(h,|s|s.board.document().nodes.len()),12);
+        sf_math_destroy(h);
+    }
+
+    #[test]
+    fn teaching_roundtrip_and_fold_history() {
+        let h=sf_math_create();
+        let raw=br#"{"format":"sfgraph","version":1,"mode":"geometry","axes":false,"box":[-6,4,6,-4],"curves":[],"params":{},"nodes":[["point",0,0],["point",4,0],["point",1,2],["poly3",0,1,2],["segment",0,1],["normalBisector",0,1]]}"#;
+        let apply=|op,id,x,bytes:&[u8]|unsafe{
+            sf_math_apply(h,sf_math_revision(h),op,id,x,0.,0.,0.,0.1,bytes.as_ptr(),bytes.len() as u32)
+        };
+        assert_eq!(apply(11,-1,0.,raw),1);
+        let polygon = exec_json(h, r#"{"action":"hit","filter":"g","x":1,"y":0.5,"radius":0.1}"#);
+        assert_eq!(polygon.get("pick").and_then(|p| p.get("index")), Some(&J::Number(3.)));
+        assert!(!smapimath_core::board::accepts('g', "circle"));
+        let crease = exec_json(h, r#"{"action":"hit","filter":"l","x":2,"y":0,"radius":0.1}"#);
+        assert_eq!(crease.get("pick").and_then(|p| p.get("index")), Some(&J::Number(4.)));
+        for action in [
+            r#"{"action":"teaching","index":5,"autoMark":false,"compassMode":2}"#,
+            r#"{"action":"tool","tool":"fold","picks":[{"kind":"node","index":3},{"kind":"node","index":4}]}"#,
+        ] {
+            assert_eq!(exec_json(h,action).get("ok"),Some(&J::Bool(true)));
+        }
+        assert_eq!(apply(36,9,90.,&[]),1);
+        assert_eq!(apply(37,9,180.,&[]),1);
+        assert_eq!(apply(8,-1,0.,&[]),1);
+        assert_eq!(access(h,|s|s.board.fold_angle(9)),Some(0.));
+        assert_eq!(apply(9,-1,0.,&[]),1);
+        let bytes=access(h,|s|encode(s)).unwrap();
+        assert_eq!(apply(11,-1,0.,&bytes),1);
+        access(h,|s|{
+            assert_eq!(s.board.fold_angle(9),Some(180.));
+            assert!(s.board.construction_marks(5,60.).is_empty());
+        });
+        sf_math_destroy(h);
     }
 
     #[test]
@@ -5494,7 +5760,7 @@ mod tests {
                 continuity_tracking: true,
                 pinned_formulas: Vec::new(),
                 director_dirty: false,
-                history: Default::default(), reveal:1., peeking:false, ink: Default::default(), highlight: Default::default(),
+                measurements: Default::default(), history: Default::default(), reveal:1., peeking:false, ink: Default::default(), highlight: Default::default(),
             };
             assert_eq!(
                 parse(std::str::from_utf8(&encode(&s).unwrap()).unwrap()),
@@ -5549,7 +5815,7 @@ mod tests {
             continuity_tracking: true,
             pinned_formulas: Vec::new(),
             director_dirty: false,
-                history: Default::default(), reveal:1., peeking:false, ink: Default::default(), highlight: Default::default(),
+                measurements: Default::default(), history: Default::default(), reveal:1., peeking:false, ink: Default::default(), highlight: Default::default(),
         })
         .unwrap();
         assert_eq!(
@@ -5685,6 +5951,8 @@ mod tests {
         let mut paths = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().path())
+            // External macOS volumes may store AppleDouble metadata beside each fixture.
+            .filter(|p| !p.file_name().is_some_and(|name| name.to_string_lossy().starts_with("._")))
             .filter(|p| p.extension().is_some_and(|ext| ext == "sfgraph"))
             .collect::<Vec<_>>();
         paths.sort();

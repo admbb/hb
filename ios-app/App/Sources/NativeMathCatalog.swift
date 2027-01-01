@@ -97,6 +97,7 @@
       MathToolDef(id: "inverse", title: "反演", help: "选点，再选反演圆", svgPath: "M2 12H22M3 12a7 7 0 1 0 14 0a7 7 0 1 0 -14 0M21 10V14", pattern: "pc"),
       MathToolDef(id: "centerPoint", title: "圆心", help: "点选圆周提取圆心", svgPath: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0M10 12H14M12 10V14", pattern: "c"),
       MathToolDef(id: "contact", title: "圆切线", help: "先选圆上或圆外的点，再选圆", svgPath: "M2 7H22M5 14a7 7 0 1 0 14 0a7 7 0 1 0 -14 0", pattern: "pc"),
+      MathToolDef(id: "fold", title: "翻折", help: "先点多边形内部，再选直线或线段作为折痕", svgPath: "M12 2V5M12 8V11M12 14V17M12 20V22M10 5L2 9V20L10 16ZM14 5L22 9V20L14 16Z", pattern: "gl"),
       MathToolDef(id: "reflect", title: "轴对称", help: "先选点，再选对称轴直线", svgPath: "M12 3V21M4 8L9 12L4 16ZM20 8L15 12L20 16Z", pattern: "pl"),
       MathToolDef(id: "mirrorPoint", title: "中心对称", help: "先选点，再选对称中心", svgPath: "M4 18L20 6M10 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M3 17a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M17 5a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", pattern: "pp"),
       MathToolDef(id: "rotateTool", title: "旋转", help: "设置角度后，先选点，再选旋转中心", svgPath: "M12 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M18 12A6 6 0 1 0 12 6M12 3L15 6L12 9", pattern: "pp", numericLabel: "角度 °", defaultValue: 90),
@@ -108,7 +109,7 @@
     static let toolByID: [String: MathToolDef] = Dictionary(uniqueKeysWithValues: tools.map { ($0.id, $0) })
 
     static let groups: [MathToolGroup] = [
-      MathToolGroup(name: "基本工具", ids: ["move", "point", "intersection", "segment", "line", "circle"], extra: false),
+      MathToolGroup(name: "基本工具", ids: ["move", "point", "intersection", "segment", "line", "circle", "fold"], extra: false),
       MathToolGroup(name: "编辑与标注", ids: ["select", "remove", "noteText", "pen"], extra: false),
       MathToolGroup(name: "度量", ids: ["angle", "distance", "measureArea", "slopeMark", "fixedAngle"], extra: false),
       MathToolGroup(name: "作图", ids: ["midpoint", "perpendicular", "normalBisector", "parallel", "bisector", "contact"], extra: false),

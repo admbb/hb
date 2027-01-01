@@ -1,5 +1,5 @@
   import UIKit
-  import Metal
+  import MetalKit
   import CSampiMathCore
 
   final class MathSession {
@@ -312,8 +312,7 @@
     }
   }
 
-  final class PlotSurface: UIView {
-    override class var layerClass: AnyClass { CAMetalLayer.self }
+  final class PlotSurface: MTKView, MTKViewDelegate {
     private var gpu: CAMetalLayer { layer as! CAMetalLayer }
     private var queue: MTLCommandQueue?
     private var strokePipeline: MTLRenderPipelineState?
@@ -324,14 +323,21 @@
     let session = MathSession()
     var centerWorld = CGPoint.zero
     var zoom = 62.0
+    let assist = PencilAssist()
     var preview: CGPoint?
     var dragging = false
     var onRenderSync: (() -> Void)?
-    private var dragTarget: CGPoint?
+    enum DragMode: UInt32 { case normal = 17, scale = 42, circleStep = 44 }
+    private var dragTarget: (point: CGPoint, mode: DragMode)?
 
-    func previewDrag(to point: CGPoint) {
+    var pipelines: BoardPipelines? {
+      guard let queue, let strokePipeline, let fillPipeline else { return nil }
+      return BoardPipelines(queue: queue, strokePipeline: strokePipeline, fillPipeline: fillPipeline)
+    }
+
+    func previewDrag(to point: CGPoint, mode: DragMode = .normal) {
       guard dragging else { return }
-      dragTarget = point
+      dragTarget = (point, mode)
       refresh()
     }
 
@@ -356,11 +362,11 @@
       }
     }
 
-    func finishDrag(_ point: CGPoint?) -> Bool {
+    func finishDrag(_ point: CGPoint?, mode: DragMode = .normal) -> Bool {
       guard dragging else { return false }
       dragging = false
       dragTarget = nil
-      guard let point, session.apply(17, point, radius: radius / zoom) else {
+      guard let point, session.apply(mode.rawValue, point, radius: radius / zoom) else {
         _ = session.apply(19)
         return false
       }
@@ -392,9 +398,14 @@
         let library = device.makeDefaultLibrary(),
         let commands = device.makeCommandQueue()
       else { throw NSError(domain: "Metal", code: 1) }
-      gpu.device = device
-      gpu.pixelFormat = .bgra8Unorm
+      isPaused = true
+      enableSetNeedsDisplay = true
+      self.device = device
+      colorPixelFormat = .bgra8Unorm
+      delegate = self
       gpu.isOpaque = true
+      assist.frame = bounds
+      addSubview(assist)
       queue = commands
 
       let sd = MTLRenderPipelineDescriptor()
@@ -430,22 +441,25 @@
       }
     }
 
-    override func layoutSubviews() {
-      super.layoutSubviews()
-      gpu.contentsScale = traitCollection.displayScale
-      gpu.drawableSize = CGSize(
-        width: bounds.width * gpu.contentsScale, height: bounds.height * gpu.contentsScale)
+    enum Motion { case track, fold, reveal }
+    private var motions = Set<Motion>()
+    func animate(_ motion: Motion, active: Bool) {
+      if active { motions.insert(motion) } else { motions.remove(motion) }
+      let idle = motions.isEmpty
+      guard idle != isPaused else { return }
+      preferredFramesPerSecond = window?.screen.maximumFramesPerSecond ?? 60
+      enableSetNeedsDisplay = idle
+      isPaused = idle
       refresh()
     }
 
-    private var scheduled = false
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+      lastBounds = .null
+      refresh()
+    }
+
     func refresh() {
-      guard !scheduled else { return }
-      scheduled = true
-      DispatchQueue.main.async { [weak self] in
-        self?.scheduled = false
-        self?.render()
-      }
+      if isPaused { setNeedsDisplay() }
     }
 
     private var ticks: [CATextLayer] = []
@@ -500,28 +514,16 @@
       for i in used..<ticks.count { ticks[i].isHidden = true }
     }
 
+    private let labels = BoardLabels()
     private func updateObjectLabels() {
-      let bytes = sf_math_labels(session.id, bounds.width, bounds.height, centerWorld.x, centerWorld.y, zoom)
-      defer { sf_bytes_free(bytes) }
-      guard let p = bytes.ptr, bytes.len > 0,
-        let items = try? JSONSerialization.jsonObject(with: Data(bytes: p, count: bytes.len)) as? [[String: Any]]
-      else {
-        labelLayers.forEach { $0.isHidden = true }
-        return
-      }
+      labels.read(session, size: bounds.size, center: centerWorld, zoom: zoom)
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       defer { CATransaction.commit() }
       var used = 0
-      for item in items {
-        guard let text = item["text"] as? String, !text.isEmpty,
-          let lx = item["x"] as? Double, let ly = item["y"] as? Double
-        else { continue }
-        let fontSize = CGFloat(item["size"] as? Double ?? 13.5)
-        let rawHex = item["color"] as? String ?? "#142136"
-        let color = (paperTheme.isDark && rawHex.lowercased() == "#142136")
-          ? paperTheme.labelColor
-          : MathSVGIcon.colorFromHex(rawHex)
+      for item in labels.items {
+        let (text, lx, ly, fontSize) = (item.text, item.x, item.y, item.size)
+        let color = paperTheme.isDark && item.rgb == 0x142136 ? paperTheme.labelColor : item.color
         if used == labelLayers.count {
           let layer = CATextLayer()
           layer.contentsScale = gpu.contentsScale
@@ -547,7 +549,7 @@
       for i in used..<labelLayers.count { labelLayers[i].isHidden = true }
     }
 
-    func render() {
+    func draw(in view: MTKView) {
       guard window != nil, bounds.width > 1, bounds.height > 1,
         let strokePipeline, let fillPipeline, let queue,
         strokeBuffers.count == 3, fillBuffers.count == 3
@@ -563,7 +565,7 @@
         return
       }
       if dragging, let target = dragTarget {
-        _ = session.apply(17, target, radius: radius / zoom)
+        _ = session.apply(target.mode.rawValue, target.point, radius: radius / zoom)
         dragTarget = nil
       }
       let p = preview ?? .zero
@@ -590,48 +592,14 @@
         refresh()
         return
       }
-      if paperTheme != .pureWhite && count > 0 {
-        let grid = paperTheme.gridRGB
-        let axis = paperTheme.axisRGB
-        let ptr = strokeBuffers[i].contents().assumingMemoryBound(to: SFMathStroke.self)
-        for idx in 0..<Int(count) {
-          let w = ptr[idx].style.w
-          if abs(w - 0.4) < 0.001 {
-            ptr[idx].style.x = grid.x
-            ptr[idx].style.y = grid.y
-            ptr[idx].style.z = grid.z
-          } else if abs(w - 0.65) < 0.001 {
-            ptr[idx].style.x = axis.x
-            ptr[idx].style.y = axis.y
-            ptr[idx].style.z = axis.z
-          }
-        }
-      }
-      guard count >= 0, let frame = gpu.nextDrawable(), let cmd = queue.makeCommandBuffer() else {
+      guard count >= 0, fillCount >= 0, let frame = currentDrawable, let cmd = queue.makeCommandBuffer() else {
         failure?("画面生成失败")
         return
       }
-      let pass = MTLRenderPassDescriptor()
-      pass.colorAttachments[0].texture = frame.texture
-      pass.colorAttachments[0].loadAction = .clear
-      pass.colorAttachments[0].clearColor = paperTheme.clearColor
-      pass.colorAttachments[0].storeAction = .store
-      guard let e = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
-      var size = SIMD2<Float>(Float(bounds.width), Float(bounds.height))
-      if fillCount >= 3 {
-        e.setRenderPipelineState(fillPipeline)
-        e.setVertexBuffer(fillBuffers[i], offset: 0, index: 0)
-        e.setVertexBytes(&size, length: 8, index: 1)
-        e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Int(fillCount))
-      }
-      if count > 0 {
-        e.setRenderPipelineState(strokePipeline)
-        e.setVertexBuffer(strokeBuffers[i], offset: 0, index: 0)
-        e.setVertexBytes(&size, length: 8, index: 1)
-        e.drawPrimitives(
-          type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: Int(count))
-      }
-      e.endEncoding()
+      let pipelines = BoardPipelines(queue: queue, strokePipeline: strokePipeline, fillPipeline: fillPipeline)
+      guard pipelines.encode(cmd, frame.texture, bounds, paperTheme, fillBuffers[i], fillCount,
+                             strokeBuffers[i], count) else { return }
+      assist.magnify(cmd, pipelines, paperTheme, fillBuffers[i], fillCount, strokeBuffers[i], count)
       pending[i] = cmd
       cmd.present(frame)
       cmd.commit()
@@ -779,3 +747,56 @@
       cmd.commit()
     }
   }
+
+struct BoardPipelines {
+  let queue: MTLCommandQueue
+  let strokePipeline, fillPipeline: MTLRenderPipelineState
+  func encode(_ cmd: MTLCommandBuffer, _ texture: MTLTexture, _ bounds: CGRect,
+              _ paperTheme: MathPaperTheme, _ fills: MTLBuffer, _ fillCount: Int32,
+              _ strokes: MTLBuffer, _ count: Int32, viewport: MTLViewport? = nil) -> Bool {
+      if viewport == nil && paperTheme != .pureWhite && count > 0 {
+        let grid = paperTheme.gridRGB
+        let axis = paperTheme.axisRGB
+        let ptr = strokes.contents().assumingMemoryBound(to: SFMathStroke.self)
+        for idx in 0..<Int(count) {
+          let w = ptr[idx].style.w
+          if paperTheme.isDark && abs(w - 0.55) < 0.001 && ptr[idx].style.x == 0.726 {
+            ptr[idx].style.x = 0.32
+            ptr[idx].style.y = 0.37
+            ptr[idx].style.z = 0.44
+          } else if abs(w - 0.4) < 0.001 {
+            ptr[idx].style.x = grid.x
+            ptr[idx].style.y = grid.y
+            ptr[idx].style.z = grid.z
+          } else if abs(w - 0.65) < 0.001 {
+            ptr[idx].style.x = axis.x
+            ptr[idx].style.y = axis.y
+            ptr[idx].style.z = axis.z
+          }
+        }
+      }
+      let pass = MTLRenderPassDescriptor()
+      pass.colorAttachments[0].texture = texture
+      pass.colorAttachments[0].loadAction = .clear
+      pass.colorAttachments[0].clearColor = paperTheme.clearColor
+      pass.colorAttachments[0].storeAction = .store
+      guard let e = cmd.makeRenderCommandEncoder(descriptor: pass) else { return false }
+      if let viewport { e.setViewport(viewport) }
+      var size = SIMD2<Float>(Float(bounds.width), Float(bounds.height))
+      if fillCount >= 3 {
+        e.setRenderPipelineState(fillPipeline)
+        e.setVertexBuffer(fills, offset: 0, index: 0)
+        e.setVertexBytes(&size, length: 8, index: 1)
+        e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Int(fillCount))
+      }
+      if count > 0 {
+        e.setRenderPipelineState(strokePipeline)
+        e.setVertexBuffer(strokes, offset: 0, index: 0)
+        e.setVertexBytes(&size, length: 8, index: 1)
+        e.drawPrimitives(
+          type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: Int(count))
+      }
+      e.endEncoding()
+      return true
+  }
+}

@@ -1248,3 +1248,5 @@ impl World {
     }
 }
 pub mod board;
+mod teaching;
+pub use teaching::extrema;

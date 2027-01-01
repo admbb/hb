@@ -40,6 +40,7 @@ struct GeometryResult {
   var ys: [Double?]
   var lo: Double
   var hi: Double
+  var extrema: [[Double]]
   var critical: [Double]
   var constant: Bool
   var clipped: Bool
@@ -52,6 +53,7 @@ struct GeometryResult {
     ys = (row["ys"] as? [Any] ?? []).map { $0 as? Double }
     lo = row["lo"] as? Double ?? -1
     hi = row["hi"] as? Double ?? 1
+    extrema = row["extrema"] as? [[Double]] ?? []
     critical = row["critical"] as? [Double] ?? []
     constant = row["constant"] as? Bool ?? false
     clipped = row["clipped"] as? Bool ?? false
@@ -72,6 +74,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
   private var undoStack: [GeometryDocument] = []
   private var redoStack: [GeometryDocument] = []
   private var data = GeometryFrame()
+  private var snapped: Double?
   private var state: Fields = [:]
   private var visibility: String { state["vis"] as? String ?? "visible" }
   private var sketch: Bool { state["layer"] as? String == "construction" }
@@ -319,6 +322,8 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
       "action": "geometry_frame", "exprs": expressions, "samples": samples,
       "triangle": doc.triangle, "t": doc.t, "radius": doc.radius, "half": doc.half,
       "vertices": doc.vertices, "params": doc.params, "driver": driver, "drag": drag,
+      "targets": (driver == "P" || driver == "graph")
+        ? expressions.flatMap { data.results[$0]?.critical ?? [] } : [],
       "discover": discover,
     ]
     return session.exec(req) ?? [:]
@@ -334,7 +339,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     }
     let moving = driver == "P" || driver == "graph" || driver == "split"
     let result = request(
-      expressions, samples: expressions.isEmpty ? 0 : (end ? 201 : 64), driver: driver,
+      expressions, samples: expressions.isEmpty || moving ? 0 : (end ? 201 : 65), driver: driver,
       drag: drag)
     guard let rows = result["results"] as? [Fields],
       let points = result["points"] as? [String: [Double]]
@@ -356,6 +361,7 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
         r.lo = old.lo
         r.hi = old.hi
         r.critical = old.critical
+        r.extrema = old.extrema
         r.constant = old.constant
         r.clipped = old.clipped
       }
@@ -380,6 +386,17 @@ final class FreeGeometryController: UIViewController, UITextFieldDelegate {
     surface.selection = chosen
     surface.setNeedsDisplay()
     formulas.render(doc, data, visibility: visibility)
+    let target = (driver == "P" || driver == "graph")
+      && results.values.contains { $0.critical.contains(doc.t) }
+    if target && snapped != doc.t {
+      if SMDisplayPreferences.haptics() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+      for (i, card) in doc.cards.enumerated() {
+        if let e = results[card.expr]?.extrema.first(where: { $0.count == 3 && $0[0] == doc.t }) {
+          formulas.showExtremum(i, minimum: e[2] < 0)
+        }
+      }
+    }
+    snapped = target && !end ? doc.t : nil
     if end || bar.arrangedSubviews.isEmpty { rebuild() }
     if !editor.isHidden { validateExpression() }
     view.setNeedsLayout()

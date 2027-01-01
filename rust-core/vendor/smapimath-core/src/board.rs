@@ -154,6 +154,10 @@ pub struct Document {
     pub names: Option<(Vec<String>, Vec<String>)>,
     pub version_two: bool,
     pub sm_parallel: bool,
+    pub auto_mark: bool,
+    pub compass_mode: u8,
+    pub mark_overrides: BTreeMap<String,bool>,
+    pub compass_overrides: BTreeMap<String,u8>,
     pub grid: Option<bool>,
     pub snap_grid: Option<bool>,
     pub hide_axes: bool,
@@ -178,6 +182,10 @@ impl Default for Document {
             names: None,
             version_two: false,
             sm_parallel: true,
+            auto_mark: true,
+            compass_mode: 0,
+            mark_overrides: BTreeMap::new(),
+            compass_overrides: BTreeMap::new(),
             grid: None,
             snap_grid: None,
             hide_axes: false,
@@ -201,7 +209,12 @@ pub enum Target {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pick {
+    Midpoint(usize, usize),
+    Foot(Option<usize>, usize),
+    Contact(Option<usize>, usize, i8),
+    Crossing(usize, usize, usize),
     World(f64, f64),
+    Exact(f64, f64),
     Node(usize),
     Curve(usize),
     XAxis,
@@ -267,7 +280,7 @@ pub fn is_point_kind(k: &str) -> bool {
         "point"
             | "glider"
             | "curvePoint"
-            | "midpoint"
+            | "midpoint" | "foldPoint" | "footPoint"
             | "intersection"
             | "exprPoint"
             | "conicFocus"
@@ -295,7 +308,7 @@ pub fn is_line_kind(k: &str) -> bool {
             k,
             "ray"
                 | "arrow"
-                | "normalBisector"
+                | "normalBisector" | "lineBisector" | "commonTangent"
                 | "contactLine"
                 | "polarLine"
                 | "bisector"
@@ -339,6 +352,7 @@ pub fn accepts(kind: char, node_kind: &str) -> bool {
         'p' => is_point_kind(node_kind),
         'v' => node_kind == "arrow",
         'c' => is_circle_kind(node_kind) || is_conic_kind(node_kind),
+        'g' => is_poly_kind(node_kind),
         'm' => is_poly_kind(node_kind) || is_circle_kind(node_kind),
         'l' => {
             is_fit_kind(node_kind)
@@ -346,7 +360,7 @@ pub fn accepts(kind: char, node_kind: &str) -> bool {
                     node_kind,
                     "ray"
                         | "arrow"
-                        | "normalBisector"
+                        | "normalBisector" | "lineBisector" | "commonTangent"
                         | "contactLine"
                         | "polarLine"
                         | "bisector"
@@ -385,6 +399,10 @@ pub fn node_pattern(k: &str) -> Option<String> {
         "segment" | "line" | "circle" | "midpoint" | "distance" | "ray" | "arrow"
         | "normalBisector" | "semicircle" | "locus" => "pp",
         "parallel" | "perpendicular" => "lp",
+        "foldPoint" => "pln",
+        "footPoint" => "pl",
+        "commonTangent" => "ccnn",
+        "lineAngle" | "lineBisector" => "ll",
         "intersection" => "ssn",
         "circumcircle" | "angle" | "bisector" | "arc" | "sector" | "circumcirclearc"
         | "circumcirclesector" | "compass" | "incircle" | "ellipse" | "hyperbola" => "ppp",
@@ -446,6 +464,12 @@ pub fn tool_pattern(tool: &str) -> Option<&'static str> {
         "segment" | "line" | "circle" | "midpoint" | "ray" | "arrow" | "normalBisector"
         | "semicircle" | "distance" | "fixedAngle" | "regular" | "mirrorPoint" | "rotateTool"
         | "scaleTool" | "locus" => "pp",
+        "diameter" => "pp",
+        "pointDistance" => "pl",
+        "lineAngle" | "lineBisector" => "ll",
+        "centerJoin" => "pc",
+        "centerPair" | "tangents" => "cc",
+        "fold" => "gl",
         "intersection" => "ss",
         "parallel" | "perpendicular" => "lp",
         "polygon" | "circumcircle" | "angle" | "bisector" | "arc" | "sector"
@@ -556,7 +580,7 @@ impl Document {
         }
     }
 
-    fn build(&self) -> Result<World> {
+    pub fn build(&self) -> Result<World> {
         if !matches!(self.mode.as_str(), "graphing" | "geometry") {
             return Err("mode");
         }
@@ -846,6 +870,9 @@ impl Document {
                             }
                         }
                     }
+                    if k == "foldPoint" && !(0.0..=180.).contains(&node.nums[2]) {
+                        return Err("angle");
+                    }
                     if k == "intersection" && !matches!(node.nums[2] as i32, 0..=3) {
                         return Err("dependency");
                     }
@@ -890,6 +917,8 @@ pub struct Board {
     redo: Vec<Document>,
     next: u64,
     grid_scale: (f64, f64),
+    scale_vertices: Vec<usize>,
+    scaling: bool,
     drag: Option<(usize, Vec<f64>, Option<[f64; 2]>)>,
     sliding: Option<(String, Vec<f64>, f64)>,
 }
@@ -1280,7 +1309,7 @@ impl Board {
                         if q.len() == 4 {
                             offer(q[3], Pick::Node(i));
                         }
-                    } else if matches!(nd.kind.as_str(), "distance" | "measureArea" | "slopeMark" | "angle") {
+                    } else if matches!(nd.kind.as_str(), "distance" | "lineAngle" | "measureArea" | "slopeMark" | "angle") {
                         offer((x - row[1]).hypot(y - row[2]), Pick::Node(i));
                     }
                 }
@@ -1413,7 +1442,7 @@ impl Board {
                     Some(Pick::World(x, y))
                 }
             }
-            'l' | 'c' | 'v' | 'm' | 's' => self.hit_test(&expected.to_string(), x, y, r, view),
+            'l' | 'c' | 'v' | 'm' | 'g' | 's' => self.hit_test(&expected.to_string(), x, y, r, view),
             _ => None,
         }
     }
@@ -1424,13 +1453,41 @@ impl Board {
         pick: Pick,
         expected: char,
         r: f64,
+        previous: Option<usize>,
     ) -> Result<usize> {
+        // Resolve a Pencil target in the same transaction as the tool using it.
+        // A missing source means the preceding pick, possibly a newly created point.
+        let valid = |i: usize, kind| d.nodes.get(i).is_some_and(|n| accepts(kind, &n.kind));
+        let target = match pick {
+            Pick::Midpoint(a, b) if a != b && valid(a, 'p') && valid(b, 'p') =>
+                Some(Node::new("midpoint", vec![a as f64, b as f64])),
+            Pick::Foot(source, b) if valid(b, 'l') => {
+                let a = source.or(previous).filter(|&i| valid(i, 'p')).ok_or("source")?;
+                Some(Node::new("footPoint", vec![a as f64, b as f64]))
+            }
+            Pick::Contact(source, b, sign) if valid(b, 'c') && matches!(sign, -1 | 1) => {
+                let a = source.or(previous).filter(|&i| valid(i, 'p')).ok_or("source")?;
+                Some(Node::new("contactPoint", vec![a as f64, b as f64, sign as f64]))
+            }
+            Pick::Crossing(a, b, branch) if a != b && valid(a, 's') && valid(b, 's') && branch < 4 =>
+                Some(Node::new("intersection", vec![a as f64, b as f64, branch as f64])),
+            _ => None,
+        };
+        if let Some(node) = target {
+            if expected != 'p' { return Err("pick_type"); }
+            return Ok(self.push_node(d, node));
+        }
         match pick {
             Pick::Node(i) => {
                 if i >= d.nodes.len() || !accepts(expected, &d.nodes[i].kind) {
                     return Err("pick_type");
                 }
                 Ok(i)
+            }
+            // Shift has already resolved the coordinate. Do not snap it again to a nearby path.
+            Pick::Exact(x, y) if expected == 'p' && x.abs() <= 1e9 && y.abs() <= 1e9 => {
+                if let Some(i) = self.point_at(x, y, 1e-10) { return Ok(i); }
+                Ok(self.push_node(d, Node::basic(1, x, y, 0.)))
             }
             Pick::World(x, y) if expected == 'p' => {
                 let (node, _) = self.snap_node(x, y, r);
@@ -1455,6 +1512,15 @@ impl Board {
         view: [f64; 4],
     ) -> Result<()> {
         let mut d = self.doc.clone();
+        if let [pick] = picks {
+            if (tool == "point" && !matches!(pick, Pick::World(..)))
+                || (tool == "intersection" && matches!(pick, Pick::Crossing(..))) {
+                if matches!(pick, Pick::Node(_)) { return Err("existing"); }
+                self.resolve_into_doc(&mut d, *pick, 'p', r, None)?;
+                d.extend_names();
+                return self.replace(d);
+            }
+        }
         match tool {
             "point" => {
                 let Some(&Pick::World(x, y)) = picks.first() else {
@@ -1506,7 +1572,7 @@ impl Board {
                 }
                 let mut refs = Vec::with_capacity(picks.len());
                 for &p in picks {
-                    let idx = self.resolve_into_doc(&mut d, p, 'p', r)?;
+                    let idx = self.resolve_into_doc(&mut d, p, 'p', r, refs.last().copied())?;
                     if refs.contains(&idx) {
                         return Err("duplicate_point");
                     }
@@ -1546,7 +1612,7 @@ impl Board {
         }
         let mut refs = Vec::with_capacity(pat.len());
         for (&p, ch) in picks.iter().zip(pat.bytes()) {
-            let idx = self.resolve_into_doc(&mut d, p, ch as char, r)?;
+            let idx = self.resolve_into_doc(&mut d, p, ch as char, r, refs.last().copied())?;
             if refs.contains(&idx) {
                 return Err("degenerate");
             }
@@ -1555,6 +1621,48 @@ impl Board {
         let a = refs[0] as f64;
         let b = refs.get(1).copied().unwrap_or(0) as f64;
         match tool {
+            "diameter" => {
+                let m = self.push_node(&mut d, Node::new("midpoint", vec![a,b]));
+                self.push_node(&mut d, Node::new("circle", vec![m as f64,a]));
+            }
+            "pointDistance" => {
+                let h = self.push_node(&mut d, Node::new("footPoint", vec![a,b])) as f64;
+                self.push_node(&mut d, Node::new("segment", vec![a,h]));
+                self.push_node(&mut d, Node::new("distance", vec![a,h]));
+            }
+            "centerJoin" | "centerPair" => {
+                let from = if tool=="centerPair" { self.push_node(&mut d,Node::new("centerPoint",vec![a])) as f64 } else { a };
+                let to = self.push_node(&mut d,Node::new("centerPoint",vec![b])) as f64;
+                self.push_node(&mut d,Node::new("segment",vec![from,to]));
+            }
+            "lineBisector" => {
+                let [_,x,y,u,v]=self.value(refs[0]);
+                let [_,a0,b0,c,d0]=self.value(refs[1]);
+                if ((u-x)*(d0-b0)-(v-y)*(c-a0)).abs()<1e-10 {return Err("parallel")}
+                self.push_node(&mut d,Node::new(tool,vec![a,b]));
+            }
+            "tangents" => {
+                let [_,x,y,r,_] = self.value(refs[0]);
+                let [_,u,v,s,_] = self.value(refs[1]);
+                let dist = (x-u).hypot(y-v);
+                if !dist.is_finite() || dist<=1e-10 || dist<(r-s).abs() {return Err("degenerate")}
+                for side in [1.,-1.] {
+                    let gap=(r-side*s).abs();
+                    if gap>dist {continue}
+                    for sign in [1.,-1.] {
+                        self.push_node(&mut d,Node::new("commonTangent",vec![a,b,side,sign]));
+                        if (gap-dist).abs()<1e-10 {break}
+                    }
+                }
+            }
+            "fold" => {
+                if !is_poly_kind(&d.nodes[refs[0]].kind) {return Err("polygon")}
+                let mut image=vec![];
+                for vertex in d.nodes[refs[0]].nums.clone() {
+                    image.push(self.push_node(&mut d,Node::new("foldPoint",vec![vertex,b,0.])) as f64);
+                }
+                self.push_node(&mut d,Node::new(format!("poly{}",image.len()),image));
+            }
             "contact" => {
                 let (px, py) = if refs[0] < self.doc.nodes.len() {
                     let p = self.value(refs[0]);
@@ -1858,6 +1966,30 @@ impl Board {
             return Ok(());
         }
         Err("missing")
+    }
+
+    pub fn fold_angle(&self, index: usize) -> Option<f64> {
+        let poly=self.doc.nodes.get(index)?;
+        if !is_poly_kind(&poly.kind) {return None}
+        let mut angle=None;
+        for &v in &poly.nums {
+            let n=self.doc.nodes.get(v as usize)?;
+            if n.kind!="foldPoint" {return None}
+            angle=Some(n.nums[2]);
+        }
+        angle
+    }
+
+    // The session owns the gesture checkpoint. Re-evaluate in place without per-frame undo copies.
+    pub fn set_fold(&mut self, index:usize, angle:f64)->bool {
+        if self.is_busy() || !(0.0..=180.).contains(&angle) || self.fold_angle(index).is_none(){return false}
+        for v in self.doc.nodes[index].nums.clone() {
+            let n=&mut self.doc.nodes[v as usize];
+            n.nums[2]=angle;
+            self.world.define(v as usize,"foldPoint",&n.nums,2);
+        }
+        self.world.batch(&self.rows());
+        true
     }
 
     fn rows(&self) -> Vec<f64> {
@@ -2436,7 +2568,52 @@ impl Board {
         Ok(())
     }
 
+    // Resolve the group once per gesture. The saved document remains the baseline
+    // even when the thumb toggles several times during the same drag.
+    pub fn prepare_scale(&mut self, polygon: usize) -> Result<()> {
+        let handle = self.dragged_node().ok_or("idle")?;
+        let shape = self.doc.nodes.get(polygon).ok_or("polygon")?;
+        if !is_poly_kind(&shape.kind) || self.scaling { return Err("polygon"); }
+        let ids: Vec<_> = shape.nums.iter().map(|&v| v as usize).collect();
+        if !ids.contains(&handle) || ids.iter().any(|&i| self.doc.nodes[i].kind != "point") {
+            return Err("fixed");
+        }
+        self.scale_vertices = ids;
+        Ok(())
+    }
+
+    pub fn preview_scale(&mut self, x: f64, y: f64) -> Result<()> {
+        let (handle, rows, _) = self.drag.as_mut().ok_or("idle")?;
+        let ids = &self.scale_vertices;
+        if ids.is_empty() { return Err("polygon"); }
+        let xy = |i: usize| {
+            let v = &self.doc.nodes[i].nums;
+            P(v[0], v[1])
+        };
+        let center = ids.iter().fold(P(0., 0.), |sum, &i| sum + xy(i)) * (1. / ids.len() as f64);
+        let radius = (xy(*handle) - center).len();
+        if radius < 1e-10 { return Err("degenerate"); }
+        let factor = ((P(x, y) - center).len() / radius).max(0.001);
+        let scaled = |i| center + (xy(i) - center) * factor;
+        for &i in ids {
+            let P(u, v) = scaled(i);
+            if !(u.abs() <= 1e9 && v.abs() <= 1e9) { return Err("number"); }
+        }
+        for &i in ids {
+            let P(u, v) = scaled(i);
+            rows[4 + 4*i] = u;
+            rows[5 + 4*i] = v;
+        }
+        self.scaling = true;
+        self.world.batch(rows);
+        Ok(())
+    }
+
     pub fn preview_drag(&mut self, x: f64, y: f64, r: f64) -> Result<()> {
+        self.preview_drag_with(x,y,r,|_,t|t)
+    }
+
+    pub fn preview_drag_with(&mut self,x:f64,y:f64,r:f64,snap:impl FnOnce(usize,f64)->f64)->Result<()> {
         let (i, rows, note_pos) = self.drag.as_mut().ok_or("idle")?;
         if ![x, y, r].iter().all(|v| v.is_finite() && v.abs() <= 1e9) || r <= 0. {
             return Err("number");
@@ -2446,6 +2623,12 @@ impl Board {
             self.world.define(*i, "noteText", &[x, y], 0);
             self.world.batch(rows);
             return Ok(());
+        }
+        if self.scaling {
+            for &j in &self.scale_vertices {
+                rows[4+4*j..6+4*j].copy_from_slice(&self.doc.nodes[j].nums[..2]);
+            }
+            self.scaling = false;
         }
         let offset = 3 + 4 * *i;
         let row = &mut rows[offset..offset + 4];
@@ -2464,7 +2647,7 @@ impl Board {
                 .first()
                 .filter(|t| t.is_finite() && t.abs() <= 1e9)
                 .ok_or("projection")?;
-            row[if curve { 2 } else { 3 }] = t;
+            if curve { row[2]=t; } else { row[3]=snap(*i,t); }
         }
         self.world.batch(rows);
         Ok(())
@@ -2472,6 +2655,18 @@ impl Board {
 
     pub fn end_drag(&mut self, commit: bool) -> Result<()> {
         let (i, mut rows, note_pos) = self.drag.take().ok_or("idle")?;
+        let group = std::mem::take(&mut self.scale_vertices);
+        if std::mem::take(&mut self.scaling) {
+            if !commit {
+                self.world.batch(&self.rows());
+            } else if group.iter().any(|&j| rows[4+4*j..6+4*j] != self.doc.nodes[j].nums[..2]) {
+                self.push_undo(self.doc.clone());
+                for j in group {
+                    self.doc.nodes[j].nums[..2].copy_from_slice(&rows[4+4*j..6+4*j]);
+                }
+            }
+            return Ok(());
+        }
         if let Some(pos) = note_pos {
             let old = [self.doc.nodes[i].nums[0], self.doc.nodes[i].nums[1]];
             if !commit {
@@ -2574,6 +2769,8 @@ fn remap_doc_metadata(d: &mut Document, map: &BTreeMap<usize, usize>, removed_cu
         out
     }
     d.styles = remap_map(&d.styles, map, removed_curve, false);
+    d.mark_overrides = remap_map(&d.mark_overrides, map, removed_curve, false);
+    d.compass_overrides = remap_map(&d.compass_overrides, map, removed_curve, false);
     d.label_modes = remap_map(&d.label_modes, map, removed_curve, false);
     d.label_offsets = remap_map(&d.label_offsets, map, removed_curve, false);
     d.eq_forms = remap_map(&d.eq_forms, map, removed_curve, true);
